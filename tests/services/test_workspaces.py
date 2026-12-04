@@ -1,0 +1,97 @@
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_binding_defaults_ownership_and_canonical_paths(database, tmp_path):
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    keys = ApiKeyService(database)
+    service = WorkspaceService(database)
+    owner = await keys.authenticate((await keys.create("owner")).raw_key)
+    other = await keys.authenticate((await keys.create("other")).raw_key)
+    root = tmp_path / "Project"
+    child = root / "child"
+    child.mkdir(parents=True)
+    outside = tmp_path / "Project-extra"
+    outside.mkdir()
+    workspace = await service.create(child / "..", "project")
+    assert Path(workspace.path) == root.resolve()
+    second = await service.create(outside, "second")
+
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        await service.resolve(owner, None)
+    await service.bind(owner.id, workspace.id, True)
+    await service.bind(other.id, second.id, True)
+    assert (await service.resolve(owner, None)).id == workspace.id
+    assert (await service.resolve(owner, "project")).path == root.resolve()
+    assert (await service.resolve(owner, str(child))).path == child.resolve()
+    for selector in (second.id, "second", str(outside), str(child / ".." / "..")):
+        with pytest.raises(ResourceError, match="workspace_denied"):
+            await service.resolve(owner, selector)
+    # A failed replacement must preserve the current default.
+    with pytest.raises(ResourceError, match="resource_not_found"):
+        await service.bind(owner.id, "missing-workspace", True)
+    assert (await service.resolve(owner, None)).id == workspace.id
+    await service.bind(owner.id, second.id, True)
+    assert (await service.resolve(owner, None)).id == second.id
+    assert (await service.resolve(owner, workspace.id)).id == workspace.id
+    await service.update(second.id, enabled=False)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        await service.resolve(owner, None)
+    await keys.set_enabled(owner.id, False)
+    with pytest.raises(ResourceError):
+        await service.resolve(owner, workspace.id)
+
+
+def directory_link(link, target):
+    if os.name == "nt":
+        # Junctions cross directory boundaries without symlink creation privileges.
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+async def test_links_cannot_redirect_child_or_registered_root(database, tmp_path):
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    keys = ApiKeyService(database)
+    principal = await keys.authenticate((await keys.create("owner")).raw_key)
+    service = WorkspaceService(database)
+    root, other = tmp_path / "root", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    ws = await service.create(root, "root")
+    await service.bind(principal.id, ws.id, True)
+    directory_link(root / "link", other)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        await service.resolve(principal, str(root / "link"))
+    root.rename(tmp_path / "original")
+    directory_link(root, other)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        await service.resolve(principal, None)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive and directory casing")
+async def test_windows_drive_and_case_alias_is_same_workspace(database, tmp_path):
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    root = tmp_path / "MixedCase"
+    root.mkdir()
+    service = WorkspaceService(database)
+    await service.create(root, "one")
+    with pytest.raises(ResourceError, match="resource_conflict"):
+        await service.create(str(root).swapcase(), "two")
+    with pytest.raises(ResourceError, match="resource_conflict"):
+        await service.create("\\\\?\\" + str(root), "extended")

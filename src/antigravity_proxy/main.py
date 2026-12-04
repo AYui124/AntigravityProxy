@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from antigravity_proxy.api.admin import api_keys, models, workspaces
+from antigravity_proxy.api.admin import settings as admin_settings
 from antigravity_proxy.api.admin.auth import router as auth_router
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
 from antigravity_proxy.paths import AppPaths
@@ -41,6 +43,10 @@ def create_app(
     app.state.settings = config
     app.state.paths = paths
     app.include_router(auth_router)
+    app.include_router(api_keys.router)
+    app.include_router(workspaces.router)
+    app.include_router(models.router)
+    app.include_router(admin_settings.router)
 
     @app.get("/health/live")
     async def liveness() -> dict[str, str]:
