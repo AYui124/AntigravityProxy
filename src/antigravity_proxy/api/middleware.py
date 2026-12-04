@@ -16,12 +16,15 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from antigravity_proxy.api.errors import DomainError, domain_response
-from antigravity_proxy.logging import contains_api_key, current_request_id
+from antigravity_proxy.logging import current_request_id
 
 type Address = IPv4Address | IPv6Address
 type Networks = tuple[IPv4Network | IPv6Network, ...]
 _TOKEN_CHAR = r"[a-zA-Z0-9!#$%&'*+.^_\x60|~-]"
 _REQUEST_ID = re.compile(_TOKEN_CHAR + r"{1,128}")
+# ApiKeyService encodes 8 prefix bytes as hex and 32 secret bytes as base64url.
+# In the final base64 character the two unused bits are zero.
+_ISSUED_API_KEY = re.compile(r"agp_[0-9a-f]{16}\.[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}
 _logger = logging.getLogger("antigravity_proxy.request")
 
@@ -164,7 +167,7 @@ class RequestMiddleware:
             supplied[0]
             if len(supplied) == 1
             and _REQUEST_ID.fullmatch(supplied[0])
-            and not contains_api_key(supplied[0])
+            and not _ISSUED_API_KEY.fullmatch(supplied[0])
             else token_hex(16)
         )
         client_ip, scheme = _identity(scope, headers, scope["app"].state.proxy_networks)

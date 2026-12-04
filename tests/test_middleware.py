@@ -6,6 +6,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
 from antigravity_proxy.main import create_app
+from antigravity_proxy.services.api_keys import ApiKeyService
 from antigravity_proxy.services.system_settings import SystemSettingsService
 from antigravity_proxy.settings import Settings
 
@@ -187,7 +188,17 @@ def test_mounted_admin_success_keeps_no_store(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "supplied", ["trace-9", "token-refresh-7", "agp_0011223344556677.T8Qp9wrz"]
+    "supplied",
+    [
+        "trace-9",
+        "trace-sk-7",
+        "sk-7",
+        "token-refresh-7",
+        "edge~trace+2",
+        "trace-agp_0011223344556677.T8Qp9wrz",
+        "agp_0011223344556677.T8Qp9wrz",
+        pytest.param(None, id="issued-api-key"),
+    ],
 )
 def test_internal_error_is_correlated_and_safe(tmp_path, capsys, supplied):
     app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
@@ -197,12 +208,16 @@ def test_internal_error_is_correlated_and_safe(tmp_path, capsys, supplied):
         raise RuntimeError("G47kPm3r")
 
     with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.get("/broken", headers={"X-Request-ID": supplied})
+        value = supplied
+        if supplied is None:
+            service = ApiKeyService(app.state.session_factory)
+            value = client.portal.call(service.create, "correlation-test").raw_key
+        response = client.get("/broken", headers={"X-Request-ID": value})
     assert response.status_code == 500
     effective = response.headers["X-Request-ID"]
-    if supplied.startswith("agp_"):
-        assert effective != supplied
-        assert supplied not in response.text
+    if supplied is None:
+        assert effective != value
+        assert value not in response.text
     else:
         assert effective == supplied
     assert response.json()["error"]["request_id"] == effective

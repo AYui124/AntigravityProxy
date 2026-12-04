@@ -57,10 +57,6 @@ _PRIVATE_TEXT = re.compile(
 _BUILTINS = set(logging.makeLogRecord({}).__dict__)
 
 
-def contains_api_key(text: str) -> bool:
-    return _API_KEY.search(text) is not None
-
-
 def _safe_text(text: str) -> str:
     if _CREDENTIAL.search(text) or _PRIVATE_TEXT.search(text):
         return _REDACTED
