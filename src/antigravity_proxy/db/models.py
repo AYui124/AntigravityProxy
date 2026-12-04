@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, UniqueConstraint, func
+from sqlalchemy import JSON, ForeignKey, Index, UniqueConstraint, false, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from antigravity_proxy.db.base import Base
@@ -74,11 +74,20 @@ class Workspace(Identified, Timestamped, Base):
 
 class KeyWorkspaceBinding(Base):
     __tablename__ = "key_workspace_bindings"
+    __table_args__ = (
+        Index(
+            "uq_key_workspace_default",
+            "api_key_id",
+            unique=True,
+            sqlite_where=text("is_default"),
+        ),
+    )
 
     api_key_id: Mapped[str] = mapped_column(ForeignKey("api_keys.id"), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(
         ForeignKey("workspaces.id"), primary_key=True
     )
+    is_default: Mapped[bool] = mapped_column(server_default=false())
 
 
 class ModelAlias(Identified, Base):
@@ -86,6 +95,7 @@ class ModelAlias(Identified, Base):
 
     alias: Mapped[str] = mapped_column(unique=True)
     target_model: Mapped[str]
+    default_effort: Mapped[str | None]
     enabled: Mapped[bool] = mapped_column(default=True)
 
 
@@ -103,6 +113,7 @@ class Request(Identified, Timestamped, Base):
         ForeignKey("api_keys.id"), index=True
     )
     workspace_id: Mapped[str | None] = mapped_column(ForeignKey("workspaces.id"))
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     protocol: Mapped[str]
     model: Mapped[str | None]
     status: Mapped[str]
@@ -169,6 +180,13 @@ class TokenUsage(Base):
     request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), primary_key=True)
     input_tokens: Mapped[int]
     output_tokens: Mapped[int]
+    thinking_tokens: Mapped[int | None]
+    cache_read_tokens: Mapped[int | None]
+    total_tokens: Mapped[int | None]
+    latency_ms: Mapped[int | None]
+    upstream_usage: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
 
 
 class UsageRollup(Identified, Base):
@@ -188,6 +206,11 @@ class UsageRollup(Identified, Base):
     request_count: Mapped[int]
     input_tokens: Mapped[int]
     output_tokens: Mapped[int]
+    thinking_tokens: Mapped[int] = mapped_column(server_default="0")
+    cache_read_tokens: Mapped[int] = mapped_column(server_default="0")
+    total_tokens: Mapped[int] = mapped_column(server_default="0")
+    total_latency_ms: Mapped[int] = mapped_column(server_default="0")
+    latency_sample_count: Mapped[int] = mapped_column(server_default="0")
 
 
 class CliInstallation(Identified, Timestamped, Base):

@@ -61,6 +61,7 @@ def upgrade() -> None:
         "model_aliases",
         sa.Column("alias", sa.String(), nullable=False),
         sa.Column("target_model", sa.String(), nullable=False),
+        sa.Column("default_effort", sa.String(), nullable=True),
         sa.Column("enabled", sa.Boolean(), nullable=False),
         sa.Column("id", sa.String(), nullable=False),
         sa.PrimaryKeyConstraint("id"),
@@ -150,6 +151,9 @@ def upgrade() -> None:
         "key_workspace_bindings",
         sa.Column("api_key_id", sa.String(), nullable=False),
         sa.Column("workspace_id", sa.String(), nullable=False),
+        sa.Column(
+            "is_default", sa.Boolean(), server_default=sa.false(), nullable=False
+        ),
         sa.ForeignKeyConstraint(
             ["api_key_id"],
             ["api_keys.id"],
@@ -159,6 +163,13 @@ def upgrade() -> None:
             ["workspaces.id"],
         ),
         sa.PrimaryKeyConstraint("api_key_id", "workspace_id"),
+    )
+    op.create_index(
+        "uq_key_workspace_default",
+        "key_workspace_bindings",
+        ["api_key_id"],
+        unique=True,
+        sqlite_where=sa.text("is_default"),
     )
     op.create_table(
         "recovery_codes",
@@ -179,6 +190,7 @@ def upgrade() -> None:
         "requests",
         sa.Column("api_key_id", sa.String(), nullable=True),
         sa.Column("workspace_id", sa.String(), nullable=True),
+        sa.Column("payload", sa.JSON(none_as_null=True), nullable=True),
         sa.Column("protocol", sa.String(), nullable=False),
         sa.Column("model", sa.String(), nullable=True),
         sa.Column("status", sa.String(), nullable=False),
@@ -227,6 +239,15 @@ def upgrade() -> None:
         sa.Column("request_count", sa.Integer(), nullable=False),
         sa.Column("input_tokens", sa.Integer(), nullable=False),
         sa.Column("output_tokens", sa.Integer(), nullable=False),
+        sa.Column("thinking_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column(
+            "cache_read_tokens", sa.Integer(), server_default="0", nullable=False
+        ),
+        sa.Column("total_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("total_latency_ms", sa.Integer(), server_default="0", nullable=False),
+        sa.Column(
+            "latency_sample_count", sa.Integer(), server_default="0", nullable=False
+        ),
         sa.Column("id", sa.String(), nullable=False),
         sa.ForeignKeyConstraint(
             ["api_key_id"],
@@ -292,6 +313,11 @@ def upgrade() -> None:
         sa.Column("request_id", sa.String(), nullable=False),
         sa.Column("input_tokens", sa.Integer(), nullable=False),
         sa.Column("output_tokens", sa.Integer(), nullable=False),
+        sa.Column("thinking_tokens", sa.Integer(), nullable=True),
+        sa.Column("cache_read_tokens", sa.Integer(), nullable=True),
+        sa.Column("total_tokens", sa.Integer(), nullable=True),
+        sa.Column("latency_ms", sa.Integer(), nullable=True),
+        sa.Column("upstream_usage", sa.JSON(none_as_null=True), nullable=True),
         sa.ForeignKeyConstraint(
             ["request_id"],
             ["requests.id"],
@@ -384,6 +410,7 @@ def downgrade() -> None:
     op.drop_table("requests")
     op.drop_index(op.f("ix_recovery_codes_admin_id"), table_name="recovery_codes")
     op.drop_table("recovery_codes")
+    op.drop_index("uq_key_workspace_default", table_name="key_workspace_bindings")
     op.drop_table("key_workspace_bindings")
     op.drop_table("cli_quota_snapshots")
     op.drop_table("cli_health_snapshots")
