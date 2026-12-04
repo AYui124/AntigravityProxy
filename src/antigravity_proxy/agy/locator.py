@@ -3,6 +3,7 @@ import re
 import stat
 import sys
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from antigravity_proxy.agy.commands import run_process
@@ -83,11 +84,7 @@ class AgyLocator:
             )
         return env
 
-    def _candidates(self, explicit: Path | None, saved: Path | None) -> Iterator[Path]:
-        if explicit is not None:
-            yield Path(explicit)
-        if saved is not None:
-            yield saved
+    def _system_candidates(self) -> Iterator[Path]:
         yield self.managed_executable
         name = self.managed_executable.name
         separator = ";" if self.windows else os.pathsep
@@ -144,9 +141,11 @@ class AgyLocator:
     async def discover(
         self, explicit_path: Path | None = None
     ) -> AgyInstallation | None:
-        saved = await self.repository.latest_path()
+        saved = await self.repository.persisted_paths()
+        system = tuple(self._system_candidates())
+        explicit = (Path(explicit_path),) if explicit_path is not None else ()
         seen: set[tuple[int, int] | str] = set()
-        for candidate in self._candidates(explicit_path, saved):
+        for candidate in (*explicit, *saved, *system):
             resolved = self._resolve(candidate)
             if resolved is None:
                 continue
@@ -156,6 +155,19 @@ class AgyLocator:
             seen.add(key)
             installation = await self._probe(executable)
             if installation is not None:
+                entrypoint = candidate.absolute()
+                # A persisted path contains only the target. Recover a matching
+                # platform entry point before an updater can switch its symlink.
+                if (
+                    candidate in saved
+                    and entrypoint == executable
+                    and candidate not in explicit
+                ):
+                    for alias in system:
+                        if alias != executable and self._resolve(alias) == resolved:
+                            entrypoint = alias
+                            break
+                installation = replace(installation, entrypoint=entrypoint)
                 await self.repository.save(installation)
                 return installation
         await self.repository.save(None)

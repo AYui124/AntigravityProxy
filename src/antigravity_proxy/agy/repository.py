@@ -12,19 +12,19 @@ class InstallationRepository:
     def __init__(self, sessions: async_sessionmaker[AsyncSession]):
         self.sessions = sessions
 
-    async def latest_path(self) -> Path | None:
+    async def persisted_paths(self) -> list[Path]:
         # SQLite's creation timestamp only has second resolution, including on
         # older rows. The insertion order breaks ties.
-        query = (
-            select(CliInstallation.executable_path)
-            .order_by(CliInstallation.created_at.desc(), literal_column("rowid").desc())
-            .limit(1)
+        query = select(CliInstallation.executable_path).order_by(
+            CliInstallation.created_at.desc(), literal_column("rowid").desc()
         )
         async with self.sessions() as session:
-            value = await session.scalar(query)
-        if value and (path := Path(value)).is_absolute():
-            return path
-        return None
+            values = await session.scalars(query)
+            return [
+                path
+                for value in values
+                if value and (path := Path(value)).is_absolute()
+            ]
 
     async def save(self, installation: AgyInstallation | None) -> None:
         values = {

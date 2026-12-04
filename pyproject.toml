@@ -14,6 +14,7 @@ dependencies = [
     "argon2-cffi",
     "cryptography",
     "fastapi",
+    "httpx",
     "psutil>=7.2.2",
     "pydantic",
     "pydantic-settings",
@@ -27,7 +28,6 @@ antigravity-proxy = "antigravity_proxy.cli:main"
 
 [dependency-groups]
 dev = [
-    "httpx",
     "httpx2>=2",
     "mypy",
     "pytest",

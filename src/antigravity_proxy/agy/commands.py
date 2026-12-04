@@ -5,7 +5,10 @@ import math
 import os
 import signal
 import sys
+from contextlib import suppress
 from pathlib import Path
+
+import psutil  # type: ignore[import-untyped]
 
 from antigravity_proxy.agy.types import CommandResult
 
@@ -40,8 +43,6 @@ def installer_argv(platform: str, script: Path, env: dict[str, str]) -> tuple[st
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
-
-    import psutil  # type: ignore[import-untyped]
 
     # Start suspended, attach to an unnamed job, then resume. A short-lived
     # parent cannot spawn an untracked descendant between launch and attachment.
@@ -85,6 +86,44 @@ if sys.platform == "win32":
             raise
 
 
+class DescendantTracker:
+    """Keep psutil process identities even after their parent exits or reparents."""
+
+    def __init__(self, root: psutil.Process):
+        self.root = root
+        self.descendants: set[psutil.Process] = set()
+
+    def observe(self) -> None:
+        # Check identity before enumerating children. psutil's kill() also
+        # checks the original PID/creation time before signalling.
+        for process in (self.root, *self.descendants):
+            try:
+                if process.is_running():
+                    self.descendants.update(process.children(recursive=True))
+                else:
+                    self.descendants.discard(process)
+            except psutil.NoSuchProcess:
+                self.descendants.discard(process)
+
+    async def watch(self) -> None:
+        while True:
+            self.observe()
+            await asyncio.sleep(0.05)
+
+    def kill_children(self) -> None:
+        for child in self.descendants:
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
+
+    def owns_process_group(self) -> bool:
+        if sys.platform != "win32":
+            for member in (self.root, *self.descendants):
+                with suppress(ProcessLookupError, psutil.NoSuchProcess):
+                    if os.getpgid(member.pid) == self.root.pid and member.is_running():
+                        return True
+        return False
+
+
 async def run_process(
     argv: tuple[str, ...], *, env: dict[str, str], cwd: Path, timeout: float
 ) -> CommandResult:
@@ -104,9 +143,15 @@ async def run_process(
     reader = process.stdout
     assert reader is not None
     job = None
+    tree = None
+    watcher = None
     try:
         if sys.platform == "win32":
             job = _attach(process.pid)
+        else:
+            with suppress(psutil.NoSuchProcess):
+                tree = DescendantTracker(psutil.Process(process.pid))
+                watcher = asyncio.create_task(tree.watch())
         async with asyncio.timeout(timeout):
             output = bytearray()
             while chunk := await reader.read(8192):
@@ -125,11 +170,24 @@ async def run_process(
                     _close(job)
             elif process.returncode is None:
                 process.kill()
-        else:
+        elif tree is not None:
+            assert watcher is not None
+            watcher.cancel()
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                with suppress(asyncio.CancelledError):
+                    await watcher
+            finally:
+                try:
+                    tree.observe()
+                finally:
+                    # Kill the original group while a known identity still
+                    # owns it, and separately kill descendants outside it.
+                    try:
+                        if tree.owns_process_group():
+                            with suppress(ProcessLookupError):
+                                os.killpg(process.pid, signal.SIGKILL)
+                    finally:
+                        tree.kill_children()
         # A full pipe can keep asyncio's process transport from completing.
         async with asyncio.timeout(5):
             while await reader.read(8192):

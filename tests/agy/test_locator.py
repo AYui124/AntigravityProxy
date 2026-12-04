@@ -139,3 +139,17 @@ async def test_permission_denied_executable_is_skipped(runtime, monkeypatch):
     monkeypatch.setattr(os, "access", can_access)
     assert await locator.discover() is None
     assert runtime.calls == []
+
+
+async def test_older_valid_persisted_candidate_precedes_managed(runtime):
+    locator, _ = runtime.manager()
+    old = runtime.binary(runtime.root / "older")
+    newest_valid = runtime.binary(runtime.root / "newest-valid")
+    runtime.binary(locator.managed_executable)
+    async with runtime.sessions.begin() as db:
+        for path in (old, newest_valid, runtime.root / "stale", Path("relative")):
+            db.add(
+                CliInstallation(executable_path=str(path), version="1", status="ready")
+            )
+            await db.flush()
+    assert (await locator.discover()).executable == newest_valid

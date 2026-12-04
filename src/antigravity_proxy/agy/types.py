@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 class AgyInstallation:
     executable: Path
     version: str
+    entrypoint: Path | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
