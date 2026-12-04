@@ -777,14 +777,18 @@ async def test_reap_completes_with_saturated_default_executor():
         await asyncio.gather(blocker, cleanup, return_exceptions=True)
 
 
-async def test_repeated_caller_cancellation_waits_for_one_reap_before_unlock(runtime):
+@pytest.mark.parametrize("signal_fails", [False, True])
+async def test_repeated_caller_cancellation_waits_for_one_reap_before_unlock(
+    runtime, signal_fails
+):
     import threading
 
-    from antigravity_proxy.agy.commands import _finish_posix_cleanup
+    from antigravity_proxy.agy.commands import _reap_posix_on_exit
 
     locator, manager = runtime.manager()
     path = runtime.binary(locator.managed_executable)
     loop = asyncio.get_running_loop()
+    command_started = asyncio.Event()
     entered = asyncio.Event()
     release = threading.Event()
     events = []
@@ -814,25 +818,38 @@ async def test_repeated_caller_cancellation_waits_for_one_reap_before_unlock(run
         def kill_children(self):
             events.append("children")
 
+    def kill_group(pgid):
+        events.append("signal")
+        if signal_fails:
+            raise OSError("signal failed")
+
     async def update(argv):
         if argv == (str(path), "update"):
             watcher = asyncio.create_task(asyncio.Event().wait())
-            await _finish_posix_cleanup(
+            async with _reap_posix_on_exit(
                 Leader(),
                 Tree(),
-                lambda pgid: events.append("signal"),
+                kill_group,
                 lambda pgid: False,
                 watcher,
-            )
+            ):
+                if signal_fails:
+                    command_started.set()
+                    await asyncio.Event().wait()
 
     runtime.hook = update
     caller = asyncio.create_task(manager.update())
+    if signal_fails:
+        await asyncio.wait_for(command_started.wait(), 2)
+        caller.cancel()
+        caller.cancel()
     await asyncio.wait_for(entered.wait(), 2)
     competitor = asyncio.create_task(manager.status())
     try:
-        for _ in range(3):
-            caller.cancel()
-            await asyncio.sleep(0)
+        if not signal_fails:
+            for _ in range(3):
+                caller.cancel()
+                await asyncio.sleep(0)
         done, _ = await asyncio.wait({caller, competitor}, timeout=0.15)
         assert not done, "cleanup must own the lifecycle lock while the reap is gated"
         assert events == ["observed", "signal", "children"]
@@ -877,3 +894,79 @@ async def test_expired_signal_deadline_allows_one_final_nonblocking_reap(monkeyp
     assert events[0] == "signal"
     assert events[-2:] == ["children", "poll"]
     assert events.count("poll") == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "cancel_during", "cleanup_error", "expected"),
+    [
+        ("cancel", False, TimeoutError(), asyncio.CancelledError),
+        ("cancel", False, OSError(), asyncio.CancelledError),
+        ("cancel", True, TimeoutError(), asyncio.CancelledError),
+        ("ok", True, OSError(), asyncio.CancelledError),
+        ("error", True, OSError(), asyncio.CancelledError),
+        ("ok", False, TimeoutError(), TimeoutError),
+        ("error", False, OSError(), LookupError),
+        ("error", False, None, LookupError),
+        ("ok", False, None, None),
+    ],
+)
+async def test_posix_cleanup_exception_precedence(
+    monkeypatch, command, cancel_during, cleanup_error, expected
+):
+    from antigravity_proxy.agy import commands
+
+    command_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    command_error = LookupError("command")
+    events = []
+
+    async def gated_cleanup(*args):
+        events.append("cleanup started")
+        cleanup_started.set()
+        await release_cleanup.wait()
+        events.append("cleanup settled")
+        if cleanup_error is not None:
+            raise cleanup_error
+        return 0
+
+    monkeypatch.setattr(commands, "_stop_group", gated_cleanup)
+
+    async def invoke():
+        watcher = asyncio.create_task(asyncio.Event().wait())
+        async with commands._reap_posix_on_exit(None, None, None, None, watcher):
+            command_started.set()
+            if command == "cancel":
+                await asyncio.Event().wait()
+            if command == "error":
+                raise command_error
+
+    async with asyncio.timeout(3):
+        caller = asyncio.create_task(invoke())
+        await command_started.wait()
+        if command == "cancel":
+            # Both requests arrive before the command can enter its finalizer.
+            caller.cancel("command")
+            caller.cancel("command")
+        await cleanup_started.wait()
+        if cancel_during:
+            caller.cancel("cleanup")
+            await asyncio.sleep(0)
+        assert not caller.done()
+        release_cleanup.set()
+        if expected is None:
+            await caller
+        else:
+            with pytest.raises(expected) as caught:
+                await caller
+            if expected is asyncio.CancelledError:
+                assert caught.value.args == (
+                    "command" if command == "cancel" else "cleanup",
+                )
+            if expected is LookupError:
+                assert caught.value is command_error
+            if expected is TimeoutError:
+                assert caught.value is cleanup_error
+            elif cleanup_error is not None:
+                assert caught.value.__cause__ is cleanup_error
+    assert events == ["cleanup started", "cleanup settled"]

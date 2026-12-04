@@ -6,8 +6,8 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import psutil  # type: ignore[import-untyped]
@@ -166,34 +166,51 @@ async def _stop_group(
 
 async def wait_for_cleanup[T](completion: asyncio.Future[T]) -> T:
     """Retain ownership across repeated cancellation until cleanup settles."""
-    cancelled = False
+    cancelled: asyncio.CancelledError | None = None
     while not completion.done():
         try:
             await asyncio.shield(completion)
-        except asyncio.CancelledError:
-            cancelled = True
+        except asyncio.CancelledError as exc:
+            cancelled = exc
         except Exception:
             break
-    if cancelled:
+    if cancelled is not None:
         if not completion.cancelled():
             completion.exception()
-        raise asyncio.CancelledError
+        raise cancelled
     return completion.result()
 
 
-async def _finish_posix_cleanup(
+@asynccontextmanager
+async def _reap_posix_on_exit(
     process: subprocess.Popen[bytes],
     tree: DescendantTracker,
     kill_group: Callable[[int], None],
     has_live_members: Callable[[int], bool],
     watcher: asyncio.Task[None],
-) -> int:
+) -> AsyncIterator[None]:
+    """Keep cancellation or a failing command primary until its group is reaped."""
+    primary: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        primary = exc
+
     watcher.cancel()
     cleanup = asyncio.create_task(
         _stop_group(process, tree, kill_group, has_live_members)
     )
-    await wait_for_cleanup(asyncio.gather(cleanup, watcher, return_exceptions=True))
-    return cleanup.result()
+    try:
+        await wait_for_cleanup(asyncio.gather(cleanup, watcher, return_exceptions=True))
+    except asyncio.CancelledError as exc:
+        if not isinstance(primary, asyncio.CancelledError):
+            primary = exc
+
+    if primary is not None:
+        if (cleanup_error := cleanup.exception()) is not None:
+            raise primary from cleanup_error
+        raise primary
+    cleanup.result()
 
 
 if sys.platform != "win32":
@@ -226,32 +243,33 @@ if sys.platform != "win32":
         assert process.stdout is not None
         tree = DescendantTracker(psutil.Process(process.pid))
         watcher = asyncio.create_task(tree.watch())
-        transport = None
-        try:
-            async with asyncio.timeout(timeout):
-                reader = asyncio.StreamReader()
-                protocol = asyncio.StreamReaderProtocol(reader)
-                transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-                    lambda: protocol, process.stdout
-                )
-                output = await _read_output(reader)
-                # A process can close stdout before it exits. Observe status
-                # without calling poll(), which would release our group identity.
-                while tree.root.status() != psutil.STATUS_ZOMBIE:
-                    await asyncio.sleep(0.01)
-        finally:
-            if transport is not None:
-                transport.close()
-            else:
-                process.stdout.close()
-            code = await _finish_posix_cleanup(
-                process,
-                tree,
-                lambda pgid: os.killpg(pgid, signal.SIGKILL),
-                _group_has_live_members,
-                watcher,
-            )
-        return CommandResult(code, output)
+        async with _reap_posix_on_exit(
+            process,
+            tree,
+            lambda pgid: os.killpg(pgid, signal.SIGKILL),
+            _group_has_live_members,
+            watcher,
+        ):
+            transport = None
+            try:
+                async with asyncio.timeout(timeout):
+                    reader = asyncio.StreamReader()
+                    protocol = asyncio.StreamReaderProtocol(reader)
+                    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                        lambda: protocol, process.stdout
+                    )
+                    output = await _read_output(reader)
+                    # A process can close stdout before it exits. Observe status
+                    # without calling poll(), which would release our group identity.
+                    while tree.root.status() != psutil.STATUS_ZOMBIE:
+                        await asyncio.sleep(0.01)
+            finally:
+                if transport is not None:
+                    transport.close()
+                else:
+                    process.stdout.close()
+        assert process.returncode is not None
+        return CommandResult(process.returncode, output)
 
 
 async def run_process(
