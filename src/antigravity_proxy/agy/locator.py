@@ -1,0 +1,162 @@
+import os
+import re
+import stat
+import sys
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+
+from antigravity_proxy.agy.commands import run_process
+from antigravity_proxy.agy.repository import InstallationRepository
+from antigravity_proxy.agy.types import AgyInstallation, ProcessRunner
+from antigravity_proxy.paths import AppPaths, ensure_private_data_dir
+
+_VERSION = re.compile(
+    r"(?:(?:agy|antigravity(?: cli)?)[ \t]+(?:version[ \t]+)?)?v?"
+    r"(\d{1,8}\.\d{1,8}\.\d{1,8}(?:[-+][a-z0-9.-]{1,40})?)",
+    re.IGNORECASE,
+)
+_ACP_USAGE = re.compile(r"^\s*usage:\s*(?:agy|antigravity)\s+acp(?:\s|$)", re.I | re.M)
+
+
+class AgyLocator:
+    def __init__(
+        self,
+        paths: AppPaths,
+        repository: InstallationRepository,
+        *,
+        runner: ProcessRunner = run_process,
+        platform: str = sys.platform,
+        environ: Mapping[str, str] | None = None,
+    ):
+        self.paths = paths
+        self.repository = repository
+        self.platform = platform
+        self.runner = runner
+        ambient = os.environ if environ is None else environ
+        # Windows environment names are case insensitive, including for
+        # injected mappings. Retain only discovery/system path inputs.
+        self.windows = platform == "win32"
+        keys = ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "SYSTEMROOT")
+        if self.windows:
+            self._ambient = {
+                k.upper(): ambient[k] for k in ambient if k.upper() in keys
+            }
+        else:
+            self._ambient = {k: ambient[k] for k in keys if k in ambient}
+
+    @property
+    def managed_executable(self) -> Path:
+        name = "agy.exe" if self.windows else "agy"
+        return self.paths.managed_install_dir(self.platform) / name
+
+    def environment(self) -> dict[str, str]:
+        home = self.paths.cli_home
+        temp = home / "tmp"
+        for directory in (self.paths.data_dir, home, temp):
+            ensure_private_data_dir(directory)
+        env = {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "TMPDIR": str(temp),
+            "TEMP": str(temp),
+            "TMP": str(temp),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "PATH": "/usr/bin:/bin",
+        }
+        if self.windows:
+            system = Path(self._ambient.get("SYSTEMROOT", ""))
+            if not system.is_absolute():
+                raise ValueError("absolute Windows system root required")
+            env.update(
+                {
+                    "SystemRoot": str(system),
+                    "WINDIR": str(system),
+                    "PATH": str(system / "System32"),
+                    "HOMEDRIVE": home.drive,
+                    "HOMEPATH": str(home)[len(home.drive) :],
+                    "LOCALAPPDATA": str(home / "AppData/Local"),
+                    "APPDATA": str(home / "AppData/Roaming"),
+                }
+            )
+        return env
+
+    def _candidates(self, explicit: Path | None, saved: Path | None) -> Iterator[Path]:
+        if explicit is not None:
+            yield Path(explicit)
+        if saved is not None:
+            yield saved
+        yield self.managed_executable
+        name = self.managed_executable.name
+        separator = ";" if self.windows else os.pathsep
+        for part in self._ambient.get("PATH", "").split(separator):
+            directory = Path(part)
+            if directory.is_absolute():
+                yield directory / name
+        base = self._ambient.get("LOCALAPPDATA" if self.windows else "HOME")
+        if base and Path(base).is_absolute():
+            yield Path(base) / ("agy/bin" if self.windows else ".local/bin") / name
+
+    def _resolve(self, path: Path) -> tuple[Path, tuple[int, int] | str] | None:
+        try:
+            target = path.resolve(strict=True)
+            info = target.stat()
+            if self.windows and target.suffix.lower() != ".exe":
+                return None
+            if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK):
+                if info.st_ino:
+                    return target, (info.st_dev, info.st_ino)
+                return target, str(target).casefold() if self.windows else str(target)
+        except (ValueError, OSError, RuntimeError):
+            pass
+        return None
+
+    async def probe(self, path: Path) -> AgyInstallation | None:
+        candidate = self._resolve(path)
+        return await self._probe(candidate[0]) if candidate else None
+
+    async def _probe(self, executable: Path) -> AgyInstallation | None:
+        env = self.environment()
+        try:
+            version = await self.runner(
+                (str(executable), "--version"),
+                env=env,
+                cwd=self.paths.cli_home,
+                timeout=5,
+            )
+            match = _VERSION.fullmatch(version.stdout.strip())
+            if version.returncode or not match:
+                return None
+            help_text = await self.runner(
+                (str(executable), "acp", "--help"),
+                env=env,
+                cwd=self.paths.cli_home,
+                timeout=5,
+            )
+            if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
+                return AgyInstallation(executable, match[1])
+        except (OSError, ValueError):
+            pass
+        return None
+
+    async def discover(
+        self, explicit_path: Path | None = None
+    ) -> AgyInstallation | None:
+        saved = await self.repository.latest_path()
+        seen: set[tuple[int, int] | str] = set()
+        for candidate in self._candidates(explicit_path, saved):
+            resolved = self._resolve(candidate)
+            if resolved is None:
+                continue
+            executable, key = resolved
+            if key in seen:
+                continue
+            seen.add(key)
+            installation = await self._probe(executable)
+            if installation is not None:
+                await self.repository.save(installation)
+                return installation
+        await self.repository.save(None)
+        return None

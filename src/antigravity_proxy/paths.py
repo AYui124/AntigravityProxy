@@ -35,6 +35,15 @@ class AppPaths:
     data_dir: Path
     database: Path
 
+    @property
+    def cli_home(self) -> Path:
+        return self.data_dir / "cli-home"
+
+    def managed_install_dir(self, platform: str) -> Path:
+        if platform == "win32":
+            return self.cli_home / "AppData" / "Local" / "agy" / "bin"
+        return self.cli_home / ".local" / "bin"
+
     @classmethod
     def from_data_dir(cls, data_dir: Path) -> AppPaths:
         root = data_dir.expanduser().resolve()
