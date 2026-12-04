@@ -1,52 +1,47 @@
 # AntigravityProxy
 
-AntigravityProxy 是一个使用 Python 开发的代理服务，计划通过 ACP 调用
-Antigravity CLI，并将其封装为可供外部系统调用的 Agent API。
+第一阶段提供基于 FastAPI 和 SQLite 的管理 API。管理员可以管理工作区、API 密钥、密钥与工作区的绑定、模型别名和系统设置。创建模型别名时，目标模型必须在应用注入的模型目录中。默认目录为空。
 
-> 项目目前处于早期开发阶段，接口设计和使用方式可能随实现推进而调整。
+## 本地开发
 
-## 项目目标
+在仓库根目录使用 Python 3.12 和 uv。以下命令安装开发依赖，并将 SQLite 数据库迁移到当前版本。
 
-- 通过 ACP 驱动 Antigravity CLI。
-- 将 CLI 能力封装为稳定、易集成的 Agent API。
-- 支持请求转发、执行状态管理和结果返回。
-- 为后续的流式响应、会话管理、认证和可观测性预留扩展空间。
-
-## 预期调用流程
-
-```text
-外部调用方
-    │
-    ▼
-AntigravityProxy Agent API
-    │
-    ▼
-ACP
-    │
-    ▼
-Antigravity CLI
+```sh
+uv sync
+uv run alembic upgrade head
 ```
 
-## 技术栈
+默认数据目录为当前目录下的 `data`。如需更换位置，请在运行迁移、服务和重置命令前设置 `ANTIGRAVITY_PROXY_DATA_DIR`。PowerShell 示例为 `$env:ANTIGRAVITY_PROXY_DATA_DIR = 'C:\antigravity-data'`，Linux shell 示例为 `export ANTIGRAVITY_PROXY_DATA_DIR="$HOME/antigravity-data"`。
 
-- Python
-- ACP
-- Antigravity CLI
+启动服务时也会自动运行迁移。以下命令在本机回环地址启动单个服务进程。
 
-具体的 Python 版本、Web 框架和依赖管理方案将在首个可运行版本中确定。
+```sh
+uv run uvicorn antigravity_proxy.main:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
 
-## 初步路线图
+本机可访问 `http://127.0.0.1:8000/health/live` 检查存活状态，正常响应为 `{"status":"ok"}`。管理会话使用 Secure Cookie，开发时通过受信任的反向代理终止 HTTPS，再将请求转发到上述监听地址。`--no-proxy-headers` 保留直接连接方的地址，供应用判断代理身份。需要使用转发的客户端地址时，在管理设置 `trusted_proxies` 中配置受信任代理的 CIDR。
 
-- [ ] 定义 Agent API 请求和响应模型
-- [ ] 接入 ACP 与 Antigravity CLI
-- [ ] 实现基础代理服务
-- [ ] 支持流式输出与任务状态查询
-- [ ] 增加配置、日志、错误处理和认证
-- [ ] 补充测试、部署说明和 API 文档
+## 管理员初始化和恢复
 
-## 开发状态
+1. 首次启动在本地终端输出一次性设置令牌。通过 HTTPS 向 `POST /admin/api/setup/totp` 提交 `token`，将返回的配置信息导入 Google Authenticator 或兼容的 TOTP 应用。
+2. 向 `POST /admin/api/setup/complete` 提交 `token`、`username`、`password` 和 `totp_code`，妥善保存返回的一次性恢复码。
+3. 向 `POST /admin/api/auth/login` 提交用户名和密码。使用返回的 `pending_id` 和新的动态码 `code` 完成 `POST /admin/api/auth/totp`，或使用一次性恢复码完成 `POST /admin/api/auth/recovery`。客户端应保存会话 Cookie，并在后续管理写请求中将返回的 `csrf_token` 作为 `X-CSRF-Token` 请求头发送。
 
-当前仓库已完成项目初始化，功能代码尚未开始实现。
+API 密钥的创建响应只返回一次完整密钥。后续可通过管理 API 查看密钥名称、前缀和状态。
+
+在服务所在机器上运行以下命令可撤销已有管理员会话，并在终端生成新的设置令牌。将 `./data` 换成该实例现有的数据目录，然后重新完成初始化步骤。
+
+```sh
+uv run antigravity-proxy admin-reset --data-dir ./data
+```
+
+## 开发检查
+
+```sh
+uv run ruff check .
+uv run mypy src
+uv run pytest -v
+```
 
 ## License
 
