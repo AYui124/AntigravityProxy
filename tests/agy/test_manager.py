@@ -700,9 +700,10 @@ async def test_group_cleanup_signals_original_pgid_until_gone_before_reaping():
         pid = 123
         returncode = None
 
-        def wait(self, timeout):
+        def poll(self):
             events.append("reaped")
             self.returncode = 0
+            return self.returncode
 
     class EmptyTree:
         def observe(self):
@@ -722,3 +723,157 @@ async def test_group_cleanup_signals_original_pgid_until_gone_before_reaping():
         await _stop_group(Launcher(), EmptyTree(), kill_group, lambda pgid: True) == 0
     )
     assert events == ["signal", "signal", "children", "reaped"]
+
+
+async def test_reap_completes_with_saturated_default_executor():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from antigravity_proxy.agy.commands import _stop_group
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    occupied = asyncio.Event()
+    release_worker = threading.Event()
+    events = []
+
+    def occupy_worker():
+        loop.call_soon_threadsafe(occupied.set)
+        release_worker.wait(5)
+
+    class Leader:
+        pid = 123
+        returncode = None
+
+        def poll(self):
+            events.append("poll")
+            self.returncode = 0
+            return 0
+
+        def wait(self, timeout):
+            return self.poll()
+
+    class Tree:
+        def observe(self):
+            pass
+
+        def kill_children(self):
+            events.append("children")
+
+    blocker = loop.run_in_executor(None, occupy_worker)
+    await asyncio.wait_for(occupied.wait(), 2)
+    cleanup = asyncio.create_task(
+        _stop_group(
+            Leader(), Tree(), lambda pgid: events.append("signal"), lambda pgid: False
+        )
+    )
+    try:
+        done, _ = await asyncio.wait({cleanup}, timeout=0.5)
+        assert done == {cleanup}, "reaping must not queue behind the default executor"
+        assert cleanup.result() == 0
+        assert events == ["signal", "children", "poll"]
+    finally:
+        release_worker.set()
+        await asyncio.gather(blocker, cleanup, return_exceptions=True)
+
+
+async def test_repeated_caller_cancellation_waits_for_one_reap_before_unlock(runtime):
+    import threading
+
+    from antigravity_proxy.agy.commands import _finish_posix_cleanup
+
+    locator, manager = runtime.manager()
+    path = runtime.binary(locator.managed_executable)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    events = []
+
+    class Leader:
+        pid = 321
+        returncode = None
+
+        def poll(self):
+            entered.set()
+            if release.is_set():
+                events.append("reaped")
+                self.returncode = 0
+            return self.returncode
+
+        def wait(self, timeout):
+            loop.call_soon_threadsafe(entered.set)
+            if release.wait(timeout):
+                events.append("reaped")
+                self.returncode = 0
+            return self.returncode
+
+    class Tree:
+        def observe(self):
+            events.append("observed")
+
+        def kill_children(self):
+            events.append("children")
+
+    async def update(argv):
+        if argv == (str(path), "update"):
+            watcher = asyncio.create_task(asyncio.Event().wait())
+            await _finish_posix_cleanup(
+                Leader(),
+                Tree(),
+                lambda pgid: events.append("signal"),
+                lambda pgid: False,
+                watcher,
+            )
+
+    runtime.hook = update
+    caller = asyncio.create_task(manager.update())
+    await asyncio.wait_for(entered.wait(), 2)
+    competitor = asyncio.create_task(manager.status())
+    try:
+        for _ in range(3):
+            caller.cancel()
+            await asyncio.sleep(0)
+        done, _ = await asyncio.wait({caller, competitor}, timeout=0.15)
+        assert not done, "cleanup must own the lifecycle lock while the reap is gated"
+        assert events == ["observed", "signal", "children"]
+    finally:
+        release.set()
+        results = await asyncio.gather(caller, competitor, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1].state == "ready"
+    assert events == ["observed", "signal", "children", "reaped"]
+    assert not manager._operation_lock().locked()
+
+
+async def test_expired_signal_deadline_allows_one_final_nonblocking_reap(monkeypatch):
+    from antigravity_proxy.agy import commands
+
+    monkeypatch.setattr(commands, "CLEANUP_TIMEOUT", 0.04, raising=False)
+    events = []
+
+    class Leader:
+        pid = 123
+
+        def poll(self):
+            events.append("poll")
+            return None
+
+    class Tree:
+        def observe(self):
+            pass
+
+        def kill_children(self):
+            events.append("children")
+
+    # The outer watchdog is independent of the production cleanup budget.
+    async with asyncio.timeout(1):
+        with pytest.raises(TimeoutError):
+            await commands._stop_group(
+                Leader(),
+                Tree(),
+                lambda pgid: events.append("signal"),
+                lambda pgid: True,
+            )
+    assert events[0] == "signal"
+    assert events[-2:] == ["children", "poll"]
+    assert events.count("poll") == 1

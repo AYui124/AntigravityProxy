@@ -16,6 +16,7 @@ from antigravity_proxy.agy.types import CommandResult
 
 MAX_TIMEOUT = 300
 MAX_OUTPUT = 65536
+CLEANUP_TIMEOUT = 5
 WINDOWS_INSTALLER = "https://antigravity.google/cli/install.ps1"
 POSIX_INSTALLER = "https://antigravity.google/cli/install.sh"
 
@@ -136,11 +137,12 @@ async def _stop_group(
     # Popen has not been polled or waited. Even an exited leader reserves
     # this PID/PGID until we reap it, so it cannot identify another group.
     pgid = process.pid
+    deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT
     try:
         tree.observe()
     finally:
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout_at(deadline):
                 while True:
                     try:
                         kill_group(pgid)
@@ -155,9 +157,43 @@ async def _stop_group(
             finally:
                 # Reap only after the final signal. Never signal a numeric
                 # PGID once the kernel can reuse our original leader PID.
-                await asyncio.to_thread(process.wait, 5)
+                async with asyncio.timeout_at(deadline):
+                    while process.poll() is None:
+                        await asyncio.sleep(0.01)
     assert process.returncode is not None
     return process.returncode
+
+
+async def wait_for_cleanup[T](completion: asyncio.Future[T]) -> T:
+    """Retain ownership across repeated cancellation until cleanup settles."""
+    cancelled = False
+    while not completion.done():
+        try:
+            await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    if cancelled:
+        if not completion.cancelled():
+            completion.exception()
+        raise asyncio.CancelledError
+    return completion.result()
+
+
+async def _finish_posix_cleanup(
+    process: subprocess.Popen[bytes],
+    tree: DescendantTracker,
+    kill_group: Callable[[int], None],
+    has_live_members: Callable[[int], bool],
+    watcher: asyncio.Task[None],
+) -> int:
+    watcher.cancel()
+    cleanup = asyncio.create_task(
+        _stop_group(process, tree, kill_group, has_live_members)
+    )
+    await wait_for_cleanup(asyncio.gather(cleanup, watcher, return_exceptions=True))
+    return cleanup.result()
 
 
 if sys.platform != "win32":
@@ -208,23 +244,14 @@ if sys.platform != "win32":
                 transport.close()
             else:
                 process.stdout.close()
-            watcher.cancel()
-            cleanup = asyncio.create_task(
-                _stop_group(
-                    process,
-                    tree,
-                    lambda pgid: os.killpg(pgid, signal.SIGKILL),
-                    _group_has_live_members,
-                )
+            code = await _finish_posix_cleanup(
+                process,
+                tree,
+                lambda pgid: os.killpg(pgid, signal.SIGKILL),
+                _group_has_live_members,
+                watcher,
             )
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await cleanup
-                raise
-            finally:
-                await asyncio.gather(watcher, return_exceptions=True)
-        return CommandResult(cleanup.result(), output)
+        return CommandResult(code, output)
 
 
 async def run_process(

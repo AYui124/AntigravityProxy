@@ -14,6 +14,7 @@ from antigravity_proxy.agy.commands import (
     WINDOWS_INSTALLER,
     check_timeout,
     installer_argv,
+    wait_for_cleanup,
 )
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.repository import InstallationRepository
@@ -148,22 +149,7 @@ class AgyManager:
             return installation
 
     async def _finish_change(self, path: Path) -> AgyInstallation | None:
-        # A caller can be cancelled more than once, including during SQLite
-        # commit. Keep ownership of the lock until the bounded worker finishes.
-        publication = asyncio.create_task(self._publish(path))
-        cancelled = False
-        while not publication.done():
-            try:
-                await asyncio.shield(publication)
-            except asyncio.CancelledError:
-                cancelled = True
-            except Exception:
-                break  # Retrieve the worker result after handling caller cancellation.
-        if cancelled:
-            if not publication.cancelled():
-                publication.exception()
-            raise asyncio.CancelledError
-        return publication.result()
+        return await wait_for_cleanup(asyncio.create_task(self._publish(path)))
 
     async def _change(
         self, command: tuple[str, ...], path: Path, progress: Progress | None
