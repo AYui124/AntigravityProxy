@@ -92,6 +92,54 @@ async def test_foreign_absolute_selectors_never_probe_filesystem(
             await service.resolve(owner, str(selector))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows lexical case aliases")
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["one-root", "two-roots"])
+async def test_case_alias_uses_only_stored_root_spelling(
+    database, tmp_path, monkeypatch, ambiguous
+):
+    from antigravity_proxy.db.models import Workspace
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    keys = ApiKeyService(database)
+    owner = await keys.authenticate((await keys.create("owner")).raw_key)
+    service = WorkspaceService(database)
+    root = tmp_path / "Project"
+    (root / "child").mkdir(parents=True)
+    workspace = await service.create(root, "project")
+    await service.bind(owner.id, workspace.id, True)
+    stored = Path(workspace.path)
+    if ambiguous:
+        # This pair can coexist on a case-sensitive Windows directory. Seed the
+        # second canonical spelling so standard NTFS can exercise the same boundary.
+        async with database.begin() as db:
+            second = Workspace(path=str(stored.with_name("project")), name="second")
+            db.add(second)
+            await db.flush()
+        await service.bind(owner.id, second.id, False)
+    selector = stored.with_name("PROJECT") / "child"
+    allowed = {str(stored), str(stored / "child")}
+
+    def guard(method):
+        def checked(path, *args, **kwargs):
+            if ambiguous or str(path) not in allowed:
+                pytest.fail("a non-authorized spelling reached the filesystem")
+            return method(path, *args, **kwargs)
+
+        return checked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", guard(Path.resolve))
+        patch.setattr(Path, "stat", guard(Path.stat))
+        if ambiguous:
+            with pytest.raises(ResourceError, match="workspace_denied"):
+                await service.resolve(owner, str(selector))
+        else:
+            resolved = await service.resolve(owner, str(selector))
+            assert str(resolved.path) == str(stored / "child")
+
+
 def directory_link(link, target):
     if os.name == "nt":
         # Junctions cross directory boundaries without symlink creation privileges.

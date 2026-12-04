@@ -32,23 +32,27 @@ def _ordinary_spelling(path: Path) -> Path:
     return path
 
 
-def _under_root(path: Path, root: Path) -> bool:
-    """Pure lexical preflight, including each parent traversal in the selector."""
-    if not path.is_relative_to(root):
-        return False
+def _anchored_path(path: Path, root: Path) -> Path | None:
+    """Keep the stored prefix and only take the validated suffix from the selector."""
+    try:
+        suffix = path.relative_to(root)
+    except ValueError:
+        return None
+    if suffix.anchor:
+        return None
     depth = 0
-    for part in path.relative_to(root).parts:
+    for part in suffix.parts:
         if part == "..":
             if depth == 0:
-                return False
+                return None
             depth -= 1
         else:
             if os.name == "nt" and (
                 part.endswith((" ", ".")) or ":" in part or Path(part).is_reserved()
             ):
-                return False
+                return None
             depth += 1
-    return True
+    return root / suffix
 
 
 def _directory(path: str | Path) -> Path:
@@ -176,10 +180,17 @@ class WorkspaceService(ResourceService):
             rows = list(await db.scalars(query))
         if selected_path is not None:
             lexical_path = _ordinary_spelling(selected_path)
-            rows = [row for row in rows if _under_root(lexical_path, Path(row.path))]
-            if not rows:
+            # WindowsPath equality folds case even for case-sensitive directories.
+            # Group by exact spelling and reject ambiguity before touching disk.
+            targets: dict[str, list[Workspace]] = {}
+            for row in rows:
+                anchored = _anchored_path(lexical_path, Path(row.path))
+                if anchored is not None:
+                    targets.setdefault(str(anchored), []).append(row)
+            if len(targets) != 1:
                 raise ResourceError("workspace_denied", 403)
-            selected_path = _directory(selected_path)
+            target, rows = targets.popitem()
+            selected_path = _directory(target)
         # Prefer the most specific bound root if allowed directory trees overlap.
         for row in sorted(rows, key=lambda item: len(item.path), reverse=True):
             try:
