@@ -334,7 +334,7 @@ agy -p /usage --output-format json
 
 官方 `agy` 在 Linux 使用 Secret Service/D-Bus 保存认证资料。Docker 交付必须包含可用的 D-Bus session 和 Secret Service/keyring daemon，并把 keyring 数据持久化；否则登录可能成功但重启后无法读取凭据。
 
-实现计划的第一阶段必须做一个部署 spike，验证：
+第二阶段必须完成 Secret Service/keyring 部署验证。这是第二阶段的阻断条件，验证通过并记录实测命令和结果后，才能宣称 Docker 部署就绪。验证项目如下。
 
 - 容器内 `agy acp --login` 可完成远程授权码登录。
 - 重启容器后 `agy` 能从持久化 keyring 静默登录。

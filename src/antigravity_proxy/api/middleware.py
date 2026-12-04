@@ -167,7 +167,7 @@ class RequestMiddleware:
             supplied[0]
             if len(supplied) == 1
             and _REQUEST_ID.fullmatch(supplied[0])
-            and not _ISSUED_API_KEY.fullmatch(supplied[0])
+            and not _ISSUED_API_KEY.search(supplied[0])
             else token_hex(16)
         )
         client_ip, scheme = _identity(scope, headers, scope["app"].state.proxy_networks)

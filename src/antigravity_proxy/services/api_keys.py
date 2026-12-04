@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from antigravity_proxy.db.models import ApiKey, KeyWorkspaceBinding, Request, Response
@@ -40,9 +41,18 @@ class ApiKeyPrincipal:
 
 def live_key() -> ColumnElement[bool]:
     now = datetime.now(UTC).replace(tzinfo=None)
-    return ApiKey.enabled.is_(True) & or_(
-        ApiKey.expires_at.is_(None), ApiKey.expires_at > now
+    return (
+        ApiKey.deleted_at.is_(None)
+        & ApiKey.enabled.is_(True)
+        & or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now)
     )
+
+
+async def require_key(db: AsyncSession, key_id: str) -> ApiKey:
+    key = await require_row(db, ApiKey, key_id)
+    if key.deleted_at is not None:
+        raise ResourceError("resource_not_found", 404)
+    return key
 
 
 def _key_digest(salt: str, raw: str) -> str:
@@ -56,6 +66,11 @@ class ApiKeyService(ResourceService):
         raw = prefix + "." + new_token()
         salt = secrets.token_hex(16)
         async with self.writer() as db:
+            # Old databases can contain duplicate prefixes. Reserve new ones
+            # against every identity, including tombstones, under the writer lock.
+            existing = select(ApiKey.id).where(ApiKey.prefix == prefix).limit(1)
+            if await db.scalar(existing) is not None:
+                raise ResourceError("resource_conflict", 409)
             key = ApiKey(
                 name=required_text(name),
                 prefix=prefix,
@@ -82,18 +97,22 @@ class ApiKeyService(ResourceService):
 
     async def list(self) -> list[ApiKeyInfo]:
         async with self.factory() as db:
-            rows = await db.scalars(select(ApiKey).order_by(ApiKey.name, ApiKey.id))
+            rows = await db.scalars(
+                select(ApiKey)
+                .where(ApiKey.deleted_at.is_(None))
+                .order_by(ApiKey.name, ApiKey.id)
+            )
             return [ApiKeyInfo.model_validate(row) for row in rows]
 
     async def get(self, key_id: str) -> ApiKeyInfo:
         async with self.factory() as db:
-            return ApiKeyInfo.model_validate(await require_row(db, ApiKey, key_id))
+            return ApiKeyInfo.model_validate(await require_key(db, key_id))
 
     async def update(
         self, key_id: str, *, name: str | None = None, enabled: bool | None = None
     ) -> ApiKeyInfo:
         async with self.writer() as db:
-            row = await require_row(db, ApiKey, key_id)
+            row = await require_key(db, key_id)
             if name is not None:
                 row.name = required_text(name)
             if enabled is not None:
@@ -105,13 +124,16 @@ class ApiKeyService(ResourceService):
 
     async def delete(self, key_id: str) -> None:
         async with self.writer() as db:
-            row = await require_row(db, ApiKey, key_id)
+            row = await require_key(db, key_id)
             await db.execute(
                 delete(KeyWorkspaceBinding).where(
                     KeyWorkspaceBinding.api_key_id == key_id
                 )
             )
-            await db.delete(row)
+            row.deleted_at = datetime.now(UTC).replace(tzinfo=None)
+            row.enabled = False
+            # A unique, non-verifying sentinel replaces the original salted hash.
+            row.key_hash = "!deleted/" + row.id
 
     async def owned_response(
         self, principal: ApiKeyPrincipal, response_id: str

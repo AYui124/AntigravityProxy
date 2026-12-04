@@ -12,7 +12,7 @@ from antigravity_proxy.db.session import create_engine, run_migrations, session_
 from antigravity_proxy.logging import configure_logging
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.security.secrets import new_token
-from antigravity_proxy.services.admin_auth import AdminAuthService
+from antigravity_proxy.services.admin_auth import AdminAuthService, print_setup_token
 from antigravity_proxy.services.system_settings import SystemSettingsService
 from antigravity_proxy.settings import Settings, load_settings
 
@@ -21,7 +21,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     token_generator: Callable[[], str] = new_token,
-    output_sink: Callable[[str], None] = print,
+    output_sink: Callable[[str], None] = print_setup_token,
     model_catalog: Callable[[], Collection[str]] = tuple,
 ) -> FastAPI:
     config = settings if settings is not None else load_settings()
@@ -30,10 +30,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        paths.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run_migrations(config.database_url)
         engine = create_engine(config)
         try:
+            run_migrations(config.database_url)
             factory = session_factory(engine)
             app.state.session_factory = factory
             public = await SystemSettingsService(factory, config.trusted_proxies).get()

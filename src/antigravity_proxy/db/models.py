@@ -67,6 +67,7 @@ class ApiKey(Identified, Timestamped, Base):
     name: Mapped[str]
     prefix: Mapped[str] = mapped_column(index=True)
     key_hash: Mapped[str] = mapped_column(unique=True)
+    deleted_at: Mapped[datetime | None]
     enabled: Mapped[bool] = mapped_column(default=True)
     expires_at: Mapped[datetime | None]
     last_used_at: Mapped[datetime | None]

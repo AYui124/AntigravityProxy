@@ -1,7 +1,10 @@
+from contextlib import redirect_stdout
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from sqlalchemy.engine import make_url
 
+from antigravity_proxy.main import create_app
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
 
@@ -23,3 +26,19 @@ def test_database_url_preserves_literal_percent_escape(tmp_path: Path):
 
     assert database is not None
     assert Path(database).parent == data_dir.resolve()
+
+
+def test_redirected_setup_output_is_visible_during_lifespan(tmp_path):
+    output = tmp_path / "stdout"
+    app = create_app(Settings(data_dir=tmp_path / "data"))
+    with (
+        output.open("w", buffering=8192) as sink,
+        redirect_stdout(sink),
+        TestClient(app) as client,
+    ):
+        # Use a second file handle before lifespan exit or a manual flush.
+        # Keep the credential and enrollment payload out of assertion diagnostics.
+        visible = client.post(
+            "/admin/api/setup/totp", json={"token": output.read_text().strip()}
+        ).is_success
+        assert visible, "setup credential was not usable from redirected stdout"

@@ -1,3 +1,4 @@
+import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import delete, select, update
 
 from antigravity_proxy.db.models import ApiKey, KeyWorkspaceBinding, Workspace
-from antigravity_proxy.services.api_keys import ApiKeyPrincipal, live_key
+from antigravity_proxy.services.api_keys import ApiKeyPrincipal, live_key, require_key
 from antigravity_proxy.services.resources import (
     ResourceError,
     ResourceService,
@@ -73,10 +74,53 @@ def _directory(path: str | Path) -> Path:
     raise ResourceError("workspace_denied", 403)
 
 
+@dataclass(frozen=True)
+class _WorkspaceRoot:
+    id: str
+    name: str
+    path: str
+
+
+def _resolve_directory(
+    rows: list[_WorkspaceRoot], selected_path: Path | None
+) -> ResolvedWorkspace:
+    if selected_path is not None:
+        lexical_path = _ordinary_spelling(selected_path)
+        # WindowsPath equality folds case even for case-sensitive directories.
+        # Group by exact spelling and reject ambiguity before touching disk.
+        targets: dict[str, list[_WorkspaceRoot]] = {}
+        for row in rows:
+            anchored = _anchored_path(lexical_path, Path(row.path))
+            if anchored is not None:
+                targets.setdefault(str(anchored), []).append(row)
+        if len(targets) != 1:
+            raise ResourceError("workspace_denied", 403)
+        target, rows = targets.popitem()
+        selected_path = _directory(target)
+    # Prefer the most specific bound root if allowed directory trees overlap.
+    for row in sorted(rows, key=lambda item: len(item.path), reverse=True):
+        try:
+            root = _directory(row.path)
+        except ResourceError:
+            continue
+        # Refuse a stored root which has since become a symlink or junction.
+        if str(root) != row.path:
+            continue
+        path = selected_path or root
+        # resolve(strict=True) obtains the real component spelling on Windows.
+        # Comparing component strings avoids WindowsPath's case folding in
+        # case-sensitive directories and rejects sibling prefix matches.
+        if path.parts[: len(root.parts)] == root.parts:
+            return ResolvedWorkspace(row.id, row.name, root, path)
+    raise ResourceError("workspace_denied", 403)
+
+
 class WorkspaceService(ResourceService):
     async def create(self, path: str | Path, name: str) -> Workspace:
+        name = required_text(name)
+        directory = await asyncio.to_thread(_directory, path)
         async with self.writer() as db:
-            row = Workspace(name=required_text(name), path=str(_directory(path)))
+            row = Workspace(name=name, path=str(directory))
             db.add(row)
             await db.flush()
             return row
@@ -97,12 +141,18 @@ class WorkspaceService(ResourceService):
         path: str | None = None,
         enabled: bool | None = None,
     ) -> Workspace:
+        directory = None
+        if path is not None:
+            # Check existence before probing a replacement path, then read the
+            # current row again under BEGIN IMMEDIATE after validation.
+            await self.get(workspace_id)
+            directory = await asyncio.to_thread(_directory, path)
         async with self.writer() as db:
             row = await require_row(db, Workspace, workspace_id)
             if name is not None:
                 row.name = required_text(name)
-            if path is not None:
-                row.path = str(_directory(path))
+            if directory is not None:
+                row.path = str(directory)
             if enabled is not None:
                 row.enabled = enabled
             return row
@@ -119,7 +169,7 @@ class WorkspaceService(ResourceService):
 
     async def bindings(self, key_id: str) -> list[KeyWorkspaceBinding]:
         async with self.factory() as db:
-            await require_row(db, ApiKey, key_id)
+            await require_key(db, key_id)
             return list(
                 await db.scalars(
                     select(KeyWorkspaceBinding)
@@ -130,7 +180,7 @@ class WorkspaceService(ResourceService):
 
     async def bind(self, key_id: str, workspace_id: str, default: bool) -> None:
         async with self.writer() as db:
-            await require_row(db, ApiKey, key_id)
+            await require_key(db, key_id)
             await require_row(db, Workspace, workspace_id)
             if default:
                 await db.execute(
@@ -158,52 +208,44 @@ class WorkspaceService(ResourceService):
                 raise ResourceError("resource_not_found", 404)
             await db.delete(row)
 
-    async def resolve(
-        self, principal: ApiKeyPrincipal, selector: str | None = None
-    ) -> ResolvedWorkspace:
+    async def _candidates(
+        self, key_id: str, selector: str | None, selected_path: Path | None
+    ) -> list[_WorkspaceRoot]:
         query = (
             select(Workspace)
             .join(KeyWorkspaceBinding)
             .join(ApiKey)
-            .where(ApiKey.id == principal.id, live_key(), Workspace.enabled.is_(True))
+            .where(ApiKey.id == key_id, live_key())
         )
-        selected_path = None
         if selector is None:
             query = query.where(KeyWorkspaceBinding.is_default.is_(True))
-        elif Path(selector).is_absolute():
-            selected_path = Path(selector)
-        else:
-            query = query.where(
-                (Workspace.id == selector) | (Workspace.name == selector)
+        elif selected_path is None:
+            # A bound ID is authoritative even if disabled or its root has
+            # since been replaced. Never fall back to its namesake.
+            exact = Workspace.id == selector
+            query = (
+                query.where(exact | (Workspace.name == selector))
+                .order_by(exact.desc())
+                .limit(1)
             )
         async with self.factory() as db:
-            rows = list(await db.scalars(query))
-        if selected_path is not None:
-            lexical_path = _ordinary_spelling(selected_path)
-            # WindowsPath equality folds case even for case-sensitive directories.
-            # Group by exact spelling and reject ambiguity before touching disk.
-            targets: dict[str, list[Workspace]] = {}
-            for row in rows:
-                anchored = _anchored_path(lexical_path, Path(row.path))
-                if anchored is not None:
-                    targets.setdefault(str(anchored), []).append(row)
-            if len(targets) != 1:
-                raise ResourceError("workspace_denied", 403)
-            target, rows = targets.popitem()
-            selected_path = _directory(target)
-        # Prefer the most specific bound root if allowed directory trees overlap.
-        for row in sorted(rows, key=lambda item: len(item.path), reverse=True):
-            try:
-                root = _directory(row.path)
-            except ResourceError:
-                continue
-            # Refuse a stored root which has since become a symlink or junction.
-            if str(root) != row.path:
-                continue
-            path = selected_path or root
-            # resolve(strict=True) obtains the real component spelling on Windows.
-            # Comparing component strings avoids WindowsPath's case folding in
-            # case-sensitive directories and rejects sibling prefix matches.
-            if path.parts[: len(root.parts)] == root.parts:
-                return ResolvedWorkspace(row.id, row.name, root, path)
-        raise ResourceError("workspace_denied", 403)
+            rows = await db.scalars(query.order_by(Workspace.id))
+            return [
+                _WorkspaceRoot(row.id, row.name, row.path)
+                for row in rows
+                if row.enabled
+            ]
+
+    async def resolve(
+        self, principal: ApiKeyPrincipal, selector: str | None = None
+    ) -> ResolvedWorkspace:
+        selected_path = Path(selector) if selector is not None else None
+        if selected_path is not None and not selected_path.is_absolute():
+            selected_path = None
+        roots = await self._candidates(principal.id, selector, selected_path)
+        resolved = await asyncio.to_thread(_resolve_directory, roots, selected_path)
+        # Revocation, a new default, or a changed bound root can race a slow
+        # filesystem. Re-read authorization (including expiry) after the probe.
+        if roots != await self._candidates(principal.id, selector, selected_path):
+            raise ResourceError("workspace_denied", 403)
+        return resolved

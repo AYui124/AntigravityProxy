@@ -1,10 +1,17 @@
+import os
 import sqlite3
+import stat
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
 from pathlib import Path
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +28,7 @@ from antigravity_proxy.db.models import (
     Workspace,
 )
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
+from antigravity_proxy.main import create_app
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
 
@@ -62,7 +70,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0002_auth_audit",
+            "0003_key_tombstones",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")
@@ -243,3 +251,122 @@ async def test_usage_rollup_survives_detail_expiry(migrated_settings: Settings) 
             rollup.total_tokens,
         ) == (20, 14, 110)
         assert (rollup.total_latency_ms, rollup.latency_sample_count) == (250, 2)
+
+
+def test_cli_migration_requests_private_mode_on_first_mkdir(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(data_dir))
+    requested = []
+    mkdir = os.mkdir
+
+    def record_mkdir(path, mode=0o777, **kwargs):
+        if Path(path) == data_dir:
+            requested.append(mode)
+        return mkdir(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", record_mkdir)
+    command.upgrade(Config("alembic.ini"), "head")
+    assert requested[0] == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_posix_migration_first_and_startup_tighten_only_data_dir(tmp_path, monkeypatch):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o755)
+    data_dir = parent / "data"
+    monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(data_dir))
+    previous = os.umask(0o022)
+    try:
+        command.upgrade(Config("alembic.ini"), "head")
+        assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+        data_dir.chmod(0o755)
+        command.upgrade(Config("alembic.ini"), "head")
+        assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+        data_dir.chmod(0o755)
+        with TestClient(create_app(output_sink=lambda _: None)):
+            assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    finally:
+        os.umask(previous)
+
+
+def test_upgrade_populated_previous_head_preserves_keys_and_links(
+    tmp_path, monkeypatch
+):
+    settings = Settings(data_dir=tmp_path / "upgrade")
+    database = AppPaths.from_settings(settings).database
+    monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(database.parent))
+    config = Config("alembic.ini")
+    command.upgrade(config, "0002_auth_audit")
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        # Prefixes were indexed but not unique at the previous revision.
+        db.executemany(
+            "INSERT INTO api_keys(id, name, prefix, key_hash, enabled) "
+            "VALUES (?, 'legacy', 'common', ?, 1)",
+            [("first", "one"), ("other", "two")],
+        )
+        db.execute(
+            "INSERT INTO requests(id, api_key_id, protocol, status) "
+            "VALUES ('req', 'first', 'responses', 'done')"
+        )
+        db.execute(
+            "INSERT INTO responses(id, request_id, status, model) "
+            "VALUES ('resp', 'req', 'done', 'm')"
+        )
+        db.execute(
+            "INSERT INTO usage_rollups(id, period, bucket_start, api_key_id, protocol, "
+            "model, status, request_count, input_tokens, output_tokens) "
+            "VALUES ('bucket', 'hour', '2026-01-01', 'first', 'responses', "
+            "'m', 'done', 1, 2, 3)"
+        )
+        db.commit()
+    command.upgrade(config, "head")
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0003_key_tombstones",
+        )
+        assert db.execute(
+            "SELECT id, prefix, key_hash, enabled, deleted_at FROM api_keys ORDER BY id"
+        ).fetchall() == [
+            ("first", "common", "one", 1, None),
+            ("other", "common", "two", 1, None),
+        ]
+        assert db.execute(
+            "SELECT api_key_id FROM requests JOIN responses ON requests.id=request_id"
+        ).fetchone() == ("first",)
+        assert db.execute("SELECT api_key_id FROM usage_rollups").fetchone() == (
+            "first",
+        )
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_crash_during_write_keeps_only_committed_setting_and_revision(tmp_path):
+    settings = Settings(data_dir=tmp_path / "crash")
+    run_migrations(settings.database_url)
+    database = AppPaths.from_settings(settings).database
+    with closing(sqlite3.connect(database)) as db:
+        revision = db.execute("SELECT version_num FROM alembic_version").fetchone()
+        db.execute("INSERT INTO system_settings VALUES ('committed', '1')")
+        db.commit()
+    child = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE system_settings SET value='2' WHERE key='committed'")
+db.execute("INSERT INTO system_settings VALUES ('incomplete', zeroblob(65536))")
+db.execute("UPDATE alembic_version SET version_num='unfinished'")
+os._exit(73)
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(database)], timeout=15)
+    assert result.returncode == 73
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT key, value FROM system_settings").fetchall() == [
+            ("committed", 1)
+        ]
+        assert (
+            db.execute("SELECT version_num FROM alembic_version").fetchone() == revision
+        )
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)

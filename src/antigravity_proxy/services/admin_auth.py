@@ -103,6 +103,10 @@ def _datetime(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, UTC).replace(tzinfo=None)
 
 
+def print_setup_token(token: str) -> None:
+    print(token, flush=True)
+
+
 class AdminAuthService:
     def __init__(
         self,
@@ -160,7 +164,9 @@ class AdminAuthService:
         )
         return token
 
-    async def initialize(self, *, output_sink: Callable[[str], None] = print) -> None:
+    async def initialize(
+        self, *, output_sink: Callable[[str], None] = print_setup_token
+    ) -> None:
         async with self._writer() as db:
             if (await db.scalar(select(models.Administrator.id))) is not None:
                 return
@@ -170,7 +176,9 @@ class AdminAuthService:
             db.add(models.AuthAuditEvent(action="setup_issued", outcome="success"))
         output_sink(token)
 
-    async def reset(self, *, output_sink: Callable[[str], None] = print) -> None:
+    async def reset(
+        self, *, output_sink: Callable[[str], None] = print_setup_token
+    ) -> None:
         async with self._audited("reset") as db:
             await db.execute(
                 update(models.AdminSession)

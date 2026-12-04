@@ -1,11 +1,33 @@
 from __future__ import annotations
 
+import os
+import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from antigravity_proxy.settings import Settings
+
+
+def ensure_private_data_dir(data_dir: Path) -> None:
+    directory = data_dir.expanduser()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        # Pin the configured leaf while tightening older installations. Never
+        # chmod ancestors or follow a replacement symlink to an unrelated dir.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid():
+                raise PermissionError("The configured data directory has another owner")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                    raise PermissionError("Cannot secure the configured data directory")
+        finally:
+            os.close(fd)
 
 
 @dataclass(frozen=True)

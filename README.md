@@ -19,7 +19,7 @@ uv run alembic upgrade head
 uv run uvicorn antigravity_proxy.main:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
-本机可访问 `http://127.0.0.1:8000/health/live` 检查存活状态，正常响应为 `{"status":"ok"}`。管理会话使用 Secure Cookie，开发时通过受信任的反向代理终止 HTTPS，再将请求转发到上述监听地址。`--no-proxy-headers` 保留直接连接方的地址，供应用判断代理身份。需要使用转发的客户端地址时，在管理设置 `trusted_proxies` 中配置受信任代理的 CIDR。
+本机可访问 `http://127.0.0.1:8000/health/live` 检查存活状态，正常响应为 `{"status":"ok"}`。管理会话使用 Secure Cookie，开发时通过受信任的反向代理终止 HTTPS，再将请求转发到上述监听地址。`--no-proxy-headers` 保留直接连接方的地址，供应用判断代理身份。受信任的边缘代理必须剥离或覆盖客户端传入的 `Forwarded` 和所有 `X-Forwarded-*` 请求头，只向应用转发代理自己确认的客户端地址和协议。需要使用转发的客户端地址时，在管理设置 `trusted_proxies` 中配置受信任代理的 CIDR。修改 CIDR 后需重启服务才能生效。
 
 ## 管理员初始化和恢复
 

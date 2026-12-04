@@ -198,6 +198,7 @@ def test_mounted_admin_success_keeps_no_store(tmp_path):
         "trace-agp_0011223344556677.T8Qp9wrz",
         "agp_0011223344556677.T8Qp9wrz",
         pytest.param(None, id="issued-api-key"),
+        pytest.param("wrapped-key", id="decorated-issued-api-key"),
     ],
 )
 def test_internal_error_is_correlated_and_safe(tmp_path, capsys, supplied):
@@ -209,25 +210,30 @@ def test_internal_error_is_correlated_and_safe(tmp_path, capsys, supplied):
 
     with TestClient(app, raise_server_exceptions=False) as client:
         value = supplied
-        if supplied is None:
+        secret_id = supplied in (None, "wrapped-key")
+        if secret_id:
             service = ApiKeyService(app.state.session_factory)
-            value = client.portal.call(service.create, "correlation-test").raw_key
+            raw = client.portal.call(service.create, "correlation-test").raw_key
+            value = raw if supplied is None else f"edge.{raw}.retry"
         response = client.get("/broken", headers={"X-Request-ID": value})
     assert response.status_code == 500
     effective = response.headers["X-Request-ID"]
-    if supplied is None:
-        assert effective != value
-        assert value not in response.text
+    if secret_id:
+        if raw in effective or raw in response.text:
+            capsys.readouterr()
+            pytest.fail("issued key exposed by correlation ID", pytrace=False)
     else:
         assert effective == supplied
     assert response.json()["error"]["request_id"] == effective
     assert response.json()["error"]["code"] == "internal_server_error"
     assert "G47kPm3r" not in response.text
-    assert_failure_event(capsys, response)
+    assert_failure_event(capsys, response, raw if secret_id else None)
 
 
-def assert_failure_event(capsys, response):
+def assert_failure_event(capsys, response, private_value=None):
     captured = capsys.readouterr().err
+    if private_value and private_value in captured:
+        pytest.fail("issued key exposed in request log", pytrace=False)
     assert "G47kPm3r" not in captured
     assert list(map(json.loads, captured.splitlines())) == [
         {

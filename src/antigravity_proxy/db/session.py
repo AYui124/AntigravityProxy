@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from antigravity_proxy.paths import ensure_private_data_dir
 from antigravity_proxy.settings import Settings
 
 
@@ -26,22 +27,27 @@ def _configure_sqlite(engine: Engine) -> None:
             cursor.close()
 
 
-def _prepare_url(database_url: str) -> URL:
+def _prepare_url(database_url: str, data_dir: Path | None) -> URL:
     url = make_url(database_url)
     if url.get_backend_name() != "sqlite" or not url.database:
         raise ValueError("Expected a SQLite URL with a database path")
-    Path(url.database).parent.mkdir(parents=True, exist_ok=True)
+    if data_dir is not None:
+        ensure_private_data_dir(data_dir)
+    else:
+        # A URL override can point into a shared directory. Only set mode when
+        # creating its parent, never change permissions on an existing parent.
+        Path(url.database).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     return url
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
-    engine = create_async_engine(_prepare_url(settings.database_url))
+    engine = create_async_engine(_prepare_url(settings.database_url, settings.data_dir))
     _configure_sqlite(engine.sync_engine)
     return engine
 
 
-def migration_engine(database_url: str) -> Engine:
-    url = _prepare_url(database_url).set(drivername="sqlite+pysqlite")
+def migration_engine(database_url: str, *, data_dir: Path | None = None) -> Engine:
+    url = _prepare_url(database_url, data_dir).set(drivername="sqlite+pysqlite")
     engine = create_sync_engine(url)
     _configure_sqlite(engine)
     return engine

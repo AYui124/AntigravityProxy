@@ -1,5 +1,7 @@
+import asyncio
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -185,3 +187,77 @@ async def test_windows_drive_and_case_alias_is_same_workspace(database, tmp_path
         await service.create(str(root).swapcase(), "two")
     with pytest.raises(ResourceError, match="resource_conflict"):
         await service.create("\\\\?\\" + str(root), "extended")
+
+
+@pytest.mark.parametrize("long_id_path", [False, True])
+async def test_exact_workspace_id_wins_over_bound_name(
+    database, tmp_path, long_id_path
+):
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    keys = ApiKeyService(database)
+    owner = await keys.authenticate((await keys.create("owner")).raw_key)
+    service = WorkspaceService(database)
+    short, long = tmp_path / "s", tmp_path / "longer-directory"
+    short.mkdir()
+    long.mkdir()
+    exact = await service.create(long if long_id_path else short, "exact")
+    shadow = await service.create(short if long_id_path else long, exact.id)
+    await service.bind(owner.id, shadow.id, True)
+    await service.bind(owner.id, exact.id, False)
+    assert (await service.resolve(owner, exact.id)).id == exact.id
+    await service.update(exact.id, enabled=False)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        await service.resolve(owner, exact.id)
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "resolve"])
+async def test_blocked_workspace_probe_allows_other_writer(
+    database, tmp_path, monkeypatch, operation
+):
+    from antigravity_proxy.services import workspaces
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+
+    keys = ApiKeyService(database)
+    owner = await keys.authenticate((await keys.create("owner")).raw_key)
+    service = workspaces.WorkspaceService(database)
+    root, other = tmp_path / "root", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    row = await service.create(root, "root")
+    await service.bind(owner.id, row.id, True)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    directory = workspaces._directory
+
+    def slow_probe(path):
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(5):
+            raise TimeoutError("filesystem probe blocked concurrent work")
+        return directory(path)
+
+    monkeypatch.setattr(workspaces, "_directory", slow_probe)
+    if operation == "create":
+        pending = asyncio.create_task(service.create(other, "other"))
+    elif operation == "update":
+        pending = asyncio.create_task(service.update(row.id, path=str(other)))
+    else:
+        pending = asyncio.create_task(service.resolve(owner))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # A real independent SQLite writer must finish while the probe is paused.
+        await asyncio.wait_for(keys.set_enabled(owner.id, False), timeout=3)
+        if operation == "update":
+            await asyncio.wait_for(service.delete(row.id), timeout=3)
+    finally:
+        release.set()
+        if operation == "create":
+            assert (await pending).name == "other"
+        else:
+            code = "resource_not_found" if operation == "update" else "workspace_denied"
+            with pytest.raises(ResourceError, match=code):
+                await pending
