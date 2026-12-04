@@ -3,7 +3,7 @@ import re
 import stat
 import sys
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 
 from antigravity_proxy.agy.commands import run_process
@@ -112,9 +112,11 @@ class AgyLocator:
 
     async def probe(self, path: Path) -> AgyInstallation | None:
         candidate = self._resolve(path)
-        return await self._probe(candidate[0]) if candidate else None
+        return await self._probe(candidate[0], path) if candidate else None
 
-    async def _probe(self, executable: Path) -> AgyInstallation | None:
+    async def _probe(
+        self, executable: Path, entrypoint: Path
+    ) -> AgyInstallation | None:
         env = self.environment()
         try:
             version = await self.runner(
@@ -133,7 +135,7 @@ class AgyLocator:
                 timeout=5,
             )
             if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
-                return AgyInstallation(executable, match[1])
+                return AgyInstallation(executable, match[1], entrypoint.absolute())
         except (OSError, ValueError):
             pass
         return None
@@ -142,32 +144,21 @@ class AgyLocator:
         self, explicit_path: Path | None = None
     ) -> AgyInstallation | None:
         saved = await self.repository.persisted_paths()
-        system = tuple(self._system_candidates())
-        explicit = (Path(explicit_path),) if explicit_path is not None else ()
+        explicit = ((Path(explicit_path), None),) if explicit_path is not None else ()
+        system = ((path, None) for path in self._system_candidates())
         seen: set[tuple[int, int] | str] = set()
-        for candidate in (*explicit, *saved, *system):
+        for candidate, expected in chain(explicit, saved, system):
             resolved = self._resolve(candidate)
             if resolved is None:
                 continue
             executable, key = resolved
+            if expected is not None and executable != expected:
+                continue
             if key in seen:
                 continue
             seen.add(key)
-            installation = await self._probe(executable)
+            installation = await self._probe(executable, candidate)
             if installation is not None:
-                entrypoint = candidate.absolute()
-                # A persisted path contains only the target. Recover a matching
-                # platform entry point before an updater can switch its symlink.
-                if (
-                    candidate in saved
-                    and entrypoint == executable
-                    and candidate not in explicit
-                ):
-                    for alias in system:
-                        if alias != executable and self._resolve(alias) == resolved:
-                            entrypoint = alias
-                            break
-                installation = replace(installation, entrypoint=entrypoint)
                 await self.repository.save(installation)
                 return installation
         await self.repository.save(None)

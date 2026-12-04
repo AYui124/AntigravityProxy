@@ -398,7 +398,8 @@ async def test_installer_staging_checks_native_acl_under_permissive_temp(runtime
         "$a.SetAccessRule((New-Object "
         "System.Security.AccessControl.FileSystemAccessRule("
         "(New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')), "
-        "'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))); "
+        "'ReadAndExecute,DeleteSubdirectoriesAndFiles',"
+        "'ContainerInherit,ObjectInherit','None','Allow'))); "
         "Set-Acl -LiteralPath $env:TARGET -AclObject $a",
         temp,
     )
@@ -409,6 +410,18 @@ async def test_installer_staging_checks_native_acl_under_permissive_temp(runtime
             assert ";;;WD)" not in sddl
             assert ";;;BU)" not in sddl
         assert destination.parent != temp
+        for path in (destination, destination.parent):
+            moved = path.with_name(path.name + "-moved")
+            try:
+                path.rename(moved)
+            except PermissionError as exc:
+                assert exc.winerror == 32  # ERROR_SHARING_VIOLATION
+            else:
+                moved.rename(path)
+                pytest.fail("pinned installer path could be renamed")
+        with pytest.raises(PermissionError) as error:
+            destination.unlink()
+        assert error.value.winerror == 32
         destination.write_bytes(b"fixture")
 
     loc, manager = runtime.manager("win32", downloader=inspect)
@@ -538,3 +551,174 @@ async def test_production_download_validates_response(
     else:
         with pytest.raises((OSError, ValueError)):
             await operation
+
+
+def _replace_directory_link(link, target):
+    if os.name == "nt":
+        import _winapi
+
+        if link.exists():
+            link.rmdir()
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.unlink(missing_ok=True)
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_restart_does_not_guess_entrypoint_from_ambiguous_aliases(
+    runtime, legacy
+):
+    from sqlalchemy import select
+
+    from antigravity_proxy.db.models import CliInstallation
+
+    chosen = runtime.root / "administrator-link"
+    locator, _ = runtime.manager()
+    managed = locator.managed_executable.parent
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    v1, v2, decoy = [
+        runtime.binary(runtime.root / v / "agy") for v in ("v1", "v2", "decoy")
+    ]
+    _replace_directory_link(chosen, v1.parent)
+    _replace_directory_link(managed, v1.parent)
+    if legacy:
+        async with runtime.sessions.begin() as session:
+            session.add(
+                CliInstallation(
+                    id="agy", executable_path=str(v1), version="1.2.3", status="ready"
+                )
+            )
+    else:
+        await locator.discover(chosen / "agy")
+
+    async def update(argv):
+        if argv == (str(v1), "update"):
+            _replace_directory_link(chosen, v2.parent)
+            _replace_directory_link(managed, decoy.parent)
+
+    runtime.hook = update
+    _, restarted = runtime.manager()
+    expected = v1 if legacy else v2
+    assert (await restarted.update()).installation.executable == expected
+    async with runtime.sessions() as session:
+        row = (await session.scalars(select(CliInstallation))).one()
+        assert row.executable_path == str(expected)
+        assert row.entrypoint_path == str(v1 if legacy else chosen / "agy")
+
+
+async def test_slow_fallback_cannot_leave_removed_binary_ready(runtime, monkeypatch):
+    from sqlalchemy import select
+
+    from antigravity_proxy.db.models import CliInstallation
+
+    active = runtime.binary(runtime.root / "primary")
+    _, manager = runtime.manager(explicit=active)
+    historical = [runtime.binary(runtime.root / str(i)) for i in range(3)]
+    async with runtime.sessions.begin() as session:
+        for path in historical:
+            session.add(
+                CliInstallation(executable_path=str(path), version="1", status="ready")
+            )
+    visited = []
+
+    async def update(argv):
+        if argv == (str(active), "update"):
+            active.unlink()
+        if argv[-1] == "--version" and Path(argv[0]) in historical:
+            visited.append(argv[0])
+            if len(visited) > 1:
+                await asyncio.Event().wait()
+            raise OSError("invalid candidate")
+
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda seconds: timeout(min(0.25, seconds)))
+    runtime.hook = update
+    with pytest.raises((TimeoutError, DomainError)):
+        await manager.update()
+    assert len(visited) >= 2
+    async with runtime.sessions() as session:
+        row = (
+            await session.scalars(
+                select(CliInstallation).where(CliInstallation.id == "agy")
+            )
+        ).one()
+        assert (row.status, row.executable_path, row.version) == ("missing", None, None)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows SID equivalence")
+async def test_network_service_numeric_sid_matches_descriptor_alias():
+    from antigravity_proxy.agy import staging
+
+    staging._validate_sddl("O:NSD:P(A;OICI;FA;;;NS)", "S-1-5-20", True)
+    with pytest.raises(PermissionError):
+        staging._validate_sddl("O:NSD:P(A;OICI;FA;;;LS)", "S-1-5-20", True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native POSIX process groups")
+async def test_immediate_launcher_exit_keeps_original_group_owned(
+    tmp_path, monkeypatch
+):
+    import psutil
+
+    from antigravity_proxy.agy.commands import DescendantTracker, run_process
+
+    # Force the gap between observations: cleanup must work with zero sampled children.
+    monkeypatch.setattr(DescendantTracker, "observe", lambda self: None)
+    python = str(Path(sys.executable).absolute())
+    fixture = (
+        "import subprocess,sys,psutil; from pathlib import Path; "
+        "p=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(12)']); "
+        "Path('identity').write_text(f'{p.pid} {psutil.Process(p.pid).create_time()}')"
+    )
+    with pytest.raises(TimeoutError):
+        await run_process(
+            (python, "-I", "-c", fixture),
+            env={"HOME": str(tmp_path)},
+            cwd=tmp_path,
+            timeout=1,
+        )
+    pid, born = (tmp_path / "identity").read_text().split()
+    try:
+        child = psutil.Process(int(pid))
+    except psutil.NoSuchProcess:
+        return
+    if child.create_time() == float(born):
+        try:
+            assert child.status() == psutil.STATUS_ZOMBIE
+        finally:
+            if child.is_running():
+                child.kill()
+
+
+async def test_group_cleanup_signals_original_pgid_until_gone_before_reaping():
+    from antigravity_proxy.agy.commands import _stop_group
+
+    events = []
+
+    class Launcher:
+        pid = 123
+        returncode = None
+
+        def wait(self, timeout):
+            events.append("reaped")
+            self.returncode = 0
+
+    class EmptyTree:
+        def observe(self):
+            pass
+
+        def kill_children(self):
+            events.append("children")
+
+    def kill_group(pgid):
+        assert pgid == Launcher.pid
+        assert "reaped" not in events
+        events.append("signal")
+        if len(events) == 2:
+            raise ProcessLookupError
+
+    assert (
+        await _stop_group(Launcher(), EmptyTree(), kill_group, lambda pgid: True) == 0
+    )
+    assert events == ["signal", "signal", "children", "reaped"]

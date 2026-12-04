@@ -153,3 +153,24 @@ async def test_older_valid_persisted_candidate_precedes_managed(runtime):
             )
             await db.flush()
     assert (await locator.discover()).executable == newest_valid
+
+
+@pytest.mark.parametrize("relative", [True, False])
+async def test_persisted_entrypoint_must_match_recorded_absolute_target(
+    runtime, relative
+):
+    locator, _ = runtime.manager()
+    old = runtime.binary(runtime.root / "old")
+    other = runtime.binary(runtime.root / "different")
+    fallback = runtime.binary(locator.managed_executable)
+    async with runtime.sessions.begin() as db:
+        db.add(
+            CliInstallation(
+                executable_path=str(old),
+                entrypoint_path="relative" if relative else str(other),
+                version="1",
+                status="ready",
+            )
+        )
+    assert (await locator.discover()).executable == fallback
+    assert all(call[0][0] == str(fallback) for call in runtime.calls)

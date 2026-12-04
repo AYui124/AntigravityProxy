@@ -226,6 +226,7 @@ class CliInstallation(Identified, Timestamped, Base):
     __tablename__ = "cli_installations"
 
     executable_path: Mapped[str | None]
+    entrypoint_path: Mapped[str | None]
     version: Mapped[str | None]
     status: Mapped[str]
 

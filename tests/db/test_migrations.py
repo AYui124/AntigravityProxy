@@ -70,7 +70,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0003_key_tombstones",
+            "0004_cli_entrypoint",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")
@@ -325,7 +325,7 @@ def test_upgrade_populated_previous_head_preserves_keys_and_links(
     command.upgrade(config, "head")
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0003_key_tombstones",
+            "0004_cli_entrypoint",
         )
         assert db.execute(
             "SELECT id, prefix, key_hash, enabled, deleted_at FROM api_keys ORDER BY id"
@@ -370,3 +370,50 @@ os._exit(73)
             db.execute("SELECT version_num FROM alembic_version").fetchone() == revision
         )
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_cli_entrypoint_upgrade_and_schema_parity(tmp_path, populated):
+    config = Config("alembic.ini")
+    settings = Settings(data_dir=tmp_path)
+    config.attributes["database_url"] = settings.database_url
+    database = AppPaths.from_settings(settings).database
+    command.upgrade(config, "0003_key_tombstones")
+    with closing(sqlite3.connect(database)) as db:
+        if populated:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute(
+                "INSERT INTO cli_installations(id, executable_path, version, status) "
+                "VALUES ('legacy', '/opt/agy', '1.0.0', 'ready')"
+            )
+            db.execute(
+                "INSERT INTO cli_health_snapshots "
+                "(id, installation_id, status, details) "
+                "VALUES ('h','legacy','ready','{}')"
+            )
+            db.execute(
+                "INSERT INTO cli_quota_snapshots(id, installation_id, details) "
+                "VALUES ('q','legacy','{}')"
+            )
+            db.commit()
+    command.upgrade(config, "head")
+    with closing(sqlite3.connect(database)) as db:
+        columns = {
+            row[1]: row for row in db.execute("PRAGMA table_info(cli_installations)")
+        }
+        assert "entrypoint_path" in columns and not columns["entrypoint_path"][3]
+        if populated:
+            assert db.execute(
+                "SELECT executable_path, entrypoint_path, version, status FROM "
+                "cli_installations WHERE id='legacy'"
+            ).fetchone() == ("/opt/agy", None, "1.0.0", "ready")
+            for table in ("cli_health_snapshots", "cli_quota_snapshots"):
+                assert db.execute(
+                    f"SELECT installation_id FROM {table}"
+                ).fetchone() == ("legacy",)
+                assert any(
+                    row[2:5] == ("cli_installations", "installation_id", "id")
+                    for row in db.execute(f"PRAGMA foreign_key_list({table})")
+                )
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    command.check(config)

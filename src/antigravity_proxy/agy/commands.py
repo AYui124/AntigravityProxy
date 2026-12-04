@@ -4,7 +4,9 @@ import asyncio
 import math
 import os
 import signal
+import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -115,13 +117,114 @@ class DescendantTracker:
             with suppress(psutil.NoSuchProcess):
                 child.kill()
 
-    def owns_process_group(self) -> bool:
-        if sys.platform != "win32":
-            for member in (self.root, *self.descendants):
-                with suppress(ProcessLookupError, psutil.NoSuchProcess):
-                    if os.getpgid(member.pid) == self.root.pid and member.is_running():
-                        return True
+
+async def _read_output(reader: asyncio.StreamReader) -> str:
+    output = bytearray()
+    while chunk := await reader.read(8192):
+        if len(output) + len(chunk) > MAX_OUTPUT:
+            raise ValueError("CLI output limit exceeded")
+        output.extend(chunk)
+    return output.decode("utf-8", errors="replace")
+
+
+async def _stop_group(
+    process: subprocess.Popen[bytes],
+    tree: DescendantTracker,
+    kill_group: Callable[[int], None],
+    has_live_members: Callable[[int], bool],
+) -> int:
+    # Popen has not been polled or waited. Even an exited leader reserves
+    # this PID/PGID until we reap it, so it cannot identify another group.
+    pgid = process.pid
+    try:
+        tree.observe()
+    finally:
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        kill_group(pgid)
+                    except ProcessLookupError:
+                        break
+                    if not has_live_members(pgid):
+                        break  # remaining zombies cannot execute or fork
+                    await asyncio.sleep(0.01)
+        finally:
+            try:
+                tree.kill_children()
+            finally:
+                # Reap only after the final signal. Never signal a numeric
+                # PGID once the kernel can reuse our original leader PID.
+                await asyncio.to_thread(process.wait, 5)
+    assert process.returncode is not None
+    return process.returncode
+
+
+if sys.platform != "win32":
+
+    def _group_has_live_members(pgid: int) -> bool:
+        for member in psutil.process_iter():
+            with suppress(ProcessLookupError, psutil.NoSuchProcess):
+                if (
+                    os.getpgid(member.pid) == pgid
+                    and member.status() != psutil.STATUS_ZOMBIE
+                ):
+                    return True
         return False
+
+    async def _run_posix(
+        argv: tuple[str, ...], env: dict[str, str], cwd: Path, timeout: float
+    ) -> CommandResult:
+        # asyncio's child watcher reaps an exited launcher before its helpers
+        # necessarily close stdout. Own waitpid so PGID ownership spans cleanup.
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            shell=False,
+        )
+        assert process.stdout is not None
+        tree = DescendantTracker(psutil.Process(process.pid))
+        watcher = asyncio.create_task(tree.watch())
+        transport = None
+        try:
+            async with asyncio.timeout(timeout):
+                reader = asyncio.StreamReader()
+                protocol = asyncio.StreamReaderProtocol(reader)
+                transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                    lambda: protocol, process.stdout
+                )
+                output = await _read_output(reader)
+                # A process can close stdout before it exits. Observe status
+                # without calling poll(), which would release our group identity.
+                while tree.root.status() != psutil.STATUS_ZOMBIE:
+                    await asyncio.sleep(0.01)
+        finally:
+            if transport is not None:
+                transport.close()
+            else:
+                process.stdout.close()
+            watcher.cancel()
+            cleanup = asyncio.create_task(
+                _stop_group(
+                    process,
+                    tree,
+                    lambda pgid: os.killpg(pgid, signal.SIGKILL),
+                    _group_has_live_members,
+                )
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+            finally:
+                await asyncio.gather(watcher, return_exceptions=True)
+        return CommandResult(cleanup.result(), output)
 
 
 async def run_process(
@@ -130,38 +233,27 @@ async def run_process(
     check_timeout(timeout)
     if not argv or not Path(argv[0]).is_absolute():
         raise ValueError("absolute executable required")
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=cwd,
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=sys.platform != "win32",
-        creationflags=0x00000004 if sys.platform == "win32" else 0,  # CREATE_SUSPENDED
-    )
-    reader = process.stdout
-    assert reader is not None
-    job = None
-    tree = None
-    watcher = None
-    try:
-        if sys.platform == "win32":
+    if sys.platform != "win32":
+        return await _run_posix(argv, env, cwd, timeout)
+    else:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=0x00000004,  # CREATE_SUSPENDED
+        )
+        reader = process.stdout
+        assert reader is not None
+        job = None
+        try:
             job = _attach(process.pid)
-        else:
-            with suppress(psutil.NoSuchProcess):
-                tree = DescendantTracker(psutil.Process(process.pid))
-                watcher = asyncio.create_task(tree.watch())
-        async with asyncio.timeout(timeout):
-            output = bytearray()
-            while chunk := await reader.read(8192):
-                if len(output) + len(chunk) > MAX_OUTPUT:
-                    raise ValueError("CLI output limit exceeded")
-                output.extend(chunk)
-            code = await process.wait()
-            return CommandResult(code, output.decode("utf-8", errors="replace"))
-    finally:
-        if sys.platform == "win32":
+            async with asyncio.timeout(timeout):
+                output = await _read_output(reader)
+                return CommandResult(await process.wait(), output)
+        finally:
             if job is not None:
                 try:
                     if not _terminate(job, 1):
@@ -170,26 +262,8 @@ async def run_process(
                     _close(job)
             elif process.returncode is None:
                 process.kill()
-        elif tree is not None:
-            assert watcher is not None
-            watcher.cancel()
-            try:
-                with suppress(asyncio.CancelledError):
-                    await watcher
-            finally:
-                try:
-                    tree.observe()
-                finally:
-                    # Kill the original group while a known identity still
-                    # owns it, and separately kill descendants outside it.
-                    try:
-                        if tree.owns_process_group():
-                            with suppress(ProcessLookupError):
-                                os.killpg(process.pid, signal.SIGKILL)
-                    finally:
-                        tree.kill_children()
-        # A full pipe can keep asyncio's process transport from completing.
-        async with asyncio.timeout(5):
-            while await reader.read(8192):
-                pass
-            await process.wait()
+            # A full pipe can keep asyncio's process transport from completing.
+            async with asyncio.timeout(5):
+                while await reader.read(8192):
+                    pass
+                await process.wait()

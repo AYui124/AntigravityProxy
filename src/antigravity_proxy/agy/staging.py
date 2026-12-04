@@ -36,6 +36,9 @@ if sys.platform == "win32":
         ctypes.POINTER(_dword),
     )
     _sid_text = _api(_security, "ConvertSidToStringSidW", wintypes.BOOL, _ptr, _out)
+    _parse_sid = _api(
+        _security, "ConvertStringSidToSidW", wintypes.BOOL, wintypes.LPCWSTR, _out
+    )
     _parse_sd = _api(
         _security,
         "ConvertStringSecurityDescriptorToSecurityDescriptorW",
@@ -137,9 +140,24 @@ if sys.platform == "win32":
         finally:
             _free(text)
             _free(descriptor)
+        _validate_sddl(sddl, sid, directory)
+
+    def _numeric_sid(value: str) -> str:
+        binary, text = _ptr(), _ptr()
+        if not _parse_sid(value, ctypes.byref(binary)):
+            raise PermissionError("invalid installer staging SID")
+        try:
+            if not _sid_text(binary, ctypes.byref(text)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return ctypes.wstring_at(text)
+        finally:
+            _free(text)
+            _free(binary)
+
+    def _validate_sddl(sddl: str, sid: str, directory: bool) -> None:
         owner, _, dacl = sddl.partition("D:")
-        authorized = {sid, "SY", "BA"}
-        if owner.removeprefix("O:") not in authorized or (
+        authorized = {sid, "S-1-5-18", "S-1-5-32-544"}
+        if _numeric_sid(owner.removeprefix("O:")) not in authorized or (
             directory and not dacl.startswith("P")
         ):
             raise PermissionError("installer staging owner or DACL is unsafe")
@@ -148,13 +166,13 @@ if sys.platform == "win32":
             raise PermissionError("installer staging DACL is missing")
         for ace in aces:
             kind, _, rights, _, _, trustee = ace.split(";")
-            if kind != "A" or rights != "FA" or trustee not in authorized:
+            if kind != "A" or rights != "FA" or _numeric_sid(trustee) not in authorized:
                 raise PermissionError("installer staging grants unexpected access")
 
     def _pin(stack: ExitStack, path: Path, sid: str, *, directory: bool) -> None:
-        # READ_CONTROL, share read/write only, OPEN_EXISTING, BACKUP_SEMANTICS
-        # and OPEN_REPARSE_POINT. Keep the handles open through execution.
-        handle = _open(str(path), 0x20000, 3, None, 3, 0x02200000, None)
+        # READ_CONTROL + FILE_READ_DATA/FILE_LIST_DIRECTORY, share read/write only.
+        # OPEN_EXISTING with BACKUP_SEMANTICS and OPEN_REPARSE_POINT.
+        handle = _open(str(path), 0x20001, 3, None, 3, 0x02200000, None)
         if handle == _ptr(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         stack.callback(_close, handle)

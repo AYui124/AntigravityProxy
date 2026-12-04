@@ -140,6 +140,8 @@ class AgyManager:
         async with asyncio.timeout(30):
             installation = await self.locator.probe(path)
             if installation is None:
+                # Publish known loss before probing fallbacks that can time out.
+                await self.locator.repository.save(None)
                 await self.locator.discover(self.explicit_path)
             else:
                 await self.locator.repository.save(installation)
