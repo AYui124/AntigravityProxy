@@ -16,10 +16,16 @@ uv run alembic upgrade head
 启动服务时也会自动运行迁移。以下命令在本机回环地址启动单个服务进程。
 
 ```sh
-uv run uvicorn antigravity_proxy.main:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers
+uv run uvicorn antigravity_proxy.main:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers --ws-max-size 8192
 ```
 
 本机可访问 `http://127.0.0.1:8000/health/live` 检查存活状态，正常响应为 `{"status":"ok"}`。管理会话使用 Secure Cookie，开发时通过受信任的反向代理终止 HTTPS，再将请求转发到上述监听地址。`--no-proxy-headers` 保留直接连接方的地址，供应用判断代理身份。受信任的边缘代理必须剥离或覆盖客户端传入的 `Forwarded` 和所有 `X-Forwarded-*` 请求头，只向应用转发代理自己确认的客户端地址和协议。需要使用转发的客户端地址时，在管理设置 `trusted_proxies` 中配置受信任代理的 CIDR。修改 CIDR 后需重启服务才能生效。
+
+## 远程 CLI 登录
+
+已登录的管理员客户端可通过同源的 `wss://<主机>/admin/api/agy/login` 建立连接。边缘代理应保留公开的 Host，并按上文配置受信任代理和 HTTPS 来源协议。连接携带现有管理员 Cookie，URL 不带查询参数。接受连接后的 5 秒内发送 JSON 文本帧 `{"type":"csrf","token":"<会话的 csrf_token>"}`。服务端返回 `{"type":"url","value":"<授权链接>"}` 和 `{"type":"prompt","value":"authorization_code"}`，只在收到提示后发送一次 `{"type":"code","code":"<一次性授权码>"}`。取消时发送 `{"type":"cancel"}` 或关闭连接。
+
+服务端以 `status` 事件返回最终状态。`completed` 表示 CLI 退出码为 0，`busy` 表示已有登录进程。其余状态为 `unavailable`、`cancelled`、`timed_out`、`output_limit` 或 `failed`。容器重启后的认证配额验证步骤见 [密钥环验证说明](deploy/keyring-spike/README.md)。
 
 ## 管理员初始化和恢复
 

@@ -1,0 +1,289 @@
+import asyncio
+import logging
+import sys
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import psutil
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from antigravity_proxy.agy.login_process import open_terminal
+from antigravity_proxy.agy.manager import AgyManager
+from antigravity_proxy.agy.types import AgyInstallation, AgyStatus
+from antigravity_proxy.api.admin.auth import COOKIE
+from antigravity_proxy.db import models
+from antigravity_proxy.main import create_app
+from antigravity_proxy.security.secrets import csrf_token, digest
+from antigravity_proxy.settings import Settings
+
+ENDPOINT = "wss://testserver/admin/api/agy/login"
+ORIGIN = {"origin": "https://testserver"}
+TOKEN = "test-only-admin-session"
+CSRF = csrf_token(TOKEN)
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    from antigravity_proxy.agy.manager import AgyManager
+    from antigravity_proxy.agy.types import AgyStatus
+
+    calls = []
+
+    async def missing(self):
+        calls.append(True)
+        return AgyStatus("missing", None)
+
+    monkeypatch.setattr(AgyManager, "status", missing)
+    app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
+    with TestClient(
+        app, base_url="https://testserver", client=("127.0.0.1", 4777)
+    ) as client:
+
+        async def seed():
+            async with app.state.session_factory.begin() as db:
+                admin = models.Administrator(
+                    username="fixture", password_hash="fixture"
+                )
+                db.add(admin)
+                await db.flush()
+                for token, state in (
+                    (TOKEN, "ok"),
+                    ("revoked", "revoked"),
+                    ("expired", "expired"),
+                ):
+                    now = datetime.now(UTC).replace(tzinfo=None)
+                    db.add(
+                        models.AdminSession(
+                            admin_id=admin.id,
+                            token_hash=digest(token),
+                            expires_at=now
+                            + timedelta(days=-1 if state == "expired" else 1),
+                            revoked_at=now if state == "revoked" else None,
+                        )
+                    )
+
+        client.portal.call(seed)
+        yield client, calls
+
+
+@pytest.mark.parametrize(
+    ("token", "origin", "suffix", "code"),
+    [
+        ("", "https://testserver", "", 4401),
+        ("revoked", "https://testserver", "", 4401),
+        ("expired", "https://testserver", "", 4401),
+        (TOKEN, "https://other.example", "", 4403),
+        (TOKEN, "null", "", 4403),
+        (TOKEN, "https://testserver:0", "", 4403),
+        (TOKEN, "", "", 4403),
+        (TOKEN, "https://testserver", "?sample=fixture", 4403),
+    ],
+)
+def test_preaccept_denial(web, token, origin, suffix, code):
+    client, calls = web
+    client.cookies.set(COOKIE, token)
+    with pytest.raises(WebSocketDisconnect) as denied:
+        with client.websocket_connect(ENDPOINT + suffix, headers={"origin": origin}):
+            pytest.fail("handshake unexpectedly accepted")
+    assert denied.value.code == code
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "frame", ["bad", "binary", "oversize", "wrong", "timeout", "revoked"]
+)
+def test_first_frame_proof_blocks_process(web, frame):
+    client, calls = web
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as ws:
+        if frame == "binary":
+            ws.send_bytes(b"{}")
+        elif frame == "oversize":
+            ws.send_text("x" * 9000)
+        elif frame == "wrong":
+            ws.send_json({"type": "csrf", "token": "another-session"})
+        elif frame == "revoked":
+            assert (
+                client.post(
+                    "/admin/api/auth/logout", headers={"X-CSRF-Token": CSRF}
+                ).status_code
+                == 204
+            )
+            ws.send_json({"type": "csrf", "token": CSRF})
+        elif frame == "bad":
+            ws.send_text("1")
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == (4401 if frame == "revoked" else 4403)
+    assert not calls
+
+
+def test_valid_proof_starts_once_and_sends_terminal_status(web):
+    client, calls = web
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        assert ws.receive_json() == {"type": "status", "value": "unavailable"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_tls_terminating_proxy_uses_existing_trusted_proxy_rules(web, trusted):
+    from antigravity_proxy.api.middleware import proxy_networks
+
+    client, calls = web
+    client.app.state.proxy_networks = proxy_networks(
+        ["127.0.0.1/32"] if trusted else []
+    )
+    endpoint = ENDPOINT.replace("wss://", "ws://")
+    # The TLS edge forwards the browser's cookie to the internal ws:// hop.
+    headers = {**ORIGIN, "cookie": f"{COOKIE}={TOKEN}", "X-Forwarded-Proto": "https"}
+    if trusted:
+        with client.websocket_connect(endpoint, headers=headers) as ws:
+            ws.send_json({"type": "csrf", "token": CSRF})
+            assert ws.receive_json() == {"type": "status", "value": "unavailable"}
+        assert len(calls) == 1
+    else:
+        with pytest.raises(WebSocketDisconnect) as denied:
+            with client.websocket_connect(endpoint, headers=headers):
+                pytest.fail("untrusted forwarded scheme accepted")
+        assert denied.value.code == 4403 and not calls
+
+
+PRIVATE = "4/fake-private-sample"
+AUTH_URL = "https://accounts.google.com/o/oauth2/auth?state=fake-private-link"
+
+
+@pytest.mark.parametrize("action", ["submit", "cancel", "disconnect", "revoke", "bad"])
+def test_authenticated_socket_controls_only_its_child(web, action, monkeypatch, capsys):
+    client, _ = web
+    slot = client.app.state.agy_login
+    home = slot.manager.locator.paths.cli_home
+    pid_file = home / "pid"
+    exits = []
+
+    async def ready(_manager):
+        return AgyStatus("ready", AgyInstallation(Path(sys.executable), "fixture"))
+
+    @asynccontextmanager
+    async def launch(argv, *, env, cwd):
+        assert argv[1:] == ("acp", "--login")
+        program = f"""
+import os, sys, time
+from pathlib import Path
+Path('pid').write_text(str(os.getpid()))
+print({AUTH_URL!r})
+print("Enter code:", flush=True)
+code=input()
+print("sensitive arbitrary terminal text", code)
+sys.exit(0 if code == {PRIVATE!r} else 2)
+"""
+        try:
+            async with open_terminal(
+                (sys.executable, "-I", "-u", "-c", program), env=env, cwd=cwd
+            ) as term:
+                yield term
+        finally:
+            exits.append(True)
+
+    monkeypatch.setattr(AgyManager, "status", ready)
+    slot.opener = launch
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        assert ws.receive_json() == {"type": "url", "value": AUTH_URL}
+        assert ws.receive_json() == {"type": "prompt", "value": "authorization_code"}
+        process = psutil.Process(int(pid_file.read_text()))
+        with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as other:
+            other.send_json({"type": "csrf", "token": CSRF})
+            assert other.receive_json() == {"type": "status", "value": "busy"}
+        if action == "submit":
+            ws.send_json({"type": "code", "code": PRIVATE})
+            assert ws.receive_json() == {"type": "status", "value": "completed"}
+        elif action == "cancel":
+            ws.send_json({"type": "cancel"})
+            assert ws.receive_json() == {"type": "status", "value": "cancelled"}
+        elif action == "revoke":
+            assert (
+                client.post(
+                    "/admin/api/auth/logout", headers={"X-CSRF-Token": CSRF}
+                ).status_code
+                == 204
+            )
+            ws.send_json({"type": "code", "code": PRIVATE})
+            with pytest.raises(WebSocketDisconnect) as denied:
+                ws.receive_json()
+            assert denied.value.code == 4401
+        elif action == "bad":
+            ws.send_json({"type": "code", "code": "foo\nbar"})
+            with pytest.raises(WebSocketDisconnect) as denied:
+                ws.receive_json()
+            assert denied.value.code == 4400
+
+    # TestClient can cancel the ASGI handler as it closes. Observe the joined child.
+    async def settled():
+        async with asyncio.timeout(5):
+            while slot.active is not None:
+                await asyncio.sleep(0.01)
+
+    client.portal.call(settled)
+    assert exits == [True]
+    with suppress(psutil.NoSuchProcess):
+        assert process.status() == psutil.STATUS_ZOMBIE
+    logs = str(capsys.readouterr())
+    for sensitive in (
+        PRIVATE,
+        AUTH_URL,
+        TOKEN,
+        CSRF,
+        "sensitive arbitrary terminal text",
+    ):
+        assert sensitive not in logs
+        assert all(
+            sensitive.encode() not in file.read_bytes()
+            for file in home.parent.glob("*.sqlite3*")
+        )
+
+
+def test_lifespan_shutdown_cancels_inflight_login(tmp_path, monkeypatch):
+    from antigravity_proxy.agy.login import AgyLoginSession
+
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def discover(_manager):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(AgyManager, "status", discover)
+    app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
+    with TestClient(app) as client:
+        slot = app.state.agy_login
+        session = AgyLoginSession(slot)
+        assert client.portal.call(session.start)
+        client.portal.call(started.wait)
+    assert slot.closed and slot.active is None and stopped.is_set()
+
+
+def test_protocol_trace_cannot_log_private_handshake_or_frames(
+    tmp_path, monkeypatch, capsys
+):
+    # Uvicorn --log-level trace installs an unfiltered ASGI scope logger and
+    # the websockets backend dumps request targets and frame data at DEBUG.
+    server = logging.getLogger("uvicorn.error")
+    asgi = logging.getLogger("uvicorn.asgi")
+    monkeypatch.setattr(server, "level", 5)
+    monkeypatch.setattr(asgi, "level", 5)
+    create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
+    assert not asgi.isEnabledFor(5)
+    server.debug("< GET %s HTTP/1.1", "/admin/api/agy/login?" + PRIVATE)
+    assert PRIVATE not in capsys.readouterr().err

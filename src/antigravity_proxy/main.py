@@ -3,7 +3,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from antigravity_proxy.api.admin import api_keys, models, workspaces
+from antigravity_proxy.agy.login import LoginSlot
+from antigravity_proxy.agy.manager import AgyManager
+from antigravity_proxy.api.admin import agy_login, api_keys, models, workspaces
 from antigravity_proxy.api.admin import settings as admin_settings
 from antigravity_proxy.api.admin.auth import router as auth_router
 from antigravity_proxy.api.errors import register_error_handlers
@@ -43,7 +45,13 @@ def create_app(
             )
             await service.initialize(output_sink=output_sink)
             app.state.admin_auth = service
-            yield
+            manager = AgyManager.from_settings(config, factory)
+            app.state.agy_manager = manager
+            app.state.agy_login = LoginSlot(manager)
+            try:
+                yield
+            finally:
+                await app.state.agy_login.shutdown()
         finally:
             await engine.dispose()
 
@@ -55,6 +63,7 @@ def create_app(
     app.state.paths = paths
     app.state.model_catalog = model_catalog
     app.include_router(auth_router)
+    app.include_router(agy_login.router)
     app.include_router(api_keys.router)
     app.include_router(workspaces.router)
     app.include_router(models.router)

@@ -44,6 +44,11 @@ class AgyLocator:
             }
         else:
             self._ambient = {k: ambient[k] for k in keys if k in ambient}
+            address = ambient.get("DBUS_SESSION_BUS_ADDRESS")
+            # Only the dedicated CLI home's Unix socket may host its keyring.
+            expected = "unix:path=" + (paths.cli_home / ".run" / "bus").as_posix()
+            if address == expected and not any(c in expected for c in (",", ";", "%")):
+                self._ambient["DBUS_SESSION_BUS_ADDRESS"] = address
 
     @property
     def managed_executable(self) -> Path:
@@ -82,6 +87,8 @@ class AgyLocator:
                     "APPDATA": str(home / "AppData/Roaming"),
                 }
             )
+        elif "DBUS_SESSION_BUS_ADDRESS" in self._ambient:
+            env["DBUS_SESSION_BUS_ADDRESS"] = self._ambient["DBUS_SESSION_BUS_ADDRESS"]
         return env
 
     def _system_candidates(self) -> Iterator[Path]:

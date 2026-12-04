@@ -1,0 +1,27 @@
+services:
+  spike:
+    build: .
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    secrets: [keyring_unlock]
+    volumes:
+      - keyring-home:/srv/agy/cli-home
+      - "${AGY_LINUX_BINARY:?Set AGY_LINUX_BINARY to the absolute native executable}:/opt/agy/bin/agy:ro"
+    tmpfs:
+      - /srv/agy/cli-home/.run:uid=1000,gid=1000,mode=0700
+      - /tmp:mode=1777
+    logging:
+      driver: "none"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/keyring-entrypoint", "--check"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
+
+secrets:
+  keyring_unlock:
+    file: "${AGY_KEYRING_SECRET_FILE:?Set the absolute path of the private secret file}"
+volumes:
+  keyring-home:

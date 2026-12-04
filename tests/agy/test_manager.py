@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -172,10 +173,8 @@ async def test_local_fixture_process_caps_output_and_reaps_descendant(tmp_path):
     import psutil
 
     pid = int((tmp_path / "child.pid").read_text())
-    assert (
-        not psutil.pid_exists(pid)
-        or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-    )
+    with suppress(psutil.NoSuchProcess):
+        assert psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
 
 
 async def test_failed_update_revalidation_invalidates_stale_status(runtime):
