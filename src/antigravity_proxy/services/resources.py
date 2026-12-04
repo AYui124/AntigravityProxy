@@ -7,14 +7,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.db.base import Base
 
 
-class ResourceError(Exception):
-    def __init__(self, code: str, status_code: int):
-        self.code = code
-        self.status_code = status_code
-        super().__init__(code)
+class ResourceError(DomainError):
+    pass
 
 
 def required_text(value: str) -> str:

@@ -6,10 +6,14 @@ from fastapi import FastAPI
 from antigravity_proxy.api.admin import api_keys, models, workspaces
 from antigravity_proxy.api.admin import settings as admin_settings
 from antigravity_proxy.api.admin.auth import router as auth_router
+from antigravity_proxy.api.errors import register_error_handlers
+from antigravity_proxy.api.middleware import RequestMiddleware, proxy_networks
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
+from antigravity_proxy.logging import configure_logging
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.security.secrets import new_token
 from antigravity_proxy.services.admin_auth import AdminAuthService
+from antigravity_proxy.services.system_settings import SystemSettingsService
 from antigravity_proxy.settings import Settings, load_settings
 
 
@@ -21,6 +25,7 @@ def create_app(
     model_catalog: Callable[[], Collection[str]] = tuple,
 ) -> FastAPI:
     config = settings if settings is not None else load_settings()
+    configure_logging(config)
     paths = AppPaths.from_settings(config)
 
     @asynccontextmanager
@@ -31,6 +36,9 @@ def create_app(
         try:
             factory = session_factory(engine)
             app.state.session_factory = factory
+            public = await SystemSettingsService(factory, config.trusted_proxies).get()
+            app.state.proxy_networks = proxy_networks(public.trusted_proxies)
+            configure_logging(public)
             service = AdminAuthService(
                 factory, paths.data_dir, token_generator=token_generator
             )
@@ -41,6 +49,9 @@ def create_app(
             await engine.dispose()
 
     app = FastAPI(title="AntigravityProxy", lifespan=lifespan)
+    register_error_handlers(app)
+    app.add_middleware(RequestMiddleware, max_body_bytes=config.max_request_body_bytes)
+    app.state.proxy_networks = proxy_networks(config.trusted_proxies)
     app.state.settings = config
     app.state.paths = paths
     app.state.model_catalog = model_catalog

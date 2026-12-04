@@ -13,6 +13,7 @@ import pyotp
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.db import models
 from antigravity_proxy.security.passwords import hash_password, verify_password
 from antigravity_proxy.security.secrets import (
@@ -42,10 +43,9 @@ type AuditAction = Literal[
 ]
 
 
-class AuthError(Exception):
+class AuthError(DomainError):
     def __init__(self, status_code: int = 401):
-        self.status_code = status_code
-        super().__init__("Authentication failed")
+        super().__init__("authentication_failed", status_code)
 
 
 @dataclass(frozen=True, repr=False)

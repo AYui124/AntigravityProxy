@@ -59,21 +59,21 @@ def test_admin_resource_crud_and_secret_boundaries(tmp_path):
         assert client.delete(binding_url).status_code == 204
         initial = client.post(root + "/models", json=model)
         assert initial.status_code == 404
-        assert initial.json()["detail"] == "model_unavailable"
+        assert initial.json()["error"]["code"] == "model_unavailable"
         catalog = frozenset({"upstream"})
         alias = client.post(root + "/models", json=model).json()
         model_url = root + "/models/" + alias["id"]
         catalog = frozenset()
         stale = client.patch(model_url, json={"target_model": "upstream"})
         assert stale.status_code == 404
-        assert stale.json()["detail"] == "model_unavailable"
+        assert stale.json()["error"]["code"] == "model_unavailable"
         assert client.patch(model_url, json={"enabled": False}).status_code == 200
         stale_enable = client.patch(model_url, json={"enabled": True})
         assert stale_enable.status_code == 404
-        assert stale_enable.json()["detail"] == "model_unavailable"
+        assert stale_enable.json()["error"]["code"] == "model_unavailable"
         unavailable = client.post(root + "/models", json={**model, "alias": "new"})
         assert unavailable.status_code == 404
-        assert unavailable.json()["detail"] == "model_unavailable"
+        assert unavailable.json()["error"]["code"] == "model_unavailable"
         assert (
             client.patch(key_url, json={"name": "renamed"}).json()["name"] == "renamed"
         )

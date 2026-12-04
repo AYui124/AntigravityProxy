@@ -1,11 +1,9 @@
-from collections.abc import Callable, Coroutine
-from typing import Annotated, Any
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 
+from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.db import models
 from antigravity_proxy.security.secrets import valid_csrf
 from antigravity_proxy.services.admin_auth import (
@@ -18,25 +16,7 @@ from antigravity_proxy.services.admin_auth import (
 COOKIE = "__Host-admin_session"
 
 
-class AuthRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
-
-        async def handle(request: Request) -> Response:
-            try:
-                response = await handler(request)
-            except RequestValidationError:
-                # FastAPI validation errors can echo secret-bearing inputs.
-                raise HTTPException(422, "Invalid authentication request") from None
-            except AuthError as exc:
-                raise HTTPException(exc.status_code, "Authentication failed") from None
-            response.headers["Cache-Control"] = "no-store"
-            return response
-
-        return handle
-
-
-router = APIRouter(prefix="/admin/api", route_class=AuthRoute)
+router = APIRouter(prefix="/admin/api")
 
 
 class SetupToken(BaseModel):
@@ -67,15 +47,15 @@ Service = Annotated[AdminAuthService, Depends(auth_service)]
 async def require_admin(request: Request, service: Service) -> models.AdminSession:
     token = request.cookies.get(COOKIE)
     if not token:
-        raise HTTPException(401, "Authentication required")
+        raise DomainError("authentication_required", 401)
     try:
         session = await service.authenticate(token)
     except AuthError:
-        raise HTTPException(401, "Authentication required") from None
+        raise DomainError("authentication_required", 401) from None
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         supplied = request.headers.get("X-CSRF-Token", "")
         if not valid_csrf(token, supplied):
-            raise HTTPException(403, "Invalid CSRF token")
+            raise DomainError("invalid_csrf", 403)
     return session
 
 
