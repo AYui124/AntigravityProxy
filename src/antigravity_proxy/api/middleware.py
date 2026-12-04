@@ -16,7 +16,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from antigravity_proxy.api.errors import DomainError, domain_response
-from antigravity_proxy.logging import current_request_id
+from antigravity_proxy.logging import contains_api_key, current_request_id
 
 type Address = IPv4Address | IPv6Address
 type Networks = tuple[IPv4Network | IPv6Network, ...]
@@ -162,7 +162,9 @@ class RequestMiddleware:
         supplied = headers.getlist("x-request-id")
         request_id = (
             supplied[0]
-            if len(supplied) == 1 and _REQUEST_ID.fullmatch(supplied[0])
+            if len(supplied) == 1
+            and _REQUEST_ID.fullmatch(supplied[0])
+            and not contains_api_key(supplied[0])
             else token_hex(16)
         )
         client_ip, scheme = _identity(scope, headers, scope["app"].state.proxy_networks)
@@ -171,22 +173,20 @@ class RequestMiddleware:
         )
         token = current_request_id.set(request_id)
 
+        status: int | None = None
+        failed = False
+
         async def send_with_id(message: Message) -> None:
+            nonlocal status
             if message["type"] == "http.response.start":
                 outgoing = MutableHeaders(scope=message)
                 outgoing["X-Request-ID"] = request_id
                 route = scope.get("route")
                 if getattr(route, "path", "").startswith("/admin/api/"):
                     outgoing["Cache-Control"] = "no-store"
-                method = scope["method"]
-                _logger.info(
-                    "request",
-                    extra={
-                        "method": method if method in _METHODS else "OTHER",
-                        "status": message["status"],
-                    },
-                )
             await send(message)
+            if message["type"] == "http.response.start":
+                status = message["status"]
 
         try:
             try:
@@ -206,5 +206,22 @@ class RequestMiddleware:
                 return await receive()
 
             await self.app(scope, replay, send_with_id)
+        except Exception:
+            failed = True
+            if status is None:
+                status = 500  # The outer server-error handler will send the response.
+            raise
         finally:
-            current_request_id.reset(token)
+            try:
+                if status is not None:
+                    method = scope["method"]
+                    _logger.log(
+                        logging.ERROR if failed else logging.INFO,
+                        "request failed" if failed else "request",
+                        extra={
+                            "method": method if method in _METHODS else "OTHER",
+                            "status": status,
+                        },
+                    )
+            finally:
+                current_request_id.reset(token)

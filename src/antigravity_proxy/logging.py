@@ -14,11 +14,13 @@ current_request_id: ContextVar[str | None] = ContextVar("request_id", default=No
 _REDACTED = "[REDACTED]"
 # Suppress the whole free-form field when it introduces credentials. Values may
 # contain spaces, quoting, multiple cookies, newlines, or embedded delimiters.
+_API_KEY = re.compile(r"agp_[0-9a-f]{16}\.|\bsk-[a-z0-9_-]+", re.IGNORECASE)
 _CREDENTIAL = re.compile(
     r"password|passwd|bearer\b|authorization|api[-_ ]?key|raw[-_ ]?key|"
-    r"cookie|totp|recovery[-_ ]?codes?|token|secret|credential|pending[-_ ]?id|"
-    r"provisioning[-_ ]?uri|(?:\b|_)code\b|agp_[0-9a-f]{16}\.|"
-    r"\bsk-[a-z0-9_-]+|[?&][^\s=&?]+=",
+    r"cookie|__host-|__secure-|totp|recovery[-_ ]?codes?|token|secret|"
+    r"credential|pending[-_ ]?id|"
+    r"provisioning[-_ ]?uri|(?:\b|_)code\b|"
+    r"[?&][^\s=&?]+=|" + _API_KEY.pattern,
     re.IGNORECASE,
 )
 _PRIVATE_FIELDS = {
@@ -33,13 +35,30 @@ _PRIVATE_FIELDS = {
     "query_string",
     "prompt",
     "messages",
+    "reply",
+    "payload",
+    "content",
+    "text",
+    "delta",
+    "input",
+    "input_text",
+    "output",
+    "output_text",
+    "instructions",
+    "arguments",
+    "tool_calls",
+    "tool_result",
     "tool_content",
 }
 _PRIVATE_TEXT = re.compile(
-    r"(?:body|headers|query(?:_string)?|prompt|messages|tool_content)[\s'\"\]]*[:=]",
+    r"(?:" + "|".join(sorted(_PRIVATE_FIELDS)) + r")[\s'\"\]]*[:=]",
     re.IGNORECASE,
 )
 _BUILTINS = set(logging.makeLogRecord({}).__dict__)
+
+
+def contains_api_key(text: str) -> bool:
+    return _API_KEY.search(text) is not None
 
 
 def _safe_text(text: str) -> str:
@@ -83,6 +102,21 @@ def _format_arg(value: object) -> object:
     return value if isinstance(value, str) else _clean(value)
 
 
+def _websocket_handshake(record: logging.LogRecord) -> None:
+    # All three Uvicorn WebSocket backends include the peer and raw target in
+    # these records. Use only the status from the original, unformatted event.
+    if record.msg == '%s - "WebSocket %s" [accepted]':
+        record.status = 101
+    elif record.msg == '%s - "WebSocket %s" 403':
+        record.status = 403
+    elif isinstance(record.args, tuple) and len(record.args) == 3:
+        status = record.args[2]
+        if type(status) is int and 100 <= status <= 599:
+            record.status = status
+    record.msg = "WebSocket handshake"
+    record.args = ()
+
+
 class RedactionFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> logging.LogRecord:
         safe = copy(record)
@@ -92,7 +126,13 @@ class RedactionFilter(logging.Filter):
                 safe.__dict__[_field_name(key)] = (
                     _REDACTED if _private(key) else _clean(value)
                 )
-        if isinstance(record.msg, str):
+        if (
+            record.name == "uvicorn.error"
+            and isinstance(record.msg, str)
+            and record.msg.startswith('%s - "WebSocket %s"')
+        ):
+            _websocket_handshake(safe)
+        elif isinstance(record.msg, str):
             # Keep string labels through interpolation (e.g. "%s: %s" with
             # "Authorization" as the first argument), then redact the result.
             if isinstance(record.args, tuple):
@@ -114,7 +154,8 @@ class RedactionFilter(logging.Filter):
             safe.exception = "Exception raised"
         safe.exc_info = safe.exc_text = safe.stack_info = None
         if (request_id := current_request_id.get()) is not None:
-            safe.request_id = _safe_text(request_id)
+            # The middleware validates the token and excludes recognizable raw keys.
+            safe.request_id = request_id
         return safe
 
 

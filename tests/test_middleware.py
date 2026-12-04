@@ -186,7 +186,10 @@ def test_mounted_admin_success_keeps_no_store(tmp_path):
         assert response.headers.get("cache-control") == "no-store"
 
 
-def test_internal_error_is_correlated_and_safe(tmp_path):
+@pytest.mark.parametrize(
+    "supplied", ["trace-9", "token-refresh-7", "agp_0011223344556677.T8Qp9wrz"]
+)
+def test_internal_error_is_correlated_and_safe(tmp_path, capsys, supplied):
     app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
 
     @app.get("/broken")
@@ -194,12 +197,51 @@ def test_internal_error_is_correlated_and_safe(tmp_path):
         raise RuntimeError("G47kPm3r")
 
     with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.get("/broken", headers={"X-Request-ID": "trace-9"})
+        response = client.get("/broken", headers={"X-Request-ID": supplied})
     assert response.status_code == 500
-    assert response.headers.get("x-request-id") == "trace-9"
-    assert response.json()["error"]["request_id"] == "trace-9"
+    effective = response.headers["X-Request-ID"]
+    if supplied.startswith("agp_"):
+        assert effective != supplied
+        assert supplied not in response.text
+    else:
+        assert effective == supplied
+    assert response.json()["error"]["request_id"] == effective
     assert response.json()["error"]["code"] == "internal_server_error"
     assert "G47kPm3r" not in response.text
+    assert_failure_event(capsys, response)
+
+
+def assert_failure_event(capsys, response):
+    captured = capsys.readouterr().err
+    assert "G47kPm3r" not in captured
+    assert list(map(json.loads, captured.splitlines())) == [
+        {
+            "message": "request failed",
+            "status": response.status_code,
+            "method": "GET",
+            "level": "ERROR",
+            "request_id": response.headers["X-Request-ID"],
+        }
+    ]
+
+
+def test_failure_after_response_start_logs_one_terminal_event(tmp_path, capsys):
+    from starlette.background import BackgroundTask
+
+    app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
+
+    async def fail():
+        raise RuntimeError("G47kPm3r")
+
+    @app.get("/late")
+    async def late():
+        return Response(status_code=202, background=BackgroundTask(fail))
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/late", headers={"X-Request-ID": "trace-11"})
+    assert response.status_code == 202
+    assert response.headers.get("x-request-id") == "trace-11"
+    assert_failure_event(capsys, response)
 
 
 @pytest.mark.parametrize(
