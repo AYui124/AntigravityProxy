@@ -40,6 +40,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
         }
         assert {
             "administrators",
+            "auth_audit_events",
             "totp_enrollments",
             "recovery_codes",
             "admin_sessions",
@@ -61,7 +62,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0001_initial",
+            "0002_auth_audit",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")

@@ -20,6 +20,10 @@ def csrf_token(session_token: str) -> str:
     return hmac.digest(session_token.encode(), b"admin-session-csrf-v1", "sha256").hex()
 
 
+def valid_csrf(session_token: str, supplied: str) -> bool:
+    return secrets.compare_digest(supplied.encode(), csrf_token(session_token).encode())
+
+
 def totp_cipher(data_dir: Path, *, create: bool = False) -> Fernet:
     # Creation runs under the SQLite setup write transaction. Publish the whole
     # key atomically, including after a crash during the first enrollment.

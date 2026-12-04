@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import pyotp
 from sqlalchemy import delete, select, text, update
@@ -19,6 +20,7 @@ from antigravity_proxy.security.secrets import (
     digest,
     new_token,
     totp_cipher,
+    valid_csrf,
 )
 from antigravity_proxy.security.totp import matched_step
 
@@ -27,6 +29,17 @@ ENROLLMENT = "admin.setup.enrollment"
 SETUP_SECONDS = 15 * 60
 PENDING_SECONDS = 5 * 60
 SESSION_SECONDS = 12 * 3600
+
+
+type AuditAction = Literal[
+    "enrollment",
+    "bootstrap",
+    "password",
+    "login_totp",
+    "login_recovery",
+    "logout",
+    "reset",
+]
 
 
 class AuthError(Exception):
@@ -117,6 +130,23 @@ class AdminAuthService:
             await db.execute(text("BEGIN IMMEDIATE"))
             yield db
 
+    @asynccontextmanager
+    async def _audited(
+        self, action: AuditAction, *, reserve_write: bool = True
+    ) -> AsyncIterator[AsyncSession]:
+        transaction = self._writer() if reserve_write else self.factory.begin()
+        try:
+            async with transaction as db:
+                yield db
+                db.add(models.AuthAuditEvent(action=action, outcome="success"))
+        except AuthError as exc:
+            # Authentication state has rolled back. Commit only the fixed event
+            # and outcome in a fresh transaction, then preserve the rejection.
+            outcome = "throttled" if exc.status_code == 429 else "failure"
+            async with self.factory.begin() as db:
+                db.add(models.AuthAuditEvent(action=action, outcome=outcome))
+            raise
+
     async def _issue_setup(self, db: AsyncSession) -> str:
         token = self.token_generator()
         await db.merge(
@@ -137,10 +167,11 @@ class AdminAuthService:
             if await db.get(models.SystemSetting, SETUP) is not None:
                 return
             token = await self._issue_setup(db)
+            db.add(models.AuthAuditEvent(action="setup_issued", outcome="success"))
         output_sink(token)
 
     async def reset(self, *, output_sink: Callable[[str], None] = print) -> None:
-        async with self._writer() as db:
+        async with self._audited("reset") as db:
             await db.execute(
                 update(models.AdminSession)
                 .where(models.AdminSession.revoked_at.is_(None))
@@ -161,7 +192,7 @@ class AdminAuthService:
             raise AuthError()
 
     async def begin_totp(self, token: str) -> TotpEnrollment:
-        async with self._writer() as db:
+        async with self._audited("enrollment") as db:
             await self._check_setup(db, token)
             row = await db.get(models.SystemSetting, ENROLLMENT)
             cipher = totp_cipher(self.data_dir, create=row is None)
@@ -182,9 +213,9 @@ class AdminAuthService:
     async def bootstrap(
         self, token: str, username: str, password: str, totp_code: str
     ) -> list[str]:
-        if not (0 < len(username.strip()) <= 128 and 0 < len(password) <= 1024):
-            raise AuthError(400)
-        async with self._writer() as db:
+        async with self._audited("bootstrap") as db:
+            if not (0 < len(username.strip()) <= 128 and 0 < len(password) <= 1024):
+                raise AuthError(400)
             await self._check_setup(db, token)
             seed = await db.get(models.SystemSetting, ENROLLMENT)
             if seed is None:
@@ -229,7 +260,7 @@ class AdminAuthService:
         return codes
 
     async def login_password(self, username: str, password: str) -> PendingLogin:
-        async with self._password_lock:
+        async with self._password_lock, self._audited("password", reserve_write=False):
             now = self.clock()
             async with self.factory() as db:
                 admin = await db.scalar(select(models.Administrator))
@@ -257,23 +288,47 @@ class AdminAuthService:
             return PendingLogin(pending)
 
     async def complete_totp(
-        self, pending_id: str, code: str, *, previous_token: str | None = None
+        self,
+        pending_id: str,
+        code: str,
+        *,
+        previous_token: str | None = None,
+        supplied_csrf: str = "",
     ) -> AdminSession:
-        return await self._finish(pending_id, code, False, previous_token)
+        return await self._finish(
+            pending_id, code, False, previous_token, supplied_csrf
+        )
 
     async def consume_recovery_code(
-        self, pending_id: str, code: str, *, previous_token: str | None = None
+        self,
+        pending_id: str,
+        code: str,
+        *,
+        previous_token: str | None = None,
+        supplied_csrf: str = "",
     ) -> AdminSession:
-        return await self._finish(pending_id, code, True, previous_token)
+        return await self._finish(pending_id, code, True, previous_token, supplied_csrf)
 
     async def _finish(
-        self, pending_id: str, code: str, recovery: bool, previous_token: str | None
+        self,
+        pending_id: str,
+        code: str,
+        recovery: bool,
+        previous_token: str | None,
+        supplied_csrf: str,
     ) -> AdminSession:
-        challenge = self._pending.pop(digest(pending_id), None)
-        if challenge is None:
-            raise AuthError()
-        async with self._writer() as db:
+        async with self._audited("login_recovery" if recovery else "login_totp") as db:
             now = self.clock()
+            previous = None
+            if previous_token:
+                previous = await self._active_session(db, previous_token)
+                if previous is not None and not valid_csrf(
+                    previous_token, supplied_csrf
+                ):
+                    raise AuthError(403)
+            challenge = self._pending.pop(digest(pending_id), None)
+            if challenge is None:
+                raise AuthError()
             admin = await db.get(models.Administrator, challenge.admin_id)
             if (
                 now >= challenge.expires_at
@@ -312,8 +367,8 @@ class AdminAuthService:
                     raise AuthError()
                 enrollment.last_used_step = step
             self._factor_limit.succeeded()
-            if previous_token:
-                await self._revoke(db, previous_token)
+            if previous is not None:
+                previous.revoked_at = _datetime(now)
             token = new_token()
             db.add(
                 models.AdminSession(
@@ -324,29 +379,27 @@ class AdminAuthService:
             )
         return AdminSession(token, csrf_token(token))
 
+    async def _active_session(
+        self, db: AsyncSession, token: str
+    ) -> models.AdminSession | None:
+        return await db.scalar(
+            select(models.AdminSession).where(
+                models.AdminSession.token_hash == digest(token),
+                models.AdminSession.revoked_at.is_(None),
+                models.AdminSession.expires_at > _datetime(self.clock()),
+            )
+        )
+
     async def authenticate(self, token: str) -> models.AdminSession:
         async with self.factory() as db:
-            row = await db.scalar(
-                select(models.AdminSession).where(
-                    models.AdminSession.token_hash == digest(token),
-                    models.AdminSession.revoked_at.is_(None),
-                    models.AdminSession.expires_at > _datetime(self.clock()),
-                )
-            )
+            row = await self._active_session(db, token)
             if row is None:
                 raise AuthError()
             return row
 
-    async def _revoke(self, db: AsyncSession, token: str) -> None:
-        await db.execute(
-            update(models.AdminSession)
-            .where(
-                models.AdminSession.token_hash == digest(token),
-                models.AdminSession.revoked_at.is_(None),
-            )
-            .values(revoked_at=_datetime(self.clock()))
-        )
-
     async def logout(self, token: str) -> None:
-        async with self._writer() as db:
-            await self._revoke(db, token)
+        async with self._audited("logout") as db:
+            session = await self._active_session(db, token)
+            if session is None:
+                raise AuthError()
+            session.revoked_at = _datetime(self.clock())

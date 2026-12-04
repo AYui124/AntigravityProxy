@@ -1,4 +1,3 @@
-import secrets
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any
 
@@ -8,7 +7,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr
 
 from antigravity_proxy.db import models
-from antigravity_proxy.security.secrets import csrf_token
+from antigravity_proxy.security.secrets import valid_csrf
 from antigravity_proxy.services.admin_auth import (
     SESSION_SECONDS,
     AdminAuthService,
@@ -75,7 +74,7 @@ async def require_admin(request: Request, service: Service) -> models.AdminSessi
         raise HTTPException(401, "Authentication required") from None
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         supplied = request.headers.get("X-CSRF-Token", "")
-        if not secrets.compare_digest(supplied.encode(), csrf_token(token).encode()):
+        if not valid_csrf(token, supplied):
             raise HTTPException(403, "Invalid CSRF token")
     return session
 
@@ -129,6 +128,7 @@ async def totp(
         payload.pending_id.get_secret_value(),
         payload.code.get_secret_value(),
         previous_token=request.cookies.get(COOKIE),
+        supplied_csrf=request.headers.get("X-CSRF-Token", ""),
     )
     return _set_session(response, session)
 
@@ -141,6 +141,7 @@ async def recovery(
         payload.pending_id.get_secret_value(),
         payload.code.get_secret_value(),
         previous_token=request.cookies.get(COOKIE),
+        supplied_csrf=request.headers.get("X-CSRF-Token", ""),
     )
     return _set_session(response, session)
 

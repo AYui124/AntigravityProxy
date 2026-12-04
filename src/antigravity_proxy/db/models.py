@@ -53,6 +53,14 @@ class AdminSession(Identified, Timestamped, Base):
     revoked_at: Mapped[datetime | None]
 
 
+class AuthAuditEvent(Timestamped, Base):
+    __tablename__ = "auth_audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    action: Mapped[str]
+    outcome: Mapped[str]
+
+
 class ApiKey(Identified, Timestamped, Base):
     __tablename__ = "api_keys"
 
