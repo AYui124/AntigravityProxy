@@ -35,7 +35,10 @@ class ModelInfo(BaseModel):
 
 
 def models(request: Request) -> ModelAliasService:
-    return ModelAliasService(request.app.state.session_factory)
+    return ModelAliasService(
+        request.app.state.session_factory,
+        available_models=request.app.state.model_catalog(),
+    )
 
 
 Service = Annotated[ModelAliasService, Depends(models)]

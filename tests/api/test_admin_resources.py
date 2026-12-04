@@ -7,7 +7,12 @@ from antigravity_proxy.settings import Settings
 
 def test_admin_resource_crud_and_secret_boundaries(tmp_path):
     tokens = []
-    app = create_app(Settings(data_dir=tmp_path / "data"), output_sink=tokens.append)
+    catalog = frozenset()
+    app = create_app(
+        Settings(data_dir=tmp_path / "data"),
+        output_sink=tokens.append,
+        model_catalog=lambda: catalog,
+    )
     root = "/admin/api"
     with TestClient(app, base_url="https://testserver") as client:
         for path in ("api-keys", "workspaces", "models", "settings"):
@@ -52,8 +57,23 @@ def test_admin_resource_crud_and_secret_boundaries(tmp_path):
             {"workspace_id": wk["id"], "is_default": True}
         ]
         assert client.delete(binding_url).status_code == 204
+        initial = client.post(root + "/models", json=model)
+        assert initial.status_code == 404
+        assert initial.json()["detail"] == "model_unavailable"
+        catalog = frozenset({"upstream"})
         alias = client.post(root + "/models", json=model).json()
         model_url = root + "/models/" + alias["id"]
+        catalog = frozenset()
+        stale = client.patch(model_url, json={"target_model": "upstream"})
+        assert stale.status_code == 404
+        assert stale.json()["detail"] == "model_unavailable"
+        assert client.patch(model_url, json={"enabled": False}).status_code == 200
+        stale_enable = client.patch(model_url, json={"enabled": True})
+        assert stale_enable.status_code == 404
+        assert stale_enable.json()["detail"] == "model_unavailable"
+        unavailable = client.post(root + "/models", json={**model, "alias": "new"})
+        assert unavailable.status_code == 404
+        assert unavailable.json()["detail"] == "model_unavailable"
         assert (
             client.patch(key_url, json={"name": "renamed"}).json()["name"] == "renamed"
         )

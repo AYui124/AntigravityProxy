@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -18,6 +18,7 @@ def create_app(
     *,
     token_generator: Callable[[], str] = new_token,
     output_sink: Callable[[str], None] = print,
+    model_catalog: Callable[[], Collection[str]] = tuple,
 ) -> FastAPI:
     config = settings if settings is not None else load_settings()
     paths = AppPaths.from_settings(config)
@@ -42,6 +43,7 @@ def create_app(
     app = FastAPI(title="AntigravityProxy", lifespan=lifespan)
     app.state.settings = config
     app.state.paths = paths
+    app.state.model_catalog = model_catalog
     app.include_router(auth_router)
     app.include_router(api_keys.router)
     app.include_router(workspaces.router)

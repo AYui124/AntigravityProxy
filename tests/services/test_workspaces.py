@@ -32,6 +32,10 @@ async def test_binding_defaults_ownership_and_canonical_paths(database, tmp_path
     assert (await service.resolve(owner, None)).id == workspace.id
     assert (await service.resolve(owner, "project")).path == root.resolve()
     assert (await service.resolve(owner, str(child))).path == child.resolve()
+    if os.name == "nt":
+        extended = "\\\\?\\" + str(child).swapcase()
+        assert (await service.resolve(owner, extended)).path == child.resolve()
+    assert (await service.resolve(owner, str(child / ".."))).path == root.resolve()
     for selector in (second.id, "second", str(outside), str(child / ".." / "..")):
         with pytest.raises(ResourceError, match="workspace_denied"):
             await service.resolve(owner, selector)
@@ -48,6 +52,44 @@ async def test_binding_defaults_ownership_and_canonical_paths(database, tmp_path
     await keys.set_enabled(owner.id, False)
     with pytest.raises(ResourceError):
         await service.resolve(owner, workspace.id)
+
+
+async def test_foreign_absolute_selectors_never_probe_filesystem(
+    database, tmp_path, monkeypatch
+):
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import WorkspaceService
+
+    keys = ApiKeyService(database)
+    owner = await keys.authenticate((await keys.create("bound")).raw_key)
+    service = WorkspaceService(database)
+    root = tmp_path / "bound"
+    root.mkdir()
+    workspace = await service.create(root, "bound")
+    await service.bind(owner.id, workspace.id, True)
+    selectors = [
+        tmp_path / "bound-sibling",
+        root / ".." / "outside",
+        root / ".." / "outside" / ".." / "bound",
+    ]
+    if os.name == "nt":
+        selectors.extend(
+            [
+                Path(r"\\foreign.invalid\unapproved\path"),
+                Path(r"\\?\UNC\foreign.invalid\unapproved\path"),
+                root / ".. " / "outside",
+            ]
+        )
+
+    def forbid_resolution(*args, **kwargs):
+        pytest.fail("foreign selector reached filesystem resolution")
+
+    monkeypatch.setattr(Path, "resolve", forbid_resolution)
+    monkeypatch.setattr(Path, "stat", forbid_resolution)
+    for selector in selectors:
+        with pytest.raises(ResourceError, match="workspace_denied"):
+            await service.resolve(owner, str(selector))
 
 
 def directory_link(link, target):

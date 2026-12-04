@@ -38,14 +38,14 @@ class ModelAliasService(ResourceService):
     def __init__(
         self,
         factory: async_sessionmaker[AsyncSession],
-        available_models: Collection[str] | None = None,
+        available_models: Collection[str] = (),
     ):
         super().__init__(factory)
         self.available_models = available_models
 
     def _target(self, target_model: str) -> str:
         target = required_text(target_model)
-        if self.available_models is not None and target not in self.available_models:
+        if target not in self.available_models:
             raise ResourceError("model_unavailable", 404)
         return target
 
@@ -90,6 +90,8 @@ class ModelAliasService(ResourceService):
                 row.alias = required_text(alias)
             if target_model is not None:
                 row.target_model = self._target(target_model)
+            elif enabled is True:
+                self._target(row.target_model)
             if default_effort is not ...:
                 row.default_effort = _effort(default_effort)
             if enabled is not None:

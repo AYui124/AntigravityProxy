@@ -19,6 +19,9 @@ async def test_mapping_override_and_stale_catalog(database):
         await service.create("external", "upstream", "medium")
     await service.update(alias.id, default_effort=None)
     assert (await service.resolve("external")).effort is None
+    unpopulated = ModelAliasService(database)
+    with pytest.raises(ResourceError, match="model_unavailable"):
+        await unpopulated.resolve("external")
     catalog.clear()
     with pytest.raises(ResourceError, match="model_unavailable"):
         await service.resolve("external")

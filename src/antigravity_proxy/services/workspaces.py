@@ -22,17 +22,43 @@ class ResolvedWorkspace:
     path: Path
 
 
+def _ordinary_spelling(path: Path) -> Path:
+    value = str(path)
+    if os.name == "nt" and value.startswith("\\\\?\\"):
+        plain = value[4:]
+        if plain[:4].upper() == "UNC\\":
+            plain = "\\\\" + plain[4:]
+        return Path(plain)
+    return path
+
+
+def _under_root(path: Path, root: Path) -> bool:
+    """Pure lexical preflight, including each parent traversal in the selector."""
+    if not path.is_relative_to(root):
+        return False
+    depth = 0
+    for part in path.relative_to(root).parts:
+        if part == "..":
+            if depth == 0:
+                return False
+            depth -= 1
+        else:
+            if os.name == "nt" and (
+                part.endswith((" ", ".")) or ":" in part or Path(part).is_reserved()
+            ):
+                return False
+            depth += 1
+    return True
+
+
 def _directory(path: str | Path) -> Path:
     try:
         candidate = Path(path)
         if candidate.is_absolute():
             resolved = candidate.resolve(strict=True)
-            if os.name == "nt" and str(resolved).startswith("\\\\?\\"):
-                # Extended DOS and UNC spellings must share one database identity.
-                plain = str(resolved)[4:]
-                if plain.startswith("UNC\\"):
-                    plain = "\\\\" + plain[4:]
-                ordinary = Path(plain)
+            ordinary = _ordinary_spelling(resolved)
+            if ordinary != resolved:
+                # Verify extended and ordinary spellings share a filesystem identity.
                 if not ordinary.is_absolute() or not ordinary.samefile(resolved):
                     raise ResourceError("workspace_denied", 403)
                 resolved = ordinary.resolve(strict=True)
@@ -148,9 +174,11 @@ class WorkspaceService(ResourceService):
             )
         async with self.factory() as db:
             rows = list(await db.scalars(query))
-        if not rows:
-            raise ResourceError("workspace_denied", 403)
         if selected_path is not None:
+            lexical_path = _ordinary_spelling(selected_path)
+            rows = [row for row in rows if _under_root(lexical_path, Path(row.path))]
+            if not rows:
+                raise ResourceError("workspace_denied", 403)
             selected_path = _directory(selected_path)
         # Prefer the most specific bound root if allowed directory trees overlap.
         for row in sorted(rows, key=lambda item: len(item.path), reverse=True):
