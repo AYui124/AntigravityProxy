@@ -21,6 +21,9 @@ dependencies = [
     "uvicorn",
 ]
 
+[project.scripts]
+antigravity-proxy = "antigravity_proxy.cli:main"
+
 [dependency-groups]
 dev = [
     "httpx",

@@ -1,16 +1,46 @@
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
+from antigravity_proxy.api.admin.auth import router as auth_router
+from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
 from antigravity_proxy.paths import AppPaths
+from antigravity_proxy.security.secrets import new_token
+from antigravity_proxy.services.admin_auth import AdminAuthService
 from antigravity_proxy.settings import Settings, load_settings
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    if settings is None:
-        settings = load_settings()
+def create_app(
+    settings: Settings | None = None,
+    *,
+    token_generator: Callable[[], str] = new_token,
+    output_sink: Callable[[str], None] = print,
+) -> FastAPI:
+    config = settings if settings is not None else load_settings()
+    paths = AppPaths.from_settings(config)
 
-    app = FastAPI(title="AntigravityProxy")
-    app.state.settings = settings
-    app.state.paths = AppPaths.from_settings(settings)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        paths.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_migrations(config.database_url)
+        engine = create_engine(config)
+        try:
+            factory = session_factory(engine)
+            app.state.session_factory = factory
+            service = AdminAuthService(
+                factory, paths.data_dir, token_generator=token_generator
+            )
+            await service.initialize(output_sink=output_sink)
+            app.state.admin_auth = service
+            yield
+        finally:
+            await engine.dispose()
+
+    app = FastAPI(title="AntigravityProxy", lifespan=lifespan)
+    app.state.settings = config
+    app.state.paths = paths
+    app.include_router(auth_router)
 
     @app.get("/health/live")
     async def liveness() -> dict[str, str]:
