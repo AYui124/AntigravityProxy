@@ -4,13 +4,14 @@ import os
 import stat
 import sys
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 
 from antigravity_proxy.services.resources import ResourceError
 from antigravity_proxy.services.workspaces import (
     ResolvedWorkspace,
+    descriptor_mount_id,
     revalidate_workspace,
 )
 
@@ -59,25 +60,11 @@ def _ordinary(info: os.stat_result) -> bool:
     )
 
 
-def _mount_id(fd: int) -> bytes | None:
-    # Linux bind mounts can share st_dev. Compare the mount IDs of opened
-    # handles on Linux when procfs is available.
-    if sys.platform == "linux":
-        try:
-            with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
-                for line in info:
-                    if line.startswith(b"mnt_id:"):
-                        return line.split()[1]
-        except FileNotFoundError:
-            pass
-    return None
-
-
 def _path_mount_id(path: Path) -> bytes | None:
     if sys.platform == "linux":
         fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
         try:
-            return _mount_id(fd)
+            return descriptor_mount_id(fd)
         finally:
             os.close(fd)
     return None
@@ -104,7 +91,9 @@ if sys.platform == "win32":
     _close_handle.argtypes = (wintypes.HANDLE,)
     _close_handle.restype = wintypes.BOOL
 
-    def _open_windows(path: Path, *, write: bool, new: bool, directory: bool) -> int:
+    def _open_windows(
+        path: Path, *, write: bool, new: bool, directory: bool, pin: bool = False
+    ) -> int:
         access = 0x80 if directory else (0x40000000 if write else 0x80000000)
         flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
         if directory:
@@ -112,7 +101,8 @@ if sys.platform == "win32":
         handle = _create_file(
             str(path),
             access,
-            0x03,  # FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+            # Deny delete/rename and, during launch, writes to directory metadata.
+            0x01 if pin else 0x03,  # FILE_SHARE_READ or READ | WRITE
             None,
             1 if new else 3,  # CREATE_NEW or OPEN_EXISTING (neither truncates)
             flags,
@@ -129,9 +119,9 @@ if sys.platform == "win32":
             raise
 
 
-def _open_directory(path: Path, parent: int | None) -> int:
+def _open_directory(path: Path, parent: int | None, *, pin: bool) -> int:
     if sys.platform == "win32":
-        return _open_windows(path, write=False, new=False, directory=True)
+        return _open_windows(path, write=False, new=False, directory=True, pin=pin)
     return os.open(
         path if parent is None else path.name,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -154,6 +144,43 @@ class _Location:
     info: os.stat_result | None
     parents: tuple[tuple[Path, os.stat_result], ...]
     mount: bytes | None
+
+
+@contextmanager
+def _hold_directories(
+    directories: tuple[tuple[Path, os.stat_result], ...],
+    mount: bytes | None,
+    *,
+    pin: bool = False,
+) -> Iterator[int]:
+    with ExitStack() as handles:
+        parent = None
+        for directory, expected in directories:
+            child = _open_directory(directory, parent, pin=pin)
+            handles.callback(os.close, child)
+            actual = os.fstat(child)
+            if (
+                not _ordinary(actual)
+                or not stat.S_ISDIR(actual.st_mode)
+                or not os.path.samestat(expected, actual)
+                or descriptor_mount_id(child) != mount
+            ):
+                raise _denied()
+            parent = child
+        assert parent is not None
+        yield parent
+
+
+def _rollback_creation(path: Path, parent: int, opened: os.stat_result) -> None:
+    with suppress(FileNotFoundError):
+        if sys.platform == "win32":
+            # Directory handles keep the absolute path stable on Windows.
+            if os.path.samestat(path.lstat(), opened):
+                path.unlink()
+        else:
+            entry = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if os.path.samestat(entry, opened):
+                os.unlink(path.name, dir_fd=parent)
 
 
 class WorkspacePolicy:
@@ -181,6 +208,12 @@ class WorkspacePolicy:
             if not _ordinary(root_info) or not stat.S_ISDIR(root_info.st_mode):
                 raise _denied()
             mount = _path_mount_id(root)
+            if (
+                root_info.st_dev,
+                root_info.st_ino,
+                mount,
+            ) != self._workspace.root_identity:
+                raise _denied()
             if selected.lstat().st_dev != root_info.st_dev or (
                 selected != root and _path_mount_id(selected) != mount
             ):
@@ -234,6 +267,42 @@ class WorkspacePolicy:
         return location.path
 
     @contextmanager
+    def launch_directory(self, path: str | None) -> Iterator[Path]:
+        target = self._workspace.path if path is None else path
+        try:
+            location = self._inspect(target)
+            info = location.info
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                raise _denied()
+            directories = (*location.parents, (location.path, info))
+            if sys.platform == "win32":
+                # Pin the entire absolute lookup while CreateProcess uses it.
+                ancestors = tuple(
+                    (parent, parent.lstat())
+                    for parent in reversed(self._workspace.root.parents)
+                )
+                directories = (*ancestors, *directories)
+            with _hold_directories(directories, location.mount, pin=True) as fd:
+                current = self._inspect(target)
+                if not _same_parents(location, current) or not _same_entry(
+                    info, current.info
+                ):
+                    raise _denied()
+                if sys.platform == "win32":
+                    yield location.path
+                else:
+                    # Popen changes cwd in the child before closing descriptors.
+                    descriptor_dir = (
+                        "/proc/self/fd" if sys.platform == "linux" else "/dev/fd"
+                    )
+                    pinned = Path(descriptor_dir) / str(fd)
+                    if not os.path.samestat(pinned.stat(), info):
+                        raise _denied()
+                    yield pinned
+        except (OSError, ValueError, RuntimeError):
+            raise _denied() from None
+
+    @contextmanager
     def open_file(self, path: str, *, write: bool = False) -> Iterator[int]:
         """Open a regular file without following a replaced final symlink."""
         try:
@@ -246,21 +315,7 @@ class WorkspacePolicy:
             ):
                 raise _denied()
 
-            with ExitStack() as handles:
-                parent = None
-                for directory, expected in location.parents:
-                    child = _open_directory(directory, parent)
-                    handles.callback(os.close, child)
-                    actual = os.fstat(child)
-                    if (
-                        not _ordinary(actual)
-                        or not os.path.samestat(expected, actual)
-                        or _mount_id(child) != location.mount
-                    ):
-                        raise _denied()
-                    parent = child
-
-                assert parent is not None
+            with _hold_directories(location.parents, location.mount) as parent:
                 current = self._inspect(path)
                 if not _same_parents(location, current) or not _same_entry(
                     existing, current.info
@@ -269,19 +324,30 @@ class WorkspacePolicy:
                 fd = _open_regular(
                     location.path, parent, write=write, new=existing is None
                 )
-                handles.callback(os.close, fd)
-                opened = os.fstat(fd)
-                current = self._inspect(path)
-                if (
-                    not _ordinary(opened)
-                    or not stat.S_ISREG(opened.st_mode)
-                    or not _same_parents(location, current)
-                    or not _same_entry(opened, current.info)
-                    or (existing is not None and not os.path.samestat(opened, existing))
-                    or _mount_id(fd) != location.mount
-                ):
-                    raise _denied()
-                yield fd
+                with ExitStack() as file:
+                    file.callback(os.close, fd)
+                    opened = os.fstat(fd)
+                    try:
+                        current = self._inspect(path)
+                        if (
+                            not _ordinary(opened)
+                            or not stat.S_ISREG(opened.st_mode)
+                            or not _same_parents(location, current)
+                            or not _same_entry(opened, current.info)
+                            or (
+                                existing is not None
+                                and not os.path.samestat(opened, existing)
+                            )
+                            or descriptor_mount_id(fd) != location.mount
+                        ):
+                            raise _denied()
+                    except BaseException:
+                        if existing is None:
+                            if sys.platform == "win32":
+                                file.close()
+                            _rollback_creation(location.path, parent, opened)
+                        raise
+                    yield fd
         except (OSError, ValueError, RuntimeError):
             raise _denied() from None
 

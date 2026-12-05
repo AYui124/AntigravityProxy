@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -113,7 +113,7 @@ def _write_text(policy: WorkspacePolicy, path: str, content: str) -> None:
 
 
 def _terminal_arguments(command: str, args: list[str] | None) -> tuple[str, ...]:
-    if not command or (args is not None and len(args) > MAX_ARGUMENTS):
+    if not command or (args is not None and len(args) >= MAX_ARGUMENTS):
         raise RequestError.invalid_params()
     argv = (command, *(args or []))
     total = 0
@@ -226,7 +226,7 @@ def _terminal_status(code: int) -> WaitForTerminalExitResponse:
 async def _run_terminal(
     terminal: _Terminal,
     argv: tuple[str, ...],
-    cwd: Callable[[], Path],
+    cwd: Callable[[], AbstractContextManager[Path]],
     env: dict[str, str],
 ) -> None:
     try:
@@ -411,7 +411,7 @@ class WorkspaceAcpClient(AcpClient):
             _run_terminal(
                 terminal,
                 argv,
-                lambda: self._policy(session_id).directory(cwd),
+                lambda: self._policy(session_id).launch_directory(cwd),
                 environment,
             )
         )

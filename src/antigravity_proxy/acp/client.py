@@ -141,6 +141,12 @@ class SessionUpdateTransport(NdjsonTransport):
         return b"".join(chunks)
 
     async def send(self, message: dict[str, Any]) -> None:
+        error = message.get("error")
+        if isinstance(error, dict) and error.get("code") == -32602:
+            data = error.get("data")
+            if isinstance(data, dict) and "errors" in data:
+                # SDK validation details include the input that failed validation.
+                message["error"] = RequestError.invalid_params().to_error_obj()
         method = message.get("method")
         if method == AGENT_METHODS["session_prompt"]:
             self._prompt_requests[message["id"]] = message["params"]["sessionId"]

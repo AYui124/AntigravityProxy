@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import psutil
 import pytest
 import pytest_asyncio
-from acp import RequestError
+from acp import RequestError, connect_to_agent
 from acp.schema import ElicitationFormSessionMode, PermissionOption, ToolCallUpdate
 from test_process import collect, requests
 
@@ -202,6 +203,48 @@ async def test_uses_selected_cwd_and_rejects_outside_terminal_cwd(
 
 
 @pytest.mark.asyncio
+async def test_process_launch_receives_a_pinned_cwd(
+    client, workspace, tmp_path, monkeypatch
+):
+    from antigravity_proxy.acp import process
+
+    cwd = workspace.path / "parent" / "child"
+    cwd.mkdir(parents=True)
+    moved = tmp_path / "moved-parent"
+    verified = cwd.stat()
+    protected = False
+
+    if sys.platform == "win32":
+        import _winapi
+
+        def simulate_launch(*args):
+            nonlocal protected
+            assert Path(args[7]) == cwd
+            try:
+                cwd.parent.rename(moved)
+            except PermissionError:
+                protected = True
+            raise OSError("test launch stopped before starting a process")
+
+        monkeypatch.setattr(_winapi, "CreateProcess", simulate_launch)
+    else:
+
+        def simulate_launch(*args, cwd, **kwargs):
+            nonlocal protected
+            source = workspace.path / "parent"
+            source.rename(moved)
+            source.joinpath("child").mkdir(parents=True)
+            protected = Path(cwd).stat().st_ino == verified.st_ino
+            raise OSError("test launch stopped before starting a process")
+
+        monkeypatch.setattr(process.subprocess, "Popen", simulate_launch)
+
+    with pytest.raises(RequestError):
+        await client.create_terminal("test", sys.executable, cwd=str(cwd))
+    assert protected
+
+
+@pytest.mark.asyncio
 async def test_output_is_truncated_at_utf8_boundaries_and_bounds_each_response(client):
     script = "import sys; sys.stderr.buffer.write(b'a' * 1100000 + bytes([195, 169]))"
     terminal = await client.create_terminal(
@@ -247,6 +290,60 @@ async def test_callback_transport_bounds_buffered_wire_frames(monkeypatch):
     with pytest.raises(ConnectionError, match="ACP frame limit exceeded"):
         await transport.receive()
     assert transport.disconnected.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("fs/write_text_file", {"sessionId": "test", "content": "private-marker"}),
+        ("elicitation/create", {"sessionId": "test", "message": "private-marker"}),
+    ],
+)
+async def test_wire_validation_errors_exclude_callback_content(client, method, params):
+    from antigravity_proxy.acp.client import SessionUpdateTransport
+
+    class Writer:
+        def __init__(self):
+            self.frames = asyncio.Queue()
+
+        def write(self, data):
+            self.frames.put_nowait(data)
+
+        async def drain(self):
+            pass
+
+        def is_closing(self):
+            return False
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    reader = asyncio.StreamReader()
+    writer = Writer()
+    transport = SessionUpdateTransport(
+        reader, writer, lambda _: None, lambda _: None, lambda _: None
+    )
+    agent = connect_to_agent(client, transport, use_unstable_protocol=True)
+    try:
+        request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        reader.feed_data(json.dumps(request).encode() + b"\n")
+        response = await asyncio.wait_for(writer.frames.get(), 1)
+        assert b"private-marker" not in response
+        assert json.loads(response)["error"]["code"] == -32602
+    finally:
+        await agent.close()
+
+
+def test_argv_limit_counts_command_in_the_budget():
+    from antigravity_proxy.acp.workspace_client import _terminal_arguments
+
+    assert len(_terminal_arguments("python", [""] * 255)) == 256
+    with pytest.raises(RequestError, match="Invalid params"):
+        _terminal_arguments("python", [""] * 256)
 
 
 @pytest.mark.asyncio

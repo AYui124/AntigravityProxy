@@ -1,6 +1,8 @@
 import asyncio
 import os
-from dataclasses import dataclass
+import stat
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlalchemy import delete, select, update
@@ -14,6 +16,39 @@ from antigravity_proxy.services.resources import (
     required_text,
 )
 
+type DirectoryIdentity = tuple[int, int, bytes | None]
+
+
+def descriptor_mount_id(fd: int) -> bytes | None:
+    if sys.platform == "linux":
+        try:
+            with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+                for line in info:
+                    if line.startswith(b"mnt_id:"):
+                        return line.split()[1]
+        except FileNotFoundError:
+            pass
+    return None
+
+
+def _directory_identity(path: Path) -> DirectoryIdentity:
+    try:
+        if sys.platform == "linux":
+            fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                return info.st_dev, info.st_ino, descriptor_mount_id(fd)
+            finally:
+                os.close(fd)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ResourceError("workspace_denied", 403)
+        return info.st_dev, info.st_ino, None
+    except (OSError, ValueError):
+        raise ResourceError("workspace_denied", 403) from None
+
 
 @dataclass(frozen=True)
 class ResolvedWorkspace:
@@ -21,6 +56,12 @@ class ResolvedWorkspace:
     name: str
     root: Path
     path: Path
+    root_identity: DirectoryIdentity | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # An existing snapshot survives dataclasses.replace with a new selected path.
+        if self.root_identity is None:
+            object.__setattr__(self, "root_identity", _directory_identity(self.root))
 
 
 def _ordinary_spelling(path: Path) -> Path:
@@ -80,6 +121,7 @@ def revalidate_workspace(workspace: ResolvedWorkspace) -> Path:
     if (
         root.parts != workspace.root.parts
         or _anchored_path(workspace.path, root) is None
+        or _directory_identity(root) != workspace.root_identity
     ):
         raise ResourceError("workspace_denied", 403)
     path = _directory(workspace.path)

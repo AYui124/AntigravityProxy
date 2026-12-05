@@ -1,4 +1,5 @@
 import sys
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 
 import pytest
@@ -92,6 +93,72 @@ def test_directory_redirect_invalidates_prior_decision(
     redirect_directory(directory, outside, monkeypatch)
     assert not policy.allows(target, "write")
     assert not policy.allows(directory, "terminal")
+
+
+@pytest.mark.parametrize("replace_workspace_object", [False, True])
+def test_approved_root_identity_survives_same_spelling_replacement(
+    workspace, replace_workspace_object
+):
+    from antigravity_proxy.security.workspace_policy import WorkspacePolicy
+
+    assert WorkspacePolicy(workspace).allows(workspace.path, "terminal")
+    workspace.root.rename(workspace.root.with_name("original"))
+    workspace.path.mkdir(parents=True)
+    if replace_workspace_object:
+        workspace = replace(workspace, path=workspace.root)
+    assert not WorkspacePolicy(workspace).allows(workspace.path, "terminal")
+
+
+def test_failed_final_check_rolls_back_exclusive_creation(
+    policy, workspace, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    target = workspace.path / "new.txt"
+    inspect = policy._inspect
+    original_open = workspace_policy._open_regular
+    created = False
+
+    def open_regular(*args, **kwargs):
+        nonlocal created
+        fd = original_open(*args, **kwargs)
+        created = True
+        return fd
+
+    def inspect_after_create(path):
+        if created:
+            raise ResourceError("workspace_denied", 403)
+        return inspect(path)
+
+    monkeypatch.setattr(workspace_policy, "_open_regular", open_regular)
+    monkeypatch.setattr(policy, "_inspect", inspect_after_create)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        with policy.open_file(str(target), write=True):
+            pytest.fail("An invalidated creation reached the writer")
+    assert created
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows locks directory renames")
+def test_rollback_follows_open_parent_after_a_rename(
+    policy, workspace, tmp_path, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    parent = workspace.path / "parent"
+    parent.mkdir()
+    moved = tmp_path / "moved-parent"
+    original_open = workspace_policy._open_regular
+
+    def move_before_create(*args, **kwargs):
+        parent.rename(moved)
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_policy, "_open_regular", move_before_create)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        with policy.open_file(str(parent / "new.txt"), write=True):
+            pytest.fail("A moved parent reached the writer")
+    assert not (moved / "new.txt").exists()
 
 
 @pytest.mark.parametrize(

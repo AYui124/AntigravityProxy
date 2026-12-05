@@ -7,7 +7,12 @@ import subprocess
 import sys
 from asyncio.streams import FlowControlMixin
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,7 +67,7 @@ class _Stdio:
 async def _open_service(
     argv: tuple[str, ...], *, cwd: Path, env: dict[str, str]
 ) -> AsyncIterator[_Stdio]:
-    async with _open_child(argv, cwd=lambda: cwd, env=env) as child:
+    async with _open_child(argv, cwd=lambda: nullcontext(cwd), env=env) as child:
         yield child
 
 
@@ -70,22 +75,23 @@ async def _open_service(
 async def _open_child(
     argv: tuple[str, ...],
     *,
-    cwd: Callable[[], Path],
+    cwd: Callable[[], AbstractContextManager[Path]],
     env: dict[str, str],
     stderr: int = subprocess.DEVNULL,
 ) -> AsyncIterator[_Stdio]:
     if sys.platform == "win32":
 
         async def spawn() -> asyncio.subprocess.Process:
-            return await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=cwd(),
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=stderr,
-                creationflags=0x00000004,  # CREATE_SUSPENDED
-            )
+            with cwd() as directory:
+                return await asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=directory,
+                    env=env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=stderr,
+                    creationflags=0x00000004,  # CREATE_SUSPENDED
+                )
 
         spawning = asyncio.create_task(spawn())
         job = None
@@ -118,16 +124,17 @@ async def _open_child(
             await commands.wait_for_cleanup(asyncio.create_task(stop()))
         return
 
-    child_process = subprocess.Popen(
-        argv,
-        cwd=cwd(),
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=stderr,
-        shell=False,
-        start_new_session=True,
-    )
+    with cwd() as directory:
+        child_process = subprocess.Popen(
+            argv,
+            cwd=directory,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            shell=False,
+            start_new_session=True,
+        )
     assert child_process.stdin is not None and child_process.stdout is not None
     tree = commands.DescendantTracker(psutil.Process(child_process.pid))
     watcher = asyncio.create_task(tree.watch())

@@ -94,6 +94,33 @@ async def test_foreign_absolute_selectors_never_probe_filesystem(
             await service.resolve(owner, str(selector))
 
 
+async def test_service_resolution_captures_the_canonical_root_identity(
+    database, tmp_path
+):
+    from antigravity_proxy.services.api_keys import ApiKeyService
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import (
+        WorkspaceService,
+        revalidate_workspace,
+    )
+
+    keys = ApiKeyService(database)
+    service = WorkspaceService(database)
+    principal = await keys.authenticate((await keys.create("bound")).raw_key)
+    root = tmp_path / "bound"
+    selected = root / "child"
+    selected.mkdir(parents=True)
+    row = await service.create(root, "bound")
+    await service.bind(principal.id, row.id, True)
+    resolved = await service.resolve(principal, str(selected))
+    assert revalidate_workspace(resolved) == selected.resolve()
+    root.rename(root.with_name("original"))
+    selected.mkdir(parents=True)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        revalidate_workspace(resolved)
+    assert revalidate_workspace(await service.resolve(principal)) == root.resolve()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows lexical case aliases")
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["one-root", "two-roots"])
 async def test_case_alias_uses_only_stored_root_spelling(
