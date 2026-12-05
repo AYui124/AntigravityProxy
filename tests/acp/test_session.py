@@ -1,5 +1,8 @@
 import asyncio
+import json
+from unittest.mock import Mock
 
+import psutil
 import pytest
 from test_process import collect, requests
 
@@ -111,15 +114,31 @@ async def test_concurrent_cancel_calls_yield_one_terminal_event(runtime, prompt)
     manager = runtime.manager()
     await manager.start()
     session = await manager.create_session(runtime.workspace)
+    sibling = await manager.create_session(runtime.workspace)
     async with asyncio.timeout(8):
         stream = session.prompt(prompt)
         assert (await anext(stream)).kind == "started"
         assert (await anext(stream)).text == "ready"
         await asyncio.gather(session.cancel(), session.cancel())
         assert [event.kind async for event in stream] == ["cancelled"]
+        assert (await collect(sibling, "hello"))[-1].kind == "completed"
     assert [entry["method"] for entry in requests(runtime.home)].count(
         "session/cancel"
     ) == 1
+    closed = [
+        entry["params"]["sessionId"]
+        for entry in requests(runtime.home)
+        if entry["method"] == "session/close"
+    ]
+    assert closed == ([session.id] if prompt == "never-cancel" else [])
+    if prompt == "never-cancel":
+        (pid,) = [
+            entry["params"]["pid"]
+            for entry in requests(runtime.home)
+            if entry["method"] == "worker-started"
+        ]
+        with pytest.raises(psutil.NoSuchProcess):
+            psutil.Process(pid)
 
 
 @pytest.mark.asyncio
@@ -147,6 +166,75 @@ async def test_update_after_prompt_response_never_reaches_the_stream(runtime):
     events = await collect(session, "late-update")
     assert [event.kind for event in events] == ["started", "error"]
     assert events[-1].code == "invalid_update"
+
+
+@pytest.mark.asyncio
+async def test_context_usage_after_prompt_response_is_not_turn_usage(runtime):
+    manager = runtime.manager()
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    events = await collect(session, "late-usage")
+    assert [event.kind for event in events] == ["started", "completed"]
+    assert (await collect(session, "another turn"))[-1].kind == "completed"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"id": 1}, {"method": []}, {"jsonrpc": "1.0"}],
+)
+def test_session_update_validator_rejects_bad_envelopes(changes):
+    from antigravity_proxy.acp.client import parse_session_update
+
+    update = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "example",
+            "update": {"sessionUpdate": "usage_update", "used": 1, "size": 10},
+        },
+    }
+    assert parse_session_update(update).session_id == "example"
+    with pytest.raises(ValueError):
+        parse_session_update(update | changes)
+
+
+@pytest.mark.asyncio
+async def test_invalid_envelopes_are_attributed_by_the_transport_in_isolation():
+    from antigravity_proxy.acp.client import SessionUpdateTransport
+
+    reader = asyncio.StreamReader()
+    invalid = []
+    valid = []
+    transport = SessionUpdateTransport(
+        reader,
+        Mock(spec=asyncio.StreamWriter),
+        valid.append,
+        invalid.append,
+        Mock(),
+    )
+    frames = [
+        {"jsonrpc": "2.0", "method": [], "params": {"sessionId": "one"}},
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "id": 1,
+            "params": {"sessionId": "two"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "three",
+                "update": {"sessionUpdate": "usage_update", "used": 1, "size": 10},
+            },
+        },
+        {"jsonrpc": "2.0", "id": 2, "result": {}},
+    ]
+    reader.feed_data("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+    assert await transport.receive() == frames[-1]
+    assert invalid == ["one", "two"]
+    assert [update.session_id for update in valid] == ["three"]
+    assert not transport.disconnected.is_set()
 
 
 @pytest.mark.asyncio

@@ -56,6 +56,7 @@ options = [
     option("reasoning-budget", "thought_level", "medium", ("medium", "high")),
 ]
 pending = {}
+workers = {}
 elicitation_session = None
 sessions = set()
 next_session = 0
@@ -68,6 +69,9 @@ for line in sys.stdin:
     session = params.get("sessionId")
     if method == "initialize":
         assert params["protocolVersion"] == 1
+        if (marker := HOME / "crash-initialize-once").exists():
+            marker.unlink()
+            sys.exit(18)
         protocol = 0 if (HOME / "wrong-protocol").exists() else 1
         capabilities = {"loadSession": True}
         if not (HOME / "load-only").exists():
@@ -104,12 +108,22 @@ for line in sys.stdin:
         send(id=request_id, result={"configOptions": options})
     elif method == "session/close":
         sessions.remove(session)
+        pending.pop(session, None)
+        if (worker := workers.pop(session, None)) is not None:
+            worker.terminate()
+            worker.wait(timeout=2)
         send(id=request_id, result={})
     elif method == "session/prompt":
         assert session in sessions
         prompt = params["prompt"][0]["text"]
         if prompt in {"hold", "never-cancel", "elicitation"}:
             pending[session] = (request_id, prompt)
+            if prompt == "never-cancel":
+                worker = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", "import time; time.sleep(20)"]
+                )
+                workers[session] = worker
+                record("worker-started", {"sessionId": session, "pid": worker.pid})
             text(session, "ready")
             if prompt == "elicitation":
                 elicitation_session = session
@@ -137,7 +151,7 @@ for line in sys.stdin:
             update(
                 session, "tool_call_update", toolCallId="missing", status="completed"
             )
-        elif prompt == "late-update":
+        elif prompt in {"late-update", "late-usage"}:
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -151,6 +165,12 @@ for line in sys.stdin:
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": "late"},
+                    }
+                    if prompt == "late-update"
+                    else {
+                        "sessionUpdate": "usage_update",
+                        "used": 13,
+                        "size": 1024,
                     },
                 },
             }

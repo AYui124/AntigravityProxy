@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import psutil
@@ -50,6 +51,28 @@ async def test_rejects_protocol_version_mismatch(runtime):
     (runtime.home / "wrong-protocol").touch()
     with pytest.raises(AcpRuntimeError, match="protocol_version"):
         await manager.start()
+    assert [entry["method"] for entry in requests(runtime.home)] == [
+        "spawn",
+        "initialize",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_first_initialize_crash_records_exit_and_restarts(runtime):
+    manager = runtime.manager()
+    runtime.home.mkdir(parents=True)
+    (runtime.home / "crash-initialize-once").touch()
+    async with asyncio.timeout(8):
+        await manager.start()
+        session = await manager.create_session(runtime.workspace)
+        assert (await collect(session, "fresh"))[-1].kind == "completed"
+    assert manager.last_exit.returncode == 18
+    assert [entry["method"] for entry in requests(runtime.home)][:4] == [
+        "spawn",
+        "initialize",
+        "spawn",
+        "initialize",
+    ]
 
 
 @pytest.mark.asyncio
@@ -78,6 +101,65 @@ async def test_restores_explicit_session_without_replaying_its_prompt(
     methods = [entry["method"] for entry in requests(runtime.home)]
     assert methods.count("session/load" if load_only else "session/resume") == 1
     assert methods.count("session/prompt") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load_only", [False, True])
+async def test_resume_revalidates_removed_workspace(runtime, load_only):
+    from antigravity_proxy.acp.session import AcpRuntimeError
+
+    manager = runtime.manager()
+    await manager.start()
+    selected = runtime.workspace.root / "selected"
+    selected.mkdir()
+    session = await manager.create_session(replace(runtime.workspace, path=selected))
+    await manager.stop()
+    selected.rmdir()
+    if load_only:
+        (runtime.home / "load-only").touch()
+    await manager.start()
+    with pytest.raises(AcpRuntimeError, match="invalid_workspace"):
+        await manager.resume_session(session.id)
+    assert not any(
+        entry["method"] in {"session/resume", "session/load"}
+        for entry in requests(runtime.home)
+    )
+
+
+@pytest.mark.parametrize("replace_root", [False, True])
+def test_revalidate_workspace_checks_canonical_root_and_directory(
+    tmp_path, monkeypatch, replace_root
+):
+    from antigravity_proxy.services.resources import ResourceError
+    from antigravity_proxy.services.workspaces import (
+        ResolvedWorkspace,
+        revalidate_workspace,
+    )
+
+    root = tmp_path.resolve() / "root"
+    selected = root / "selected"
+    other = root / "other"
+    selected.mkdir(parents=True)
+    other.mkdir()
+    workspace = ResolvedWorkspace("workspace", "workspace", root, selected)
+    assert revalidate_workspace(workspace) == selected
+    original_resolve = Path.resolve
+    replaced = root if replace_root else selected
+
+    def resolve(path, strict=False):
+        if path == replaced:
+            return other
+        return original_resolve(path, strict=strict)
+
+    with monkeypatch.context() as paths:
+        paths.setattr(Path, "resolve", resolve)
+        with pytest.raises(ResourceError):
+            revalidate_workspace(workspace)
+    selected.rmdir()
+    other.rmdir()
+    root.rmdir()
+    with pytest.raises(ResourceError):
+        revalidate_workspace(workspace)
 
 
 @pytest.mark.asyncio
@@ -115,10 +197,22 @@ async def test_process_crash_fails_every_active_session_without_replay(runtime):
 
 
 @pytest.mark.asyncio
-async def test_restart_budget_is_bounded_when_the_agent_cannot_start(runtime):
+@pytest.mark.parametrize("initial_start", [False, True])
+async def test_restart_budget_is_bounded_when_the_agent_cannot_start(
+    runtime, initial_start
+):
     from antigravity_proxy.acp.session import AcpRuntimeError
 
     manager = runtime.manager()
+    if initial_start:
+        runtime.home.mkdir(parents=True)
+        (runtime.home / "reject-start").touch()
+        async with asyncio.timeout(8):
+            with pytest.raises(AcpRuntimeError, match="service_unavailable"):
+                await manager.start()
+        assert manager.last_exit.returncode == 8
+        assert [entry["method"] for entry in requests(runtime.home)].count("spawn") == 4
+        return
     await manager.start()
     (runtime.home / "reject-start").touch()
     session = await manager.create_session(runtime.workspace)

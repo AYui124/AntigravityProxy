@@ -18,11 +18,20 @@ from acp.schema import (
     ToolCallUpdate,
 )
 from acp.task import MessageSender
-from pydantic import ValidationError
 
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 
 _TYPED_CLIENT_METHODS = frozenset(CLIENT_METHODS.values())
+
+
+def parse_session_update(message: dict[str, Any]) -> SessionNotification:
+    if (
+        message.get("jsonrpc") != "2.0"
+        or message.get("method") != CLIENT_METHODS["session_update"]
+        or any(key in message for key in ("id", "result", "error"))
+    ):
+        raise ValueError("Invalid ACP session update envelope")
+    return SessionNotification.model_validate(message.get("params"), strict=True)
 
 
 @dataclass(frozen=True)
@@ -115,33 +124,41 @@ class SessionUpdateTransport(NdjsonTransport):
             while (message := await super().receive()) is not None:
                 method = message.get("method")
                 request_id = message.get("id")
-                if method is None and type(request_id) is int:
+                params = message.get("params")
+                if method == CLIENT_METHODS["session_update"]:
+                    try:
+                        update = parse_session_update(message)
+                    except ValueError:
+                        self._invalid_update(params)
+                    else:
+                        self.on_update(update)
+                    continue
+                if message.get("jsonrpc") != "2.0" or (
+                    "method" in message and (not isinstance(method, str) or not method)
+                ):
+                    self._invalid_update(params)
+                    continue
+                if "method" not in message and type(request_id) is int:
                     if (
                         session_id := self._prompt_requests.pop(request_id, None)
                     ) is not None:
                         self.on_prompt_response(session_id)
-                if method != CLIENT_METHODS["session_update"] or "id" in message:
-                    params = message.get("params")
-                    if method in _TYPED_CLIENT_METHODS and isinstance(params, dict):
-                        if isinstance(metadata := params.get("_meta"), dict):
-                            # The SDK expands _meta into callback keyword arguments.
-                            # Keep it nested so it cannot replace typed parameters.
-                            params["_meta"] = {"field_meta": metadata}
-                    return message
-                params = message.get("params")
-                session_id = (
-                    params.get("sessionId") if isinstance(params, dict) else None
-                )
-                if not isinstance(session_id, str):
-                    continue  # A frame without a session ID cannot be attributed.
-                try:
-                    update = SessionNotification.model_validate(params, strict=True)
-                except ValidationError:
-                    self.on_invalid_update(session_id)
-                else:
-                    self.on_update(update)
+                if isinstance(method, str) and method in _TYPED_CLIENT_METHODS:
+                    if isinstance(params, dict) and isinstance(
+                        metadata := params.get("_meta"), dict
+                    ):
+                        # The SDK expands _meta into callback keyword arguments.
+                        # Keep it nested so it cannot replace typed parameters.
+                        params["_meta"] = {"field_meta": metadata}
+                return message
         except Exception:
             self.disconnected.set()
             raise
         self.disconnected.set()
         return None
+
+    def _invalid_update(self, params: Any) -> None:
+        if isinstance(params, dict) and isinstance(
+            session_id := params.get("sessionId"), str
+        ):
+            self.on_invalid_update(session_id)

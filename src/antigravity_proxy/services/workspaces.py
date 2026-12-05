@@ -74,6 +74,23 @@ def _directory(path: str | Path) -> Path:
     raise ResourceError("workspace_denied", 403)
 
 
+def revalidate_workspace(workspace: ResolvedWorkspace) -> Path:
+    """Require the saved canonical root and selected directory to remain valid."""
+    root = _directory(workspace.root)
+    if (
+        root.parts != workspace.root.parts
+        or _anchored_path(workspace.path, root) is None
+    ):
+        raise ResourceError("workspace_denied", 403)
+    path = _directory(workspace.path)
+    if (
+        path.parts != workspace.path.parts
+        or path.parts[: len(root.parts)] != root.parts
+    ):
+        raise ResourceError("workspace_denied", 403)
+    return path
+
+
 @dataclass(frozen=True)
 class _WorkspaceRoot:
     id: str

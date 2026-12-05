@@ -33,7 +33,11 @@ from antigravity_proxy.acp.session import AcpRuntimeError, AcpSession
 from antigravity_proxy.agy import commands
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.types import AgyInstallation
-from antigravity_proxy.services.workspaces import ResolvedWorkspace
+from antigravity_proxy.services.resources import ResourceError
+from antigravity_proxy.services.workspaces import (
+    ResolvedWorkspace,
+    revalidate_workspace,
+)
 
 RPC_TIMEOUT = 5.0
 RESTART_DELAYS = (0.1, 0.25, 0.5, 1.0, 2.0)
@@ -199,6 +203,11 @@ class _Service:
     callbacks: _SessionCallbacks
     transport: SessionUpdateTransport
 
+    @property
+    def supports_close(self) -> bool:
+        capabilities = self.capabilities.session_capabilities
+        return capabilities is not None and capabilities.close is not None
+
 
 class AcpProcessManager:
     def __init__(
@@ -282,7 +291,9 @@ class AcpProcessManager:
                         self.last_exit = AcpServiceExit(exc.code, returncode)
                         self._failure = exc.code
                         return
-                    if not initialized:
+                    if exc.code == "protocol_version" or (
+                        not initialized and exc.code != "service_lost"
+                    ):
                         self._failure = exc.code
                         return
                 else:
@@ -325,16 +336,30 @@ class AcpProcessManager:
                     use_unstable_protocol=client.capabilities.elicitation is not None,
                 )
                 try:
-                    initialized = await self._rpc(
-                        agent.initialize(
-                            protocol_version=PROTOCOL_VERSION,
-                            client_capabilities=client.capabilities,
-                            client_info=Implementation(
-                                name="antigravity-proxy", version="0.1.0"
+                    try:
+                        initialized = await self._rpc(
+                            agent.initialize(
+                                protocol_version=PROTOCOL_VERSION,
+                                client_capabilities=client.capabilities,
+                                client_info=Implementation(
+                                    name="antigravity-proxy", version="0.1.0"
+                                ),
                             ),
-                        ),
-                        "service_unavailable",
-                    )
+                            "service_unavailable",
+                        )
+                    except AcpRuntimeError as exc:
+                        if (
+                            exc.code == "service_lost"
+                            or child.exit_code() is not None
+                            or transport.disconnected.is_set()
+                        ):
+                            if child.exit_code() is None:
+                                await asyncio.sleep(0.02)
+                            self.last_exit = AcpServiceExit(
+                                "service_lost", child.exit_code()
+                            )
+                            raise AcpRuntimeError("service_lost") from None
+                        raise
                     if initialized.protocol_version != PROTOCOL_VERSION:
                         raise AcpRuntimeError("protocol_version")
                     available = True
@@ -387,8 +412,8 @@ class AcpProcessManager:
         model: str | None = None,
         effort: str | None = None,
     ) -> AcpSession:
-        path = self._path(cwd)
         service = await self._ready_service()
+        path = await self._path(cwd)
         response = await self._rpc(
             service.agent.new_session(cwd=path, mcp_servers=[]), "session_create_failed"
         )
@@ -412,8 +437,7 @@ class AcpProcessManager:
                 )
             return self._register(service, session_id, cwd)
         except BaseException:
-            capabilities = service.capabilities.session_capabilities
-            if capabilities is not None and capabilities.close is not None:
+            if service.supports_close:
                 closing = asyncio.create_task(
                     self._rpc(
                         service.agent.close_session(session_id=session_id),
@@ -432,8 +456,8 @@ class AcpProcessManager:
         workspace = self._workspaces.get(id, cwd)
         if workspace is None or (cwd is not None and workspace != cwd):
             raise AcpRuntimeError("session_workspace_required")
-        path = self._path(workspace)
         service = await self._ready_service()
+        path = await self._path(workspace)
         if (session := service.callbacks.sessions.get(id)) is not None:
             if session.usable:
                 return session
@@ -470,21 +494,19 @@ class AcpProcessManager:
     ) -> AcpSession:
         if self._service is not service or service.transport.disconnected.is_set():
             raise AcpRuntimeError("service_lost")
-        session = AcpSession(session_id, cwd, service.agent)
+        session = AcpSession(
+            session_id, cwd, service.agent, supports_close=service.supports_close
+        )
         service.callbacks.sessions[session_id] = session
         self._workspaces[session_id] = cwd
         return session
 
     @staticmethod
-    def _path(workspace: ResolvedWorkspace) -> str:
-        path, root = workspace.path, workspace.root
-        if (
-            not root.is_absolute()
-            or path.parts[: len(root.parts)] != root.parts
-            or ".." in path.parts
-        ):
-            raise AcpRuntimeError("invalid_workspace")
-        return str(path)
+    async def _path(workspace: ResolvedWorkspace) -> str:
+        try:
+            return str(await asyncio.to_thread(revalidate_workspace, workspace))
+        except ResourceError:
+            raise AcpRuntimeError("invalid_workspace") from None
 
     async def _set_option(
         self,

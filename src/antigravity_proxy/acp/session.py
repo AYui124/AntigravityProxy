@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 
+from acp import RequestError
 from acp.client import ClientSideConnection
 from acp.schema import (
     AgentMessageChunk,
@@ -18,6 +19,7 @@ from acp.schema import (
     ToolCallStart,
     UsageUpdate,
 )
+from pydantic import ValidationError
 
 from antigravity_proxy.acp.events import (
     RuntimeEvent,
@@ -75,11 +77,17 @@ class _Turn:
 
 class AcpSession:
     def __init__(
-        self, session_id: str, workspace: ResolvedWorkspace, agent: ClientSideConnection
+        self,
+        session_id: str,
+        workspace: ResolvedWorkspace,
+        agent: ClientSideConnection,
+        *,
+        supports_close: bool = False,
     ):
         self.id = session_id
         self.workspace = workspace
         self._agent = agent
+        self._supports_close = supports_close
         self._turn: _Turn | None = None
         self._failure: str | None = None
 
@@ -195,7 +203,11 @@ class AcpSession:
                 else ToolProgress(update)
             )
             turn.events.put_nowait(event)
-        elif isinstance(update, UsageUpdate):
+        elif (
+            isinstance(update, UsageUpdate)
+            and turn.dispatched
+            and not turn.response_seen
+        ):
             turn.events.put_nowait(
                 UsageEvent(
                     used=update.used,
@@ -208,6 +220,7 @@ class AcpSession:
     async def _run(self, turn: _Turn, blocks: list[ContentBlock]) -> None:
         request = asyncio.create_task(self._send_prompt(turn, blocks))
         interrupted = asyncio.create_task(turn.interrupt.wait())
+        retire = False
         try:
             await asyncio.wait(
                 (request, interrupted), return_when=asyncio.FIRST_COMPLETED
@@ -226,6 +239,7 @@ class AcpSession:
         except TimeoutError:
             # An unacknowledged turn may still be running upstream.
             self._failure = self._failure or "session_unavailable"
+            retire = True
             if turn.question is not None:
                 turn.finish(WaitingForInput(turn.question))
             elif turn.cancel_requested:
@@ -245,7 +259,13 @@ class AcpSession:
                 request.cancel()
             with suppress(asyncio.CancelledError):
                 await asyncio.gather(request, interrupted, return_exceptions=True)
-            self._turn = None
+            try:
+                if retire and self._supports_close:
+                    with suppress(RequestError, ValidationError, OSError):
+                        async with asyncio.timeout(CANCEL_TIMEOUT):
+                            await self._agent.close_session(session_id=self.id)
+            finally:
+                self._turn = None
 
     async def _send_prompt(
         self, turn: _Turn, blocks: list[ContentBlock]
