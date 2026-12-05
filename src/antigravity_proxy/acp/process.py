@@ -1,0 +1,545 @@
+"""Own one ACP service generation and coordinate its process-backed sessions."""
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+from asyncio.streams import FlowControlMixin
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import psutil  # type: ignore[import-untyped]
+from acp import PROTOCOL_VERSION, RequestError, connect_to_agent
+from acp.client import ClientSideConnection
+from acp.schema import (
+    AgentCapabilities,
+    Implementation,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionConfigSelectGroup,
+    SessionNotification,
+)
+from pydantic import ValidationError
+
+from antigravity_proxy.acp.client import (
+    AcpClient,
+    AcpClientContext,
+    SessionUpdateTransport,
+)
+from antigravity_proxy.acp.session import AcpRuntimeError, AcpSession
+from antigravity_proxy.agy import commands
+from antigravity_proxy.agy.locator import AgyLocator
+from antigravity_proxy.agy.types import AgyInstallation
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
+
+RPC_TIMEOUT = 5.0
+RESTART_DELAYS = (0.1, 0.25, 0.5, 1.0, 2.0)
+RESTART_RESET_AFTER = 30.0
+type ConfigOptions = list[SessionConfigOptionSelect | SessionConfigOptionBoolean]
+
+
+@dataclass(frozen=True)
+class AcpServiceExit:
+    reason: str
+    returncode: int | None
+
+
+@dataclass(frozen=True)
+class _Stdio:
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    exit_code: Callable[[], int | None]
+
+
+@asynccontextmanager
+async def _open_service(
+    argv: tuple[str, ...], *, cwd: Path, env: dict[str, str]
+) -> AsyncIterator[_Stdio]:
+    if sys.platform == "win32":
+        spawning = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *argv,
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=0x00000004,  # CREATE_SUSPENDED
+            )
+        )
+        job = None
+        try:
+            child = await asyncio.shield(spawning)
+            job = commands._attach(child.pid)
+            assert child.stdin is not None and child.stdout is not None
+            yield _Stdio(child.stdout, child.stdin, lambda: child.returncode)
+        finally:
+
+            async def stop() -> None:
+                process = await spawning
+                try:
+                    if job is not None:
+                        if not commands._terminate(job, 1):
+                            raise OSError("Could not stop ACP job")
+                    elif process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                finally:
+                    if job is not None:
+                        commands._close(job)
+                    assert process.stdin is not None and process.stdout is not None
+                    process.stdin.close()
+                    async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
+                        while await process.stdout.read(8192):
+                            pass
+                        await process.wait()
+
+            await commands.wait_for_cleanup(asyncio.create_task(stop()))
+        return
+
+    child_process = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        start_new_session=True,
+    )
+    assert child_process.stdin is not None and child_process.stdout is not None
+    tree = commands.DescendantTracker(psutil.Process(child_process.pid))
+    watcher = asyncio.create_task(tree.watch())
+    async with commands._reap_posix_on_exit(
+        child_process,
+        tree,
+        lambda pgid: os.killpg(pgid, signal.SIGKILL),
+        commands._group_has_live_members,
+        watcher,
+    ):
+        reader = asyncio.StreamReader()
+        loop = asyncio.get_running_loop()
+        read_transport = write_transport = None
+
+        def exit_code() -> int | None:
+            # The group leader remains unreaped until Task 1's finalizer.
+            status = os.waitid(
+                os.P_PID, child_process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+            )
+            if status is None:
+                return None
+            return (
+                status.si_status
+                if status.si_code == os.CLD_EXITED
+                else -status.si_status
+            )
+
+        try:
+            read_transport, _ = await loop.connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader), child_process.stdout
+            )
+            protocol = FlowControlMixin(loop=loop)
+            write_transport, _ = await loop.connect_write_pipe(
+                lambda: protocol, child_process.stdin
+            )
+            writer = asyncio.StreamWriter(write_transport, protocol, reader, loop)
+            yield _Stdio(reader, writer, exit_code)
+        finally:
+            if write_transport is None:
+                child_process.stdin.close()
+            else:
+                write_transport.close()
+            if read_transport is None:
+                child_process.stdout.close()
+            else:
+                read_transport.close()
+
+
+@dataclass
+class _SessionCallbacks:
+    sessions: dict[str, AcpSession] = field(default_factory=dict)
+    loading: set[str] = field(default_factory=set)
+
+    def workspace_for(self, session_id: str) -> ResolvedWorkspace | None:
+        session = self.sessions.get(session_id)
+        return (
+            session.workspace
+            if session is not None and session.accepting_callbacks
+            else None
+        )
+
+    def elicitation(self, session_id: str, question: str) -> bool:
+        session = self.sessions.get(session_id)
+        return session.elicitation(question) if session is not None else False
+
+    def update(self, notification: SessionNotification) -> None:
+        if (session := self.sessions.get(notification.session_id)) is not None:
+            session.update(notification)
+
+    def invalid_update(self, session_id: str) -> None:
+        if (session := self.sessions.get(session_id)) is not None:
+            session.invalid_update()
+
+    def prompt_response(self, session_id: str) -> None:
+        if (session := self.sessions.get(session_id)) is not None:
+            session.prompt_response()
+
+    def disconnect(self, reason: str) -> None:
+        for session in self.sessions.values():
+            session.disconnect(reason)
+
+
+@dataclass(frozen=True)
+class _Service:
+    agent: ClientSideConnection
+    capabilities: AgentCapabilities
+    callbacks: _SessionCallbacks
+    transport: SessionUpdateTransport
+
+
+class AcpProcessManager:
+    def __init__(
+        self,
+        installation: AgyInstallation,
+        locator: AgyLocator,
+        *,
+        client_factory: Callable[[AcpClientContext], AcpClient] = AcpClient,
+    ):
+        if not installation.executable.is_absolute():
+            raise ValueError("absolute executable required")
+        self._argv = (
+            str(installation.executable),
+            "acp",
+            "--process-per-session",
+            "--sandbox",
+        )
+        self._locator = locator
+        self._client_factory = client_factory
+        self._supervisor: asyncio.Task[None] | None = None
+        self._stopping = False
+        self._changed = asyncio.Event()
+        self._service: _Service | None = None
+        self._failure = "service_unavailable"
+        self._workspaces: dict[str, ResolvedWorkspace] = {}
+        self.last_exit: AcpServiceExit | None = None
+
+    async def start(self) -> None:
+        if self._stopping:
+            raise AcpRuntimeError("service_stopping")
+        if self._supervisor is None or self._supervisor.done():
+            self._supervisor = asyncio.create_task(self._supervise())
+        await self._ready_service()
+
+    async def stop(self) -> None:
+        supervisor = self._supervisor
+        if supervisor is None:
+            return
+        if not self._stopping:
+            self._stopping = True
+            if self._service is not None:
+                self._service.callbacks.disconnect("service_stopped")
+            self._changed.set()
+            supervisor.cancel()
+        try:
+            await commands.wait_for_cleanup(
+                asyncio.gather(supervisor, return_exceptions=True)
+            )
+        finally:
+            if self._supervisor is supervisor:
+                self._supervisor = None
+                self._stopping = False
+
+    async def _ready_service(self) -> _Service:
+        while True:
+            if self._stopping or self._supervisor is None:
+                raise AcpRuntimeError("service_unavailable")
+            if self._supervisor.done():
+                raise AcpRuntimeError(self._failure)
+            if (
+                self._service is not None
+                and not self._service.transport.disconnected.is_set()
+            ):
+                return self._service
+            self._changed.clear()
+            await self._changed.wait()
+
+    async def _supervise(self) -> None:
+        retries = 0
+        initialized = False
+        try:
+            while True:
+                started_at = asyncio.get_running_loop().time()
+                try:
+                    await self._serve()
+                except AcpRuntimeError as exc:
+                    if exc.code == "service_cleanup_failed":
+                        returncode = (
+                            self.last_exit.returncode if self.last_exit else None
+                        )
+                        self.last_exit = AcpServiceExit(exc.code, returncode)
+                        self._failure = exc.code
+                        return
+                    if not initialized:
+                        self._failure = exc.code
+                        return
+                else:
+                    initialized = True
+                    if (
+                        asyncio.get_running_loop().time() - started_at
+                        >= RESTART_RESET_AFTER
+                    ):
+                        retries = 0
+                if retries == len(RESTART_DELAYS):
+                    self._failure = "service_unavailable"
+                    return
+                await asyncio.sleep(RESTART_DELAYS[retries])
+                retries += 1
+        finally:
+            self._changed.set()
+
+    async def _serve(self) -> None:
+        callbacks = _SessionCallbacks()
+        available = False
+        returncode = None
+        try:
+            env = self._locator.environment()
+            async with _open_service(
+                self._argv, cwd=self._locator.paths.cli_home, env=env
+            ) as child:
+                transport = SessionUpdateTransport(
+                    child.reader,
+                    child.writer,
+                    callbacks.update,
+                    callbacks.invalid_update,
+                    callbacks.prompt_response,
+                )
+                client = self._client_factory(
+                    AcpClientContext(callbacks.workspace_for, callbacks.elicitation)
+                )
+                agent = connect_to_agent(
+                    client,
+                    transport,
+                    use_unstable_protocol=client.capabilities.elicitation is not None,
+                )
+                try:
+                    initialized = await self._rpc(
+                        agent.initialize(
+                            protocol_version=PROTOCOL_VERSION,
+                            client_capabilities=client.capabilities,
+                            client_info=Implementation(
+                                name="antigravity-proxy", version="0.1.0"
+                            ),
+                        ),
+                        "service_unavailable",
+                    )
+                    if initialized.protocol_version != PROTOCOL_VERSION:
+                        raise AcpRuntimeError("protocol_version")
+                    available = True
+                    self._service = _Service(
+                        agent,
+                        initialized.agent_capabilities or AgentCapabilities(),
+                        callbacks,
+                        transport,
+                    )
+                    self._changed.set()
+                    returncode = await self._wait_for_loss(child, transport)
+                finally:
+                    self._service = None
+                    callbacks.disconnect(
+                        "service_stopped" if self._stopping else "service_lost"
+                    )
+                    if available and not self._stopping:
+                        self.last_exit = AcpServiceExit("service_lost", returncode)
+                    self._changed.set()
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
+                            await agent.close()
+        except AcpRuntimeError:
+            raise
+        except Exception:
+            code = "service_cleanup_failed" if available else "service_unavailable"
+            raise AcpRuntimeError(code) from None
+
+    @staticmethod
+    async def _wait_for_loss(
+        child: _Stdio, transport: SessionUpdateTransport
+    ) -> int | None:
+        while not transport.disconnected.is_set():
+            if (code := child.exit_code()) is not None:
+                # A worker can retain stdout. Give already-written frames time to drain.
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(0.1):
+                        await transport.disconnected.wait()
+                return code
+            with suppress(TimeoutError):
+                async with asyncio.timeout(0.02):
+                    await transport.disconnected.wait()
+        if child.exit_code() is None:
+            await asyncio.sleep(0.02)  # EOF may precede the child-exit callback.
+        return child.exit_code()
+
+    async def create_session(
+        self,
+        cwd: ResolvedWorkspace,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> AcpSession:
+        path = self._path(cwd)
+        service = await self._ready_service()
+        response = await self._rpc(
+            service.agent.new_session(cwd=path, mcp_servers=[]), "session_create_failed"
+        )
+        session_id = response.session_id
+        if (
+            not session_id
+            or session_id in service.callbacks.sessions
+            or session_id in service.callbacks.loading
+        ):
+            raise AcpRuntimeError("invalid_session_id")
+        service.callbacks.loading.add(session_id)
+        try:
+            options = response.config_options or []
+            if model is not None:
+                options = await self._set_option(
+                    service, session_id, options, "model", model
+                )
+            if effort is not None:
+                await self._set_option(
+                    service, session_id, options, "thought_level", effort
+                )
+            return self._register(service, session_id, cwd)
+        except BaseException:
+            capabilities = service.capabilities.session_capabilities
+            if capabilities is not None and capabilities.close is not None:
+                closing = asyncio.create_task(
+                    self._rpc(
+                        service.agent.close_session(session_id=session_id),
+                        "session_close_failed",
+                    )
+                )
+                with suppress(AcpRuntimeError):
+                    await commands.wait_for_cleanup(closing)
+            raise
+        finally:
+            service.callbacks.loading.remove(session_id)
+
+    async def resume_session(
+        self, id: str, *, cwd: ResolvedWorkspace | None = None
+    ) -> AcpSession:
+        workspace = self._workspaces.get(id, cwd)
+        if workspace is None or (cwd is not None and workspace != cwd):
+            raise AcpRuntimeError("session_workspace_required")
+        path = self._path(workspace)
+        service = await self._ready_service()
+        if (session := service.callbacks.sessions.get(id)) is not None:
+            if session.usable:
+                return session
+            # The old worker can still be running on this connection.
+            raise AcpRuntimeError("session_unavailable")
+        if id in service.callbacks.loading:
+            raise AcpRuntimeError("session_busy")
+        service.callbacks.loading.add(id)
+        try:
+            session_capabilities = service.capabilities.session_capabilities
+            if (
+                session_capabilities is not None
+                and session_capabilities.resume is not None
+            ):
+                await self._rpc(
+                    service.agent.resume_session(
+                        session_id=id, cwd=path, mcp_servers=[]
+                    ),
+                    "session_resume_failed",
+                )
+            elif service.capabilities.load_session:
+                await self._rpc(
+                    service.agent.load_session(session_id=id, cwd=path, mcp_servers=[]),
+                    "session_resume_failed",
+                )
+            else:
+                raise AcpRuntimeError("session_resume_unsupported")
+            return self._register(service, id, workspace)
+        finally:
+            service.callbacks.loading.remove(id)
+
+    def _register(
+        self, service: _Service, session_id: str, cwd: ResolvedWorkspace
+    ) -> AcpSession:
+        if self._service is not service or service.transport.disconnected.is_set():
+            raise AcpRuntimeError("service_lost")
+        session = AcpSession(session_id, cwd, service.agent)
+        service.callbacks.sessions[session_id] = session
+        self._workspaces[session_id] = cwd
+        return session
+
+    @staticmethod
+    def _path(workspace: ResolvedWorkspace) -> str:
+        path, root = workspace.path, workspace.root
+        if (
+            not root.is_absolute()
+            or path.parts[: len(root.parts)] != root.parts
+            or ".." in path.parts
+        ):
+            raise AcpRuntimeError("invalid_workspace")
+        return str(path)
+
+    async def _set_option(
+        self,
+        service: _Service,
+        session_id: str,
+        options: ConfigOptions,
+        category: str,
+        value: str,
+    ) -> ConfigOptions:
+        keys = {"model"} if category == "model" else {"effort", "thought_level"}
+        code = "model_unavailable" if category == "model" else "effort_unavailable"
+        candidates = [
+            option
+            for option in options
+            if isinstance(option, SessionConfigOptionSelect)
+            and (
+                option.category == category
+                or (option.category is None and option.id in keys)
+            )
+        ]
+        if len(candidates) != 1:
+            raise AcpRuntimeError(code)
+        option = candidates[0]
+        if option.current_value == value:
+            return options
+        values = {
+            choice.value
+            for item in option.options
+            for choice in (
+                item.options if isinstance(item, SessionConfigSelectGroup) else (item,)
+            )
+        }
+        if value not in values:
+            raise AcpRuntimeError(code)
+        response = await self._rpc(
+            service.agent.set_config_option(
+                config_id=option.id, session_id=session_id, value=value
+            ),
+            code,
+        )
+        if not any(
+            isinstance(updated, SessionConfigOptionSelect)
+            and updated.id == option.id
+            and updated.current_value == value
+            for updated in response.config_options
+        ):
+            raise AcpRuntimeError(code)
+        return response.config_options
+
+    @staticmethod
+    async def _rpc[T](result: Awaitable[T], code: str) -> T:
+        try:
+            async with asyncio.timeout(RPC_TIMEOUT):
+                return await result
+        except (RequestError, TimeoutError, ValidationError):
+            raise AcpRuntimeError(code) from None
+        except OSError:
+            raise AcpRuntimeError("service_lost") from None

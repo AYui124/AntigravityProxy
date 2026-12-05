@@ -1,0 +1,147 @@
+"""SDK transport hooks and the default ACP callback client."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from acp import AGENT_METHODS, CLIENT_METHODS, Client, RequestError
+from acp._transport import NdjsonTransport
+from acp.meta import PROTOCOL_METHODS
+from acp.schema import (
+    ClientCapabilities,
+    DeniedOutcome,
+    ElicitationMode,
+    PermissionOption,
+    RequestPermissionResponse,
+    SessionNotification,
+    ToolCallUpdate,
+)
+from acp.task import MessageSender
+from pydantic import ValidationError
+
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
+
+_TYPED_CLIENT_METHODS = frozenset(CLIENT_METHODS.values())
+
+
+@dataclass(frozen=True)
+class AcpClientContext:
+    workspace_for: Callable[[str], ResolvedWorkspace | None]
+    elicitation: Callable[[str, str], bool]
+
+
+class AcpClient(Client):
+    """Base for a callback client. The default grants no filesystem or tool access."""
+
+    capabilities = ClientCapabilities()
+
+    def __init__(self, context: AcpClientContext) -> None:
+        self.context = context
+
+    async def request_permission(
+        self,
+        session_id: str,
+        tool_call: ToolCallUpdate,
+        options: list[PermissionOption],
+        **kwargs: Any,
+    ) -> RequestPermissionResponse:
+        return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
+
+    # ACP discovers these methods through its Client protocol.
+    async def read_text_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["fs_read_text_file"])
+
+    async def write_text_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["fs_write_text_file"])
+
+    async def create_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["terminal_create"])
+
+    async def terminal_output(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["terminal_output"])
+
+    async def wait_for_terminal_exit(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["terminal_wait_for_exit"])
+
+    async def kill_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["terminal_kill"])
+
+    async def release_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["terminal_release"])
+
+    async def create_elicitation(
+        self, message: str, mode: ElicitationMode, **kwargs: Any
+    ) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["elicitation_create"])
+
+    async def mcp_message(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found(CLIENT_METHODS["mcp_message"])
+
+    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise RequestError.method_not_found(f"_{method}")
+
+
+class SessionUpdateTransport(NdjsonTransport):
+    """Keep SDK decoding and schemas while routing notifications in wire order."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        on_update: Callable[[SessionNotification], None],
+        on_invalid_update: Callable[[str], None],
+        on_prompt_response: Callable[[str], None],
+    ):
+        super().__init__(reader, MessageSender(writer))
+        self.on_update = on_update
+        self.on_invalid_update = on_invalid_update
+        self.on_prompt_response = on_prompt_response
+        self.disconnected = asyncio.Event()
+        self._prompt_requests: dict[int, str] = {}
+
+    async def send(self, message: dict[str, Any]) -> None:
+        method = message.get("method")
+        if method == AGENT_METHODS["session_prompt"]:
+            self._prompt_requests[message["id"]] = message["params"]["sessionId"]
+        elif method == PROTOCOL_METHODS["cancel_request"]:
+            self._prompt_requests.pop(message["params"]["requestId"], None)
+        await super().send(message)
+
+    async def receive(self) -> dict[str, Any] | None:
+        # The SDK logs and drops malformed session notifications before calling
+        # the Client. Validate here so we can terminate just the owning turn.
+        try:
+            while (message := await super().receive()) is not None:
+                method = message.get("method")
+                request_id = message.get("id")
+                if method is None and type(request_id) is int:
+                    if (
+                        session_id := self._prompt_requests.pop(request_id, None)
+                    ) is not None:
+                        self.on_prompt_response(session_id)
+                if method != CLIENT_METHODS["session_update"] or "id" in message:
+                    params = message.get("params")
+                    if method in _TYPED_CLIENT_METHODS and isinstance(params, dict):
+                        if isinstance(metadata := params.get("_meta"), dict):
+                            # The SDK expands _meta into callback keyword arguments.
+                            # Keep it nested so it cannot replace typed parameters.
+                            params["_meta"] = {"field_meta": metadata}
+                    return message
+                params = message.get("params")
+                session_id = (
+                    params.get("sessionId") if isinstance(params, dict) else None
+                )
+                if not isinstance(session_id, str):
+                    continue  # A frame without a session ID cannot be attributed.
+                try:
+                    update = SessionNotification.model_validate(params, strict=True)
+                except ValidationError:
+                    self.on_invalid_update(session_id)
+                else:
+                    self.on_update(update)
+        except Exception:
+            self.disconnected.set()
+            raise
+        self.disconnected.set()
+        return None
