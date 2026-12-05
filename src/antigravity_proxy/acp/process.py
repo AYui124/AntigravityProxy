@@ -62,18 +62,32 @@ class _Stdio:
 async def _open_service(
     argv: tuple[str, ...], *, cwd: Path, env: dict[str, str]
 ) -> AsyncIterator[_Stdio]:
+    async with _open_child(argv, cwd=lambda: cwd, env=env) as child:
+        yield child
+
+
+@asynccontextmanager
+async def _open_child(
+    argv: tuple[str, ...],
+    *,
+    cwd: Callable[[], Path],
+    env: dict[str, str],
+    stderr: int = subprocess.DEVNULL,
+) -> AsyncIterator[_Stdio]:
     if sys.platform == "win32":
-        spawning = asyncio.create_task(
-            asyncio.create_subprocess_exec(
+
+        async def spawn() -> asyncio.subprocess.Process:
+            return await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=cwd,
+                cwd=cwd(),
                 env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=stderr,
                 creationflags=0x00000004,  # CREATE_SUSPENDED
             )
-        )
+
+        spawning = asyncio.create_task(spawn())
         job = None
         try:
             child = await asyncio.shield(spawning)
@@ -106,11 +120,11 @@ async def _open_service(
 
     child_process = subprocess.Popen(
         argv,
-        cwd=cwd,
+        cwd=cwd(),
         env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr,
         shell=False,
         start_new_session=True,
     )
@@ -130,6 +144,8 @@ async def _open_service(
 
         def exit_code() -> int | None:
             # The group leader remains unreaped until Task 1's finalizer.
+            if child_process.returncode is not None:
+                return child_process.returncode
             status = os.waitid(
                 os.P_PID, child_process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
             )
@@ -330,12 +346,14 @@ class AcpProcessManager:
                 client = self._client_factory(
                     AcpClientContext(callbacks.workspace_for, callbacks.elicitation)
                 )
-                agent = connect_to_agent(
-                    client,
-                    transport,
-                    use_unstable_protocol=client.capabilities.elicitation is not None,
-                )
+                agent = None
                 try:
+                    agent = connect_to_agent(
+                        client,
+                        transport,
+                        use_unstable_protocol=client.capabilities.elicitation
+                        is not None,
+                    )
                     try:
                         initialized = await self._rpc(
                             agent.initialize(
@@ -379,9 +397,15 @@ class AcpProcessManager:
                     if available and not self._stopping:
                         self.last_exit = AcpServiceExit("service_lost", returncode)
                     self._changed.set()
-                    with suppress(TimeoutError):
-                        async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
-                            await agent.close()
+                    try:
+                        if agent is not None:
+                            with suppress(TimeoutError):
+                                async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
+                                    await agent.close()
+                    finally:
+                        await commands.wait_for_cleanup(
+                            asyncio.create_task(client.close())
+                        )
         except AcpRuntimeError:
             raise
         except Exception:

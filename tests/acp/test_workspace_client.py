@@ -1,0 +1,427 @@
+import asyncio
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import psutil
+import pytest
+import pytest_asyncio
+from acp import RequestError
+from acp.schema import ElicitationFormSessionMode, PermissionOption, ToolCallUpdate
+from test_process import collect, requests
+
+from antigravity_proxy.acp.client import AcpClientContext
+from antigravity_proxy.acp.session import AcpRuntimeError
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
+
+
+def test_advertises_workspace_capabilities():
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    capabilities = WorkspaceAcpClient.capabilities
+    assert capabilities.fs.read_text_file and capabilities.fs.write_text_file
+    assert capabilities.terminal
+    assert capabilities.elicitation.form is not None
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    root = tmp_path.resolve() / "workspace"
+    cwd = root / "selected"
+    cwd.mkdir(parents=True)
+    return ResolvedWorkspace("test", "test", root, cwd)
+
+
+@pytest_asyncio.fixture
+async def client(workspace) -> AsyncIterator:
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    instance = WorkspaceAcpClient(
+        AcpClientContext(
+            lambda session: workspace if session == "test" else None,
+            lambda session, question: pytest.fail("Unexpected elicitation"),
+        )
+    )
+    try:
+        yield instance
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_reads_utf8_lines_and_writes_within_root(client, workspace):
+    path = workspace.root / "note.txt"
+    await client.write_text_file("test", str(path), "first\r\nca fé\nlast")
+    assert path.read_bytes() == "first\r\nca fé\nlast".encode()
+    result = await client.read_text_file("test", str(path), line=2, limit=1)
+    assert result.content == "ca fé\n"
+    await client.write_text_file("test", "new.txt", "selected")
+    assert (workspace.path / "new.txt").read_text(encoding="utf-8") == "selected"
+
+
+@pytest.mark.asyncio
+async def test_bounds_text_by_utf8_bytes_and_rejects_binary(client, workspace):
+    path = workspace.path / "payload"
+    await client.write_text_file("test", "payload", "é" * (2 * 1024 * 1024))
+    assert path.stat().st_size == 4 * 1024 * 1024
+    with pytest.raises(RequestError):
+        await client.write_text_file("test", "payload", "é" * (2 * 1024 * 1024 + 1))
+    assert path.stat().st_size == 4 * 1024 * 1024
+    with path.open("ab") as stream:
+        stream.write(b"\nx")
+    with pytest.raises(RequestError):
+        await client.read_text_file("test", "payload", line=2, limit=1)
+    for binary in (b"text\x00", b"\xffprivate-input"):
+        path.write_bytes(binary)
+        with pytest.raises(RequestError) as exc:
+            await client.read_text_file("test", "payload")
+        assert "private-input" not in repr(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_denies_file_callbacks_outside_the_root_and_for_unknown_sessions(
+    client, workspace, tmp_path
+):
+    other = tmp_path / "outside"
+    other.write_text("original", encoding="utf-8")
+    for session, path in [
+        ("test", str(other)),
+        ("test", "../../outside"),
+        ("unknown", str(workspace.path / "inside.txt")),
+    ]:
+        with pytest.raises(RequestError):
+            await client.write_text_file(session, path, "replacement")
+        with pytest.raises(RequestError):
+            await client.read_text_file(session, path)
+    assert other.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symbolic", [False, True])
+async def test_rejects_final_file_replaced_at_open(
+    client, workspace, monkeypatch, symbolic
+):
+    from antigravity_proxy.security import workspace_policy
+
+    inside = workspace.path / "inside.txt"
+    sibling = workspace.root / "untouched.txt"
+    replacement = workspace.path / "replacement.txt"
+    inside.write_text("old", encoding="utf-8")
+    sibling.write_text("untouched", encoding="utf-8")
+    if symbolic:
+        try:
+            replacement.symlink_to(sibling)
+        except OSError:
+            pytest.skip("file symlink creation is unavailable")
+    else:
+        replacement.write_text("replacement", encoding="utf-8")
+
+    open_regular = workspace_policy._open_regular
+
+    def swap_before_open(*args, **kwargs):
+        inside.unlink()
+        replacement.rename(inside)
+        return open_regular(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_policy, "_open_regular", swap_before_open)
+    with pytest.raises(RequestError):
+        await client.write_text_file("test", str(inside), "changed")
+    assert sibling.read_text(encoding="utf-8") == "untouched"
+    if not symbolic:
+        assert inside.read_text(encoding="utf-8") == "replacement"
+
+
+def tool(kind, *locations):
+    return ToolCallUpdate.model_validate(
+        {
+            "toolCallId": "call",
+            "kind": kind,
+            "locations": [{"path": str(location)} for location in locations],
+            "rawInput": {"path": "ignored"},
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_permissions_require_recognized_allowed_locations(
+    client, workspace, tmp_path
+):
+    path = workspace.root / "readme"
+    path.touch()
+    options = [
+        PermissionOption(optionId="always", name="Always", kind="allow_always"),
+        PermissionOption(optionId="once", name="This time", kind="allow_once"),
+    ]
+    for request in [
+        tool("read", path),
+        tool("edit", workspace.path / "new"),
+        tool("search", workspace.root),
+        tool("execute"),
+    ]:
+        response = await client.request_permission("test", request, options)
+        assert response.outcome.model_dump() == {
+            "outcome": "selected",
+            "option_id": "once",
+            "field_meta": None,
+        }
+    for request in [
+        tool("read"),
+        tool("other", path),
+        tool("move", path),
+        tool("read", path, tmp_path / "outside"),
+        tool("execute", tmp_path / "outside"),
+    ]:
+        response = await client.request_permission("test", request, options)
+        assert response.outcome.outcome == "cancelled"
+    response = await client.request_permission("test", tool("read", path), options * 2)
+    assert response.outcome.outcome == "cancelled"
+    workspace.path.rmdir()
+    response = await client.request_permission("test", tool("execute"), options)
+    assert response.outcome.outcome == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_uses_selected_cwd_and_rejects_outside_terminal_cwd(
+    client, workspace, tmp_path
+):
+    with pytest.raises(RequestError):
+        await client.create_terminal("test", sys.executable, cwd=str(tmp_path))
+    terminal = await client.create_terminal(
+        "test",
+        sys.executable,
+        args=["-Ic", "from pathlib import Path; print(Path.cwd())"],
+    )
+    status = await client.wait_for_terminal_exit("test", terminal.terminal_id)
+    output = await client.terminal_output("test", terminal.terminal_id)
+    assert status.exit_code == 0
+    assert Path(output.output.strip()) == workspace.path
+    assert not output.truncated
+    await client.release_terminal("test", terminal.terminal_id)
+    with pytest.raises(RequestError):
+        await client.terminal_output("test", terminal.terminal_id)
+
+
+@pytest.mark.asyncio
+async def test_output_is_truncated_at_utf8_boundaries_and_bounds_each_response(client):
+    script = "import sys; sys.stderr.buffer.write(b'a' * 1100000 + bytes([195, 169]))"
+    terminal = await client.create_terminal(
+        "test", sys.executable, args=["-Ic", script], output_byte_limit=2 * 1024 * 1024
+    )
+    await client.wait_for_terminal_exit("test", terminal.terminal_id)
+    output = await client.terminal_output("test", terminal.terminal_id)
+    assert output.truncated
+    assert output.output == "a" * 65534 + "é"
+    tiny = await client.create_terminal(
+        "test", sys.executable, args=["-Ic", script], output_byte_limit=1
+    )
+    await client.wait_for_terminal_exit("test", tiny.terminal_id)
+    output = await client.terminal_output("test", tiny.terminal_id)
+    assert output.truncated and output.output == ""
+
+
+@pytest.mark.asyncio
+async def test_terminal_replacement_characters_respect_requested_byte_limit(client):
+    terminal = await client.create_terminal(
+        "test",
+        sys.executable,
+        args=["-Ic", "import sys; sys.stdout.buffer.write(bytes([255]))"],
+        output_byte_limit=1,
+    )
+    await client.wait_for_terminal_exit("test", terminal.terminal_id)
+    output = await client.terminal_output("test", terminal.terminal_id)
+    assert output.truncated and output.output == ""
+
+
+@pytest.mark.asyncio
+async def test_callback_transport_bounds_buffered_wire_frames(monkeypatch):
+    from antigravity_proxy.acp import client as acp_client
+
+    monkeypatch.setattr(acp_client, "MAX_WIRE_FRAME_BYTES", 36, raising=False)
+    reader = asyncio.StreamReader(limit=16)
+    transport = acp_client.SessionUpdateTransport(
+        reader, None, lambda _: None, lambda _: None, lambda _: None
+    )
+    reader.feed_data(b'{"jsonrpc":"2.0","method":"x"}\n')
+    assert (await transport.receive())["method"] == "x"
+    reader.feed_data(b'{"jsonrpc":"2.0","method":"x","params":{"content":"data"}}\n')
+    with pytest.raises(ConnectionError, match="ACP frame limit exceeded"):
+        await transport.receive()
+    assert transport.disconnected.is_set()
+
+
+@pytest.mark.asyncio
+async def test_rejects_oversized_terminal_command_arguments(client):
+    for args in [["x"] * 257, ["é" * 16385]]:
+        with pytest.raises(RequestError, match="Invalid params"):
+            await client.create_terminal("test", sys.executable, args=args)
+
+
+async def start_tree(client, session_id, cwd):
+    script = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-Ic', "
+        "'import time; time.sleep(60)']); "
+        "Path('pids.tmp').write_text(f'{os.getpid()} {child.pid}'); "
+        "Path('pids.tmp').rename('pids.txt'); time.sleep(60)"
+    )
+    terminal = await client.create_terminal(
+        session_id, sys.executable, args=["-Ic", script]
+    )
+    pid_file = cwd / "pids.txt"
+    async with asyncio.timeout(8):
+        while not pid_file.exists():
+            await asyncio.sleep(0.01)
+    return terminal.terminal_id, [
+        psutil.Process(int(pid)) for pid in pid_file.read_text().split()
+    ]
+
+
+async def assert_tree_stopped(processes):
+    def alive(process):
+        try:
+            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    async with asyncio.timeout(8):
+        while any(alive(process) for process in processes):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["kill_terminal", "release_terminal", "close"])
+async def test_stops_parent_and_descendants(client, workspace, action):
+    terminal_id, processes = await start_tree(client, "test", workspace.path)
+    method = getattr(client, action)
+    if action == "close":
+        await method()
+    else:
+        with pytest.raises(RequestError):
+            await method("wrong-owner", terminal_id)
+        assert processes[0].is_running()
+        await method("test", terminal_id)
+    await assert_tree_stopped(processes)
+    if action == "kill_terminal":
+        assert (await client.terminal_output("test", terminal_id)).exit_status
+
+
+@pytest.mark.asyncio
+async def test_terminal_expires_and_enforces_client_limit(client, monkeypatch):
+    from antigravity_proxy.acp import workspace_client
+
+    group = await asyncio.gather(
+        *[
+            client.create_terminal(
+                "test", sys.executable, args=["-Ic", "import time; time.sleep(60)"]
+            )
+            for _ in range(16)
+        ]
+    )
+    with pytest.raises(RequestError):
+        await client.create_terminal("test", sys.executable)
+    await asyncio.gather(
+        *[client.release_terminal("test", item.terminal_id) for item in group]
+    )
+    monkeypatch.setattr(workspace_client, "TERMINAL_LIFETIME_SECONDS", 0.05)
+    terminal = await client.create_terminal(
+        "test", sys.executable, args=["-Ic", "import time; time.sleep(60)"]
+    )
+    async with asyncio.timeout(8):
+        status = await client.wait_for_terminal_exit("test", terminal.terminal_id)
+    assert status.exit_code != 0
+
+
+@pytest.mark.asyncio
+async def test_uses_factory_and_ends_turn_with_one_wire_elicitation(runtime):
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    manager = runtime.manager(client_factory=WorkspaceAcpClient)
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    async with asyncio.timeout(8):
+        events = await collect(session, "elicitation")
+        assert [event.kind for event in events] == ["started", "text_delta", "waiting"]
+        assert events[-1].question == "Which branch?"
+        assert (await collect(session, "follow-up"))[-1].kind == "completed"
+    capabilities = requests(runtime.home)[1]["params"]["clientCapabilities"]
+    assert capabilities["elicitation"] == {"form": {}}
+    assert capabilities["fs"] == {"readTextFile": True, "writeTextFile": True}
+    assert capabilities["terminal"] is True
+
+
+@pytest.mark.asyncio
+async def test_does_not_forward_oversized_elicitation(workspace):
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    questions = []
+    client = WorkspaceAcpClient(
+        AcpClientContext(
+            lambda session: workspace,
+            lambda session, text: questions.append(text) is None,
+        )
+    )
+    mode = ElicitationFormSessionMode.model_validate(
+        {"sessionId": "test", "requestedSchema": {"type": "object", "properties": {}}}
+    )
+    try:
+        await client.create_elicitation("é" * 8193, mode)
+        assert questions == []
+        response = await client.create_elicitation("é" * 8192, mode)
+        assert questions == ["é" * 8192]
+        assert response.action == "cancel"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [False, True])
+async def test_manager_reaps_terminals_on_stop_or_service_loss(runtime, abort):
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    clients = []
+
+    def factory(context):
+        client = WorkspaceAcpClient(context)
+        clients.append(client)
+        return client
+
+    manager = runtime.manager(client_factory=factory)
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    stream = session.prompt("hold")
+    try:
+        async with asyncio.timeout(8):
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+        terminal_id, processes = await start_tree(
+            clients[0], session.id, runtime.workspace.path
+        )
+        if abort:
+            crashed = await manager.create_session(runtime.workspace)
+            assert (await collect(crashed, "crash"))[-1].kind == "error"
+        else:
+            await manager.stop()
+        await assert_tree_stopped(processes)
+        with pytest.raises(RequestError):
+            await clients[0].terminal_output(session.id, terminal_id)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_initialize_closes_callback_client(runtime):
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    closed = asyncio.Event()
+
+    class Client(WorkspaceAcpClient):
+        async def close(self):
+            await super().close()
+            closed.set()
+
+    runtime.home.mkdir(parents=True)
+    (runtime.home / "wrong-protocol").touch()
+    manager = runtime.manager(client_factory=Client)
+    with pytest.raises(AcpRuntimeError, match="protocol_version"):
+        await manager.start()
+    assert closed.is_set()

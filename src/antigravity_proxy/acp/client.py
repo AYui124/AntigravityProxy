@@ -22,6 +22,8 @@ from acp.task import MessageSender
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 
 _TYPED_CLIENT_METHODS = frozenset(CLIENT_METHODS.values())
+# A 4 MiB UTF-8 file may use six JSON bytes per ASCII control character.
+MAX_WIRE_FRAME_BYTES = 24 * 1024 * 1024 + 64 * 1024
 
 
 def parse_session_update(message: dict[str, Any]) -> SessionNotification:
@@ -47,6 +49,9 @@ class AcpClient(Client):
 
     def __init__(self, context: AcpClientContext) -> None:
         self.context = context
+
+    async def close(self) -> None:
+        """Release any resources owned by this callback client."""
 
     async def request_permission(
         self,
@@ -108,6 +113,32 @@ class SessionUpdateTransport(NdjsonTransport):
         self.on_prompt_response = on_prompt_response
         self.disconnected = asyncio.Event()
         self._prompt_requests: dict[int, str] = {}
+
+    async def _read_line(self) -> bytes:
+        # The SDK joins arbitrarily many stream chunks into a single frame.
+        # Bound this before handing the assembled frame to its JSON decoder.
+        chunks: list[bytes] = []
+        length = 0
+        try:
+            while True:
+                try:
+                    tail = await self._wait_for_reader(self._reader.readuntil(b"\n"))
+                except asyncio.LimitOverrunError as exc:
+                    if length + exc.consumed > MAX_WIRE_FRAME_BYTES:
+                        raise ConnectionError("ACP frame limit exceeded") from None
+                    chunk = await self._wait_for_reader(
+                        self._reader.readexactly(exc.consumed)
+                    )
+                    chunks.append(chunk)
+                    length += len(chunk)
+                else:
+                    break
+        except asyncio.IncompleteReadError as exc:
+            tail = exc.partial
+        if length + len(tail) > MAX_WIRE_FRAME_BYTES:
+            raise ConnectionError("ACP frame limit exceeded")
+        chunks.append(tail)
+        return b"".join(chunks)
 
     async def send(self, message: dict[str, Any]) -> None:
         method = message.get("method")
