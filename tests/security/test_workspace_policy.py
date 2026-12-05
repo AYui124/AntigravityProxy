@@ -1,3 +1,4 @@
+import os
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -219,6 +220,30 @@ def test_rollback_follows_open_parent_after_a_rename(
         with policy.open_file(str(parent / "new.txt"), write=True):
             pytest.fail("A moved parent reached the writer")
     assert not (moved / "new.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux openat2 lookup")
+def test_rooted_create_uses_current_ordinary_in_root_ancestor(
+    policy, workspace, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    parent = workspace.path / "parent"
+    parent.mkdir()
+    previous = parent.with_name("previous-parent")
+    target = parent / "new.txt"
+    create_beneath = workspace_policy._create_beneath
+
+    def replace_before_lookup(*args, **kwargs):
+        parent.rename(previous)
+        parent.mkdir()
+        return create_beneath(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_policy, "_create_beneath", replace_before_lookup)
+    with policy.open_file(str(target), write=True) as fd:
+        os.write(fd, b"created in the current in-root directory")
+    assert target.read_bytes() == b"created in the current in-root directory"
+    assert not (previous / target.name).exists()
 
 
 def test_non_linux_posix_launch_passes_a_descriptor_without_dev_fd(

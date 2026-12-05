@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import signal
@@ -254,25 +255,37 @@ async def test_process_launch_receives_a_pinned_cwd(
 
 def test_posix_launcher_executes_inherited_directory_and_passes_original_environment(
     monkeypatch,
+    tmp_path,
 ):
     from antigravity_proxy.acp import process
 
-    env = {"PATH": "/usr/bin:/bin", "EXAMPLE": "literal value"}
-    argv = ("python", "text with spaces", "$literal")
+    env = {"PATH": "/opt/café:/bin/\udcfe", "NOMé": "café\udcff"}
+    argv = ("café", "text with spaces", "$literal\udcff")
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path))
+    monkeypatch.setattr(
+        os, "fsencode", lambda value: value.encode("latin-1", "surrogateescape")
+    )
 
     class Launched(Exception):
         pass
 
     def observe_spawn(command, *, pass_fds, env, start_new_session, **kwargs):
         assert command[:4] == (sys.executable, "-I", "-S", "-c")
-        assert command[-len(argv) :] == argv
+        assert command[5:] == tuple(map(str, pass_fds))
         assert pass_fds[0] == 37
         assert start_new_session
-        assert env == {}
-        assert json.loads(os.read(pass_fds[1], 4096)) == {
-            "PATH": "/usr/bin:/bin",
-            "EXAMPLE": "literal value",
-        }
+        assert env is None
+        assert os.environ["LD_LIBRARY_PATH"] == str(tmp_path)
+        payload = json.loads(os.read(pass_fds[1], 4096))
+        assert [base64.b64decode(arg) for arg in payload["argv"]] == [
+            b"caf\xe9",
+            b"text with spaces",
+            b"$literal\xff",
+        ]
+        assert {
+            base64.b64decode(key): base64.b64decode(value)
+            for key, value in payload["env"]
+        } == {b"PATH": b"/opt/caf\xe9:/bin/\xfe", b"NOM\xe9": b"caf\xe9\xff"}
         raise Launched
 
     monkeypatch.setattr(process.subprocess, "Popen", observe_spawn)
@@ -280,19 +293,46 @@ def test_posix_launcher_executes_inherited_directory_and_passes_original_environ
         process._spawn_posix_at_directory(37, argv, env, process.subprocess.STDOUT)
 
 
-def test_posix_exec_helper_changes_directory_before_exec(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fail_exec", [False, True], ids=["exec", "exec-error"])
+def test_posix_exec_helper_changes_directory_before_exec(
+    monkeypatch, tmp_path, fail_exec
+):
     from antigravity_proxy.acp.process import _POSIX_DIRECTORY_EXEC
 
     environment = tmp_path / "environment.json"
-    environment.write_text(json.dumps({"EXAMPLE": "$literal"}), encoding="utf-8")
+    encode = base64.b64encode
+    environment.write_text(
+        json.dumps(
+            {
+                "argv": [
+                    encode(b"ag\xe9nt").decode(),
+                    encode(b"$literal\xff").decode(),
+                ],
+                "env": [
+                    [encode(b"PATH").decode(), encode(b"/caf\xe9:/path\xff").decode()],
+                    [encode(b"EXAMPLE").decode(), encode(b"$literal\xff").decode()],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     events = []
 
     class Executed(Exception):
         pass
 
+    class ExecFailed(Exception):
+        pass
+
     def execvpe(executable, argv, env):
         events.append(("exec", executable, argv, env))
+        if fail_exec:
+            raise FileNotFoundError
         raise Executed
+
+    def exit_failed(code):
+        assert code == 127
+        raise ExecFailed
 
     with (
         environment.open("rb") as source,
@@ -307,7 +347,8 @@ def test_posix_exec_helper_changes_directory_before_exec(monkeypatch, tmp_path):
         monkeypatch.setattr(
             os, "fchdir", lambda fd: events.append(("cwd", fd)), raising=False
         )
-        monkeypatch.setattr(os, "execvpe", execvpe)
+        monkeypatch.setattr(os, "execve", execvpe)
+        monkeypatch.setattr(os, "_exit", exit_failed)
         monkeypatch.setattr(signal, "SIGPIPE", 13, raising=False)
         defaults = []
         monkeypatch.setattr(
@@ -316,16 +357,69 @@ def test_posix_exec_helper_changes_directory_before_exec(monkeypatch, tmp_path):
         monkeypatch.setattr(
             sys,
             "argv",
-            ["-c", str(directory_fd), str(env_fd), str(status_fd), "agent", "$literal"],
+            ["-c", str(directory_fd), str(env_fd), str(status_fd)],
         )
-        with pytest.raises(Executed):
+        monkeypatch.setattr(
+            os, "write", lambda fd, data: events.append(("status", fd, data))
+        )
+        with pytest.raises(ExecFailed if fail_exec else Executed):
             exec(_POSIX_DIRECTORY_EXEC, {})
-        assert events == [
+        expected = [
             ("cwd", directory_fd),
-            ("exec", "agent", ["agent", "$literal"], {"EXAMPLE": "$literal"}),
+            ("status", status_fd, b"R"),
+            (
+                "exec",
+                b"/caf\xe9/ag\xe9nt",
+                [b"ag\xe9nt", b"$literal\xff"],
+                {b"PATH": b"/caf\xe9:/path\xff", b"EXAMPLE": b"$literal\xff"},
+            ),
         ]
+        if fail_exec:
+            expected.extend(
+                [
+                    ("exec", b"/path\xff/ag\xe9nt", expected[-1][2], expected[-1][3]),
+                    ("status", status_fd, b"!"),
+                ]
+            )
+        assert events == expected
         assert not os.get_inheritable(status_fd)
         assert (signal.SIGPIPE, signal.SIG_DFL) in defaults
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("received", "starts"),
+    [(b"", False), (b"!", False), (b"R!", False), (b"R", True)],
+    ids=["bootstrap-exited", "setup-failed", "exec-failed", "exec-succeeded"],
+)
+async def test_posix_exec_status_requires_readiness_before_eof(
+    monkeypatch, received, starts
+):
+    from antigravity_proxy.acp.process import _wait_for_posix_exec
+
+    class Transport:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    transport = Transport()
+
+    async def connect_read_pipe(protocol_factory, pipe):
+        protocol = protocol_factory()
+        protocol.data_received(received)
+        protocol.eof_received()
+        return transport, protocol
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "connect_read_pipe", connect_read_pipe
+    )
+    if starts:
+        await _wait_for_posix_exec(None)
+    else:
+        with pytest.raises(OSError, match="Could not launch ACP terminal"):
+            await _wait_for_posix_exec(None)
+    assert transport.closed
 
 
 @pytest.mark.asyncio

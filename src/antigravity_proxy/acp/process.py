@@ -1,6 +1,7 @@
 """Own one ACP service generation and coordinate its process-backed sessions."""
 
 import asyncio
+import base64
 import json
 import os
 import signal
@@ -67,31 +68,52 @@ class _Stdio:
     exit_code: Callable[[], int | None]
 
 
-# Run only static code before entering the directory. The command and its
-# arguments go to exec unchanged and its environment never configures Python.
+# Python inherits the proxy's environment to start. Only the separate,
+# parent-encoded argv and environment go to the requested command.
 _POSIX_DIRECTORY_EXEC = """\
+import base64
 import json
 import os
+import posixpath
 import signal
 import sys
 
-directory, environment, status = map(int, sys.argv[1:4])
+directory, configuration, status = map(int, sys.argv[1:4])
 try:
     os.set_inheritable(status, False)
     os.fchdir(directory)
     os.close(directory)
-    with os.fdopen(environment, 'rb') as source:
-        env = json.load(source)
-    command = sys.argv[4:]
+    with os.fdopen(configuration, 'rb') as source:
+        payload = json.load(source)
+    command = [base64.b64decode(value, validate=True) for value in payload['argv']]
+    env = {base64.b64decode(key, validate=True): base64.b64decode(value, validate=True)
+           for key, value in payload['env']}
+    executable = command[0]
+    candidates = (executable,)
+    if b'/' not in executable:
+        path = env.get(b'PATH', posixpath.defpath.encode('ascii'))
+        candidates = (posixpath.join(parent, executable) for parent in path.split(b':'))
     # Python startup can ignore signals that Popen restored before the helper.
     for name in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):
         if (number := getattr(signal, name, None)) is not None:
             signal.signal(number, signal.SIG_DFL)
-    os.execvpe(command[0], command, env)
+    os.write(status, b'R')
+    for candidate in candidates:
+        try:
+            os.execve(candidate, command, env)
+        except OSError:
+            continue
+    raise OSError('Could not exec terminal command')
 except (OSError, ValueError):
-    os.write(status, b'!')
-    os._exit(127)
+    try:
+        os.write(status, b'!')
+    finally:
+        os._exit(127)
 """
+
+
+def _encode_posix_value(value: str) -> str:
+    return base64.b64encode(os.fsencode(value)).decode("ascii")
 
 
 def _spawn_posix_at_directory(
@@ -101,7 +123,14 @@ def _spawn_posix_at_directory(
     if getattr(sys, "frozen", False):
         raise OSError("POSIX terminal launch requires a Python interpreter")
     with TemporaryFile("w+b") as source:
-        source.write(json.dumps(env).encode())
+        payload = {
+            "argv": [_encode_posix_value(value) for value in argv],
+            "env": [
+                (_encode_posix_value(key), _encode_posix_value(value))
+                for key, value in env.items()
+            ],
+        }
+        source.write(json.dumps(payload).encode("ascii"))
         source.seek(0)
         read_fd, write_fd = os.pipe()
         try:
@@ -115,9 +144,8 @@ def _spawn_posix_at_directory(
                     str(directory),
                     str(source.fileno()),
                     str(write_fd),
-                    *argv,
                 ),
-                env={},
+                env=None,
                 pass_fds=(directory, source.fileno(), write_fd),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -140,7 +168,7 @@ async def _wait_for_posix_exec(pipe: BinaryIO) -> None:
     )
     try:
         async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
-            if await reader.read(1):
+            if await reader.read(1) != b"R" or await reader.read(1):
                 raise OSError("Could not launch ACP terminal")
     finally:
         transport.close()

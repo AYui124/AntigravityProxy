@@ -363,8 +363,8 @@ class WorkspacePolicy:
                 raise _denied()
 
             if existing is None and sys.platform == "linux":
-                # Rooted kernel lookup is the authorization-and-create operation.
-                # No post-create pathname probe or pathname rollback is needed.
+                # The kernel authorizes the ordinary parent currently beneath
+                # this root and creates the leaf in the same rooted lookup.
                 with _hold_directories(location.parents[:1], location.mount) as root:
                     identity = os.fstat(root)
                     if (
