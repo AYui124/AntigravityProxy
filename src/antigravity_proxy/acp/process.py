@@ -1,6 +1,7 @@
 """Own one ACP service generation and coordinate its process-backed sessions."""
 
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -9,12 +10,15 @@ from asyncio.streams import FlowControlMixin
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import (
     AbstractContextManager,
+    ExitStack,
     asynccontextmanager,
     nullcontext,
     suppress,
 )
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryFile
+from typing import BinaryIO
 
 import psutil  # type: ignore[import-untyped]
 from acp import PROTOCOL_VERSION, RequestError, connect_to_agent
@@ -63,6 +67,85 @@ class _Stdio:
     exit_code: Callable[[], int | None]
 
 
+# Run only static code before entering the directory. The command and its
+# arguments go to exec unchanged and its environment never configures Python.
+_POSIX_DIRECTORY_EXEC = """\
+import json
+import os
+import signal
+import sys
+
+directory, environment, status = map(int, sys.argv[1:4])
+try:
+    os.set_inheritable(status, False)
+    os.fchdir(directory)
+    os.close(directory)
+    with os.fdopen(environment, 'rb') as source:
+        env = json.load(source)
+    command = sys.argv[4:]
+    # Python startup can ignore signals that Popen restored before the helper.
+    for name in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):
+        if (number := getattr(signal, name, None)) is not None:
+            signal.signal(number, signal.SIG_DFL)
+    os.execvpe(command[0], command, env)
+except (OSError, ValueError):
+    os.write(status, b'!')
+    os._exit(127)
+"""
+
+
+def _spawn_posix_at_directory(
+    directory: int, argv: tuple[str, ...], env: dict[str, str], stderr: int
+) -> tuple[subprocess.Popen[bytes], int]:
+    # Packaged Windows builds use CreateProcess. POSIX deployments run Python.
+    if getattr(sys, "frozen", False):
+        raise OSError("POSIX terminal launch requires a Python interpreter")
+    with TemporaryFile("w+b") as source:
+        source.write(json.dumps(env).encode())
+        source.seek(0)
+        read_fd, write_fd = os.pipe()
+        try:
+            child = subprocess.Popen(
+                (
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    _POSIX_DIRECTORY_EXEC,
+                    str(directory),
+                    str(source.fileno()),
+                    str(write_fd),
+                    *argv,
+                ),
+                env={},
+                pass_fds=(directory, source.fileno(), write_fd),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                shell=False,
+                start_new_session=True,
+            )
+        except BaseException:
+            os.close(read_fd)
+            raise
+        finally:
+            os.close(write_fd)
+    return child, read_fd
+
+
+async def _wait_for_posix_exec(pipe: BinaryIO) -> None:
+    reader = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), pipe
+    )
+    try:
+        async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
+            if await reader.read(1):
+                raise OSError("Could not launch ACP terminal")
+    finally:
+        transport.close()
+
+
 @asynccontextmanager
 async def _open_service(
     argv: tuple[str, ...], *, cwd: Path, env: dict[str, str]
@@ -75,7 +158,7 @@ async def _open_service(
 async def _open_child(
     argv: tuple[str, ...],
     *,
-    cwd: Callable[[], AbstractContextManager[Path]],
+    cwd: Callable[[], AbstractContextManager[Path | int]],
     env: dict[str, str],
     stderr: int = subprocess.DEVNULL,
 ) -> AsyncIterator[_Stdio]:
@@ -83,6 +166,7 @@ async def _open_child(
 
         async def spawn() -> asyncio.subprocess.Process:
             with cwd() as directory:
+                assert isinstance(directory, Path)
                 return await asyncio.create_subprocess_exec(
                     *argv,
                     cwd=directory,
@@ -124,65 +208,75 @@ async def _open_child(
             await commands.wait_for_cleanup(asyncio.create_task(stop()))
         return
 
-    with cwd() as directory:
-        child_process = subprocess.Popen(
-            argv,
-            cwd=directory,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr,
-            shell=False,
-            start_new_session=True,
-        )
-    assert child_process.stdin is not None and child_process.stdout is not None
-    tree = commands.DescendantTracker(psutil.Process(child_process.pid))
-    watcher = asyncio.create_task(tree.watch())
-    async with commands._reap_posix_on_exit(
-        child_process,
-        tree,
-        lambda pgid: os.killpg(pgid, signal.SIGKILL),
-        commands._group_has_live_members,
-        watcher,
-    ):
-        reader = asyncio.StreamReader()
-        loop = asyncio.get_running_loop()
-        read_transport = write_transport = None
-
-        def exit_code() -> int | None:
-            # The group leader remains unreaped until Task 1's finalizer.
-            if child_process.returncode is not None:
-                return child_process.returncode
-            status = os.waitid(
-                os.P_PID, child_process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
-            )
-            if status is None:
-                return None
-            return (
-                status.si_status
-                if status.si_code == os.CLD_EXITED
-                else -status.si_status
-            )
-
-        try:
-            read_transport, _ = await loop.connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(reader), child_process.stdout
-            )
-            protocol = FlowControlMixin(loop=loop)
-            write_transport, _ = await loop.connect_write_pipe(
-                lambda: protocol, child_process.stdin
-            )
-            writer = asyncio.StreamWriter(write_transport, protocol, reader, loop)
-            yield _Stdio(reader, writer, exit_code)
-        finally:
-            if write_transport is None:
-                child_process.stdin.close()
+    with ExitStack() as launch:
+        status_pipe = None
+        with cwd() as directory:
+            if isinstance(directory, int):
+                child_process, status_fd = _spawn_posix_at_directory(
+                    directory, argv, env, stderr
+                )
+                status_pipe = launch.enter_context(open(status_fd, "rb", buffering=0))
             else:
-                write_transport.close()
-            if read_transport is None:
-                child_process.stdout.close()
-            else:
-                read_transport.close()
+                child_process = subprocess.Popen(
+                    argv,
+                    cwd=directory,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr,
+                    shell=False,
+                    start_new_session=True,
+                )
+        assert child_process.stdin is not None and child_process.stdout is not None
+        tree = commands.DescendantTracker(psutil.Process(child_process.pid))
+        watcher = asyncio.create_task(tree.watch())
+        async with commands._reap_posix_on_exit(
+            child_process,
+            tree,
+            lambda pgid: os.killpg(pgid, signal.SIGKILL),
+            commands._group_has_live_members,
+            watcher,
+        ):
+            reader = asyncio.StreamReader()
+            loop = asyncio.get_running_loop()
+            read_transport = write_transport = None
+
+            def exit_code() -> int | None:
+                # The group leader remains unreaped until Task 1's finalizer.
+                if child_process.returncode is not None:
+                    return child_process.returncode
+                status = os.waitid(
+                    os.P_PID, child_process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                )
+                if status is None:
+                    return None
+                return (
+                    status.si_status
+                    if status.si_code == os.CLD_EXITED
+                    else -status.si_status
+                )
+
+            try:
+                if status_pipe is not None:
+                    await _wait_for_posix_exec(status_pipe)
+                read_transport, _ = await loop.connect_read_pipe(
+                    lambda: asyncio.StreamReaderProtocol(reader), child_process.stdout
+                )
+                protocol = FlowControlMixin(loop=loop)
+                write_transport, _ = await loop.connect_write_pipe(
+                    lambda: protocol, child_process.stdin
+                )
+                writer = asyncio.StreamWriter(write_transport, protocol, reader, loop)
+                yield _Stdio(reader, writer, exit_code)
+            finally:
+                if write_transport is None:
+                    child_process.stdin.close()
+                else:
+                    write_transport.close()
+                if read_transport is None:
+                    child_process.stdout.close()
+                else:
+                    read_transport.close()
 
 
 @dataclass

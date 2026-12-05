@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import signal
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -52,17 +54,20 @@ async def client(workspace) -> AsyncIterator:
 @pytest.mark.asyncio
 async def test_reads_utf8_lines_and_writes_within_root(client, workspace):
     path = workspace.root / "note.txt"
+    path.touch()
     await client.write_text_file("test", str(path), "first\r\nca fé\nlast")
     assert path.read_bytes() == "first\r\nca fé\nlast".encode()
     result = await client.read_text_file("test", str(path), line=2, limit=1)
     assert result.content == "ca fé\n"
-    await client.write_text_file("test", "new.txt", "selected")
-    assert (workspace.path / "new.txt").read_text(encoding="utf-8") == "selected"
+    if sys.platform in {"linux", "win32"}:
+        await client.write_text_file("test", "new.txt", "selected")
+        assert (workspace.path / "new.txt").read_text(encoding="utf-8") == "selected"
 
 
 @pytest.mark.asyncio
 async def test_bounds_text_by_utf8_bytes_and_rejects_binary(client, workspace):
     path = workspace.path / "payload"
+    path.touch()
     await client.write_text_file("test", "payload", "é" * (2 * 1024 * 1024))
     assert path.stat().st_size == 4 * 1024 * 1024
     with pytest.raises(RequestError):
@@ -155,7 +160,10 @@ async def test_permissions_require_recognized_allowed_locations(
     ]
     for request in [
         tool("read", path),
-        tool("edit", workspace.path / "new"),
+        tool(
+            "edit",
+            workspace.path / "new" if sys.platform in {"linux", "win32"} else path,
+        ),
         tool("search", workspace.root),
         tool("execute"),
     ]:
@@ -229,12 +237,12 @@ async def test_process_launch_receives_a_pinned_cwd(
         monkeypatch.setattr(_winapi, "CreateProcess", simulate_launch)
     else:
 
-        def simulate_launch(*args, cwd, **kwargs):
+        def simulate_launch(*args, pass_fds, **kwargs):
             nonlocal protected
             source = workspace.path / "parent"
             source.rename(moved)
             source.joinpath("child").mkdir(parents=True)
-            protected = Path(cwd).stat().st_ino == verified.st_ino
+            protected = any(os.path.samestat(os.fstat(fd), verified) for fd in pass_fds)
             raise OSError("test launch stopped before starting a process")
 
         monkeypatch.setattr(process.subprocess, "Popen", simulate_launch)
@@ -242,6 +250,82 @@ async def test_process_launch_receives_a_pinned_cwd(
     with pytest.raises(RequestError):
         await client.create_terminal("test", sys.executable, cwd=str(cwd))
     assert protected
+
+
+def test_posix_launcher_executes_inherited_directory_and_passes_original_environment(
+    monkeypatch,
+):
+    from antigravity_proxy.acp import process
+
+    env = {"PATH": "/usr/bin:/bin", "EXAMPLE": "literal value"}
+    argv = ("python", "text with spaces", "$literal")
+
+    class Launched(Exception):
+        pass
+
+    def observe_spawn(command, *, pass_fds, env, start_new_session, **kwargs):
+        assert command[:4] == (sys.executable, "-I", "-S", "-c")
+        assert command[-len(argv) :] == argv
+        assert pass_fds[0] == 37
+        assert start_new_session
+        assert env == {}
+        assert json.loads(os.read(pass_fds[1], 4096)) == {
+            "PATH": "/usr/bin:/bin",
+            "EXAMPLE": "literal value",
+        }
+        raise Launched
+
+    monkeypatch.setattr(process.subprocess, "Popen", observe_spawn)
+    with pytest.raises(Launched):
+        process._spawn_posix_at_directory(37, argv, env, process.subprocess.STDOUT)
+
+
+def test_posix_exec_helper_changes_directory_before_exec(monkeypatch, tmp_path):
+    from antigravity_proxy.acp.process import _POSIX_DIRECTORY_EXEC
+
+    environment = tmp_path / "environment.json"
+    environment.write_text(json.dumps({"EXAMPLE": "$literal"}), encoding="utf-8")
+    events = []
+
+    class Executed(Exception):
+        pass
+
+    def execvpe(executable, argv, env):
+        events.append(("exec", executable, argv, env))
+        raise Executed
+
+    with (
+        environment.open("rb") as source,
+        environment.open("rb") as location,
+        environment.open("rb") as status,
+    ):
+        # The simulated POSIX helper owns duplicated fds and closes them itself.
+        directory_fd = os.dup(location.fileno())
+        env_fd = os.dup(source.fileno())
+        status_fd = status.fileno()
+        os.set_inheritable(status_fd, True)
+        monkeypatch.setattr(
+            os, "fchdir", lambda fd: events.append(("cwd", fd)), raising=False
+        )
+        monkeypatch.setattr(os, "execvpe", execvpe)
+        monkeypatch.setattr(signal, "SIGPIPE", 13, raising=False)
+        defaults = []
+        monkeypatch.setattr(
+            signal, "signal", lambda sig, action: defaults.append((sig, action))
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["-c", str(directory_fd), str(env_fd), str(status_fd), "agent", "$literal"],
+        )
+        with pytest.raises(Executed):
+            exec(_POSIX_DIRECTORY_EXEC, {})
+        assert events == [
+            ("cwd", directory_fd),
+            ("exec", "agent", ["agent", "$literal"], {"EXAMPLE": "$literal"}),
+        ]
+        assert not os.get_inheritable(status_fd)
+        assert (signal.SIGPIPE, signal.SIG_DFL) in defaults
 
 
 @pytest.mark.asyncio

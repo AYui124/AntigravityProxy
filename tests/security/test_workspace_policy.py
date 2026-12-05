@@ -1,6 +1,8 @@
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,7 +49,7 @@ def test_absolute_sibling_prefix_is_outside_the_root(policy, tmp_path):
 
 def test_allows_checks_type_without_mutating_workspace(policy, workspace):
     target = workspace.path / "new.txt"
-    assert policy.allows(target, "write")
+    assert policy.allows(target, "write") == (sys.platform in {"linux", "win32"})
     assert not target.exists()
     assert not policy.allows(target, "read")
     assert not policy.allows(target, "terminal")
@@ -86,7 +88,7 @@ def test_directory_redirect_invalidates_prior_decision(
     directory = workspace.path if replace_selected else workspace.path / "child"
     directory.mkdir(exist_ok=True)
     target = directory / "note.txt"
-    assert policy.allows(target, "write")
+    assert policy.allows(target, "write") == (sys.platform in {"linux", "win32"})
     directory.rmdir()
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -109,6 +111,7 @@ def test_approved_root_identity_survives_same_spelling_replacement(
     assert not WorkspacePolicy(workspace).allows(workspace.path, "terminal")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle disposition")
 def test_failed_final_check_rolls_back_exclusive_creation(
     policy, workspace, monkeypatch
 ):
@@ -139,7 +142,50 @@ def test_failed_final_check_rolls_back_exclusive_creation(
     assert not target.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows locks directory renames")
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle disposition")
+def test_replacement_between_cleanup_check_and_unlink_is_preserved(
+    policy, workspace, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    target = workspace.path / "new.txt"
+    incoming = workspace.path / "replacement.txt"
+    incoming.write_text("keep me", encoding="utf-8")
+    inspect = policy._inspect
+    open_regular = workspace_policy._open_regular
+    unlink = Path.unlink
+    created = False
+
+    def open_then_deny(*args, **kwargs):
+        nonlocal created
+        fd = open_regular(*args, **kwargs)
+        created = True
+        return fd
+
+    def fail_final_check(path):
+        if created:
+            raise ResourceError("workspace_denied", 403)
+        return inspect(path)
+
+    def replace_before_unlink(path, *args, **kwargs):
+        if path == target:
+            path.rename(workspace.path / "denied-original.txt")
+            incoming.rename(path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_policy, "_open_regular", open_then_deny)
+    monkeypatch.setattr(policy, "_inspect", fail_final_check)
+    monkeypatch.setattr(Path, "unlink", replace_before_unlink)
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        with policy.open_file(str(target), write=True):
+            pytest.fail("An invalidated creation reached the writer")
+    remaining = incoming if incoming.exists() else target
+    assert remaining.exists()
+    assert remaining.read_text(encoding="utf-8") == "keep me"
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux openat2 lookup")
 def test_rollback_follows_open_parent_after_a_rename(
     policy, workspace, tmp_path, monkeypatch
 ):
@@ -148,17 +194,78 @@ def test_rollback_follows_open_parent_after_a_rename(
     parent = workspace.path / "parent"
     parent.mkdir()
     moved = tmp_path / "moved-parent"
-    original_open = workspace_policy._open_regular
+    original_open_regular = workspace_policy._open_regular
 
-    def move_before_create(*args, **kwargs):
+    def move_before_unsafe_create(*args, **kwargs):
         parent.rename(moved)
-        return original_open(*args, **kwargs)
+        descriptor = original_open_regular(*args, **kwargs)
+        # No named file should be created through a detached parent descriptor.
+        if (moved / "new.txt").exists():
+            workspace_policy.os.close(descriptor)
+            pytest.fail("A detached parent obtained a new entry")
+        return descriptor
 
-    monkeypatch.setattr(workspace_policy, "_open_regular", move_before_create)
+    monkeypatch.setattr(workspace_policy, "_open_regular", move_before_unsafe_create)
+    if create_beneath := getattr(workspace_policy, "_create_beneath", None):
+
+        def move_before_rooted_create(*args, **kwargs):
+            parent.rename(moved)
+            return create_beneath(*args, **kwargs)
+
+        monkeypatch.setattr(
+            workspace_policy, "_create_beneath", move_before_rooted_create
+        )
     with pytest.raises(ResourceError, match="workspace_denied"):
         with policy.open_file(str(parent / "new.txt"), write=True):
             pytest.fail("A moved parent reached the writer")
     assert not (moved / "new.txt").exists()
+
+
+def test_non_linux_posix_launch_passes_a_descriptor_without_dev_fd(
+    policy, workspace, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    location = policy._inspect(workspace.path)
+    monkeypatch.setattr(policy, "_inspect", lambda path: location)
+    monkeypatch.setattr(workspace_policy, "sys", SimpleNamespace(platform="freebsd14"))
+
+    @contextmanager
+    def hold_directories(*args, **kwargs):
+        yield 37
+
+    monkeypatch.setattr(workspace_policy, "_hold_directories", hold_directories)
+    original_stat = Path.stat
+
+    def forbid_descriptor_path(path, **kwargs):
+        if path.as_posix().startswith("/dev/fd/"):
+            pytest.fail("Non-Linux POSIX directory descriptors need no path lookup")
+        return original_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", forbid_descriptor_path)
+    with policy.launch_directory(None) as directory:
+        assert directory == 37
+
+
+def test_non_linux_posix_denies_missing_leaf_before_open(
+    policy, workspace, monkeypatch
+):
+    from antigravity_proxy.security import workspace_policy
+
+    target = workspace.path / "new.txt"
+    location = policy._inspect(target)
+    monkeypatch.setattr(policy, "_inspect", lambda path: location)
+    monkeypatch.setattr(workspace_policy, "sys", SimpleNamespace(platform="freebsd14"))
+
+    def forbid_open(*args, **kwargs):
+        pytest.fail("Unsupported POSIX platform attempted a missing-leaf open")
+
+    monkeypatch.setattr(workspace_policy, "_hold_directories", forbid_open)
+    assert not policy.allows(target, "write")
+    with pytest.raises(ResourceError, match="workspace_denied"):
+        with policy.open_file(str(target), write=True):
+            pytest.fail("Unsupported POSIX platform exposed a new file")
+    assert not target.exists()
 
 
 @pytest.mark.parametrize(

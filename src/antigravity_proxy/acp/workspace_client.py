@@ -226,7 +226,7 @@ def _terminal_status(code: int) -> WaitForTerminalExitResponse:
 async def _run_terminal(
     terminal: _Terminal,
     argv: tuple[str, ...],
-    cwd: Callable[[], AbstractContextManager[Path]],
+    cwd: Callable[[], AbstractContextManager[Path | int]],
     env: dict[str, str],
 ) -> None:
     try:
