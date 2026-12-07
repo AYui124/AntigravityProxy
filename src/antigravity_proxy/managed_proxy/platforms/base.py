@@ -6,6 +6,12 @@ from typing import Literal, Protocol
 type IPAddress = IPv4Address | IPv6Address
 
 
+def canonical_ip(address: IPAddress) -> IPAddress:
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 class TunnelProcess(Protocol):
     async def wait_ready(self) -> None: ...
     async def check_ready(self) -> None:
@@ -49,8 +55,8 @@ class TunnelPlatform(Protocol):
         """Verify managed DNS evidence and return this target's captured answers."""
         ...
 
-    async def route_probe(self, address: IPAddress) -> None:
-        """Require this address's actual route to traverse the live TUN."""
+    async def route_probe(self, address: IPAddress, port: int) -> None:
+        """Require the ordinary route and TCP destination port to traverse the TUN."""
         ...
 
     async def stop(self) -> None:

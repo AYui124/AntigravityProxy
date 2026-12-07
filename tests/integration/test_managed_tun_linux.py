@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler
 from ipaddress import ip_address
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
@@ -41,6 +42,9 @@ def test_managed_tun_linux(tmp_path):
         pytest.skip(
             "set MANAGED_TUN_LINUX_HELPER to the installed pinned absolute path"
         )
+    info = helper.stat()
+    if not info.st_uid or not info.st_gid:
+        pytest.skip("helper must be installed with the production non-root uid and gid")
     if not Path("/dev/net/tun").is_char_device():
         pytest.skip("requires /dev/net/tun (Linux character device 10:200)")
     if not all(shutil.which(tool) for tool in ("unshare", "mount")):
@@ -50,8 +54,11 @@ def test_managed_tun_linux(tmp_path):
         for line in Path("/proc/self/status").read_text().splitlines()
         if ":" in line
     )
-    if int(capabilities["CapEff"], 16) & 0x201000 != 0x201000:
-        pytest.skip("namespace fixture requires CAP_SYS_ADMIN and CAP_NET_ADMIN")
+    required = sum(1 << number for number in (0, 6, 7, 12, 21))
+    if int(capabilities["CapEff"], 16) & required != required:
+        pytest.skip(
+            "fixture setup requires CHOWN, SETGID, SETUID, NET_ADMIN and SYS_ADMIN"
+        )
     isolation = [
         "unshare",
         "--net",
@@ -265,7 +272,7 @@ async def _exercise(directory, helper, port):
             assert await adapter.dns_probe("namespace-test.invalid") == (
                 ip_address(TARGET),
             )
-            await adapter.route_probe(ip_address(TARGET))
+            await adapter.route_probe(ip_address(TARGET), 2345)
             reader, writer = await asyncio.open_connection(TARGET, 2345)
             try:
                 writer.write(b"ping")
@@ -302,7 +309,28 @@ def _client(directory, helper, port):
         ipr.addr("add", index=peer, address="198.18.0.2", prefixlen=30)
         ipr.link("set", index=peer, state="up")
         ipr.route("add", dst="default", gateway="198.18.0.1")
-    asyncio.run(_exercise(directory, helper, port))
+    # The privileged launcher prepares the namespace. Exercise the production
+    # adapter as the installed helper's owner with empty process capabilities.
+    info = helper.stat()
+    uid, gid = info.st_uid, info.st_gid
+    assert uid and gid
+    with TemporaryDirectory(dir="/tmp", prefix="managed-tun-client-") as work:
+        client_dir = Path(work)
+        shutil.copyfile(directory / "fixture.pem", client_dir / "fixture.pem")
+        os.chown(client_dir / "fixture.pem", uid, gid)
+        os.chown(client_dir, uid, gid)
+        os.setgroups([])
+        os.setresgid(gid, gid, gid)
+        os.setresuid(uid, uid, uid)
+        assert os.getresuid() == (uid, uid, uid) and os.getresgid() == (gid, gid, gid)
+        assert not os.getgroups()
+        fields = dict(
+            line.split(":", 1)
+            for line in Path("/proc/self/status").read_text().splitlines()
+            if ":" in line
+        )
+        assert all(int(fields[k], 16) == 0 for k in ("CapEff", "CapPrm", "CapAmb"))
+        asyncio.run(_exercise(client_dir, helper, port))
 
 
 if __name__ == "__main__":

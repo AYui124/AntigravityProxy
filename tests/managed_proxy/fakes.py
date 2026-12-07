@@ -82,8 +82,8 @@ class Platform:
         self.check("dns")
         return (ip_address("203.0.113.8"),)
 
-    async def route_probe(self, address):
-        self.events.append(("route", str(address)))
+    async def route_probe(self, address, port):
+        self.events.append(("route", str(address), port))
         self.check("route")
 
     async def stop(self):

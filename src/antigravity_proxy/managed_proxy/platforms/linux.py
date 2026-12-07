@@ -21,7 +21,12 @@ from tempfile import mkstemp
 from typing import Literal, Protocol
 
 from antigravity_proxy.managed_proxy.assets import AssetManifest, AssetVerifier
-from antigravity_proxy.managed_proxy.platforms.base import IPAddress, TunnelProcess
+from antigravity_proxy.managed_proxy.platforms.base import (
+    IPAddress,
+    TunnelProcess,
+    canonical_ip,
+)
+from antigravity_proxy.managed_proxy.probes import private_transport_logs
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.types import (
     TUN_IPV4,
@@ -55,11 +60,15 @@ def check_privileges(
     fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
     try:
         bounded = int(fields["CapBnd"], 16) & _NET_ADMIN
-        ambient = int(fields["CapAmb"], 16) & _NET_ADMIN
-        # Root's capabilities are recomputed at exec. Non-root can gain the
-        # capability only via the ambient set or an effective file capability.
-        if bounded and (uid == 0 or ambient):
-            return
+        # A saved or real root ID can restore effective root after this check.
+        ids = [int(value) for value in fields["Uid"].split()]
+        if (
+            len(ids) != 4
+            or uid != ids[1]
+            or 0 in ids
+            or any(int(fields[name], 16) for name in ("CapEff", "CapPrm", "CapAmb"))
+        ):
+            raise ProxyError("proxy_privilege_required")
         if bounded and int(fields["NoNewPrivs"]) == 0 and len(caps) in (20, 24):
             magic, permitted = struct.unpack_from("<II", caps)
             if (magic, len(caps)) in ((0x02000001, 20), (0x03000001, 24)):
@@ -70,10 +79,23 @@ def check_privileges(
     raise ProxyError("proxy_privilege_required")
 
 
+@contextmanager
 def _netlink():
-    from pyroute2 import IPRoute  # type: ignore[import-untyped,import-not-found]
+    # Filter at the actual emitting loggers, before propagation to any handler.
+    with private_transport_logs(
+        "pyroute2",
+        "pyroute2.netlink",
+        "pyroute2.netlink.core",
+        "pyroute2.netlink.nlsocket",
+        "pyroute2.netlink.rtnl.ifinfmsg",
+        "pyroute2.iproute.linux",
+        "pyroute2.process",
+        "asyncio",
+    ):
+        from pyroute2 import IPRoute  # type: ignore[import-untyped,import-not-found]
 
-    return IPRoute()
+        with IPRoute() as ipr:
+            yield ipr
 
 
 def _transport_route(ipr, address: IPAddress, protocol: int, port: int):
@@ -188,6 +210,7 @@ class LinuxKernel:
     def route(
         self, address: IPAddress, *, protocol: int | None = None, port: int = 0
     ) -> int | None:
+        address = canonical_ip(address)
         with _netlink() as ipr:
             if protocol is None:
                 rows = tuple(ipr.route("get", dst=str(address)))
@@ -206,6 +229,7 @@ class LinuxKernel:
         with _netlink() as ipr:
             for family in (socket.AF_INET, socket.AF_INET6):
                 for kind, dump in (("route", ipr.get_routes), ("rule", ipr.get_rules)):
+                    group = []
                     for row in dump(family=family):
                         attrs = [
                             (k, v)
@@ -229,14 +253,17 @@ class LinuxKernel:
                                 # The pinned helper tears down this rule priority
                                 # range and owns routing table 2022 on Linux.
                                 raise ProxyError("proxy_route_failed")
-                        records.append(
+                        group.append(
                             json.dumps(
                                 [kind, fixed, attrs],
                                 sort_keys=True,
                                 default=str,
                             )
                         )
-        return hashlib.sha256(json.dumps(sorted(records)).encode()).hexdigest()
+                    # The kernel visits policy rules in dump order, including
+                    # ties in priority. Route dump enumeration can vary.
+                    records.extend(sorted(group) if kind == "route" else group)
+        return hashlib.sha256(json.dumps(records).encode()).hexdigest()
 
 
 async def _lookup(hostname: str) -> tuple[IPAddress, ...]:
@@ -465,6 +492,11 @@ class LinuxTunnelPlatform:
         self._process: _Process | None = None
         self._transferred = False
 
+    def _unused_fingerprint(self) -> str:
+        if self._kernel.tunnel() is not None:
+            raise ProxyError("proxy_tun_failed")
+        return self._kernel.fingerprint(require_unused=True)
+
     async def preflight(self) -> str:
         version = await asyncio.to_thread(self._kernel.verify, self._helper)
         try:
@@ -472,11 +504,7 @@ class LinuxTunnelPlatform:
             namespace = self._kernel.namespace()
             if previous and previous.namespace == namespace and previous.active:
                 raise ProxyError("proxy_route_failed")
-            if await asyncio.to_thread(self._kernel.tunnel) is not None:
-                raise ProxyError("proxy_tun_failed")
-            baseline = await asyncio.to_thread(
-                self._kernel.fingerprint, require_unused=True
-            )
+            baseline = await asyncio.to_thread(self._unused_fingerprint)
             self._journal.write(_Record(namespace, baseline, False))
         except ProxyError:
             raise
@@ -509,14 +537,17 @@ class LinuxTunnelPlatform:
                 if direct is None:
                     raise ProxyError("proxy_route_failed")
                 pins[address] = direct
-        self._journal.write(_Record(previous.namespace, previous.fingerprint, True))
+            # Bootstrap DNS and config publication can span a routing change
+            # after preflight. Check reserved resources again before arming.
+            baseline = await asyncio.to_thread(self._unused_fingerprint)
+            self._journal.write(_Record(previous.namespace, baseline, True))
 
         async def create() -> _Process:
             try:
                 child = await self._spawn(self._helper, path)
             except OSError:
                 # Popen waited for its exec-error pipe. No helper ran.
-                self._journal.write(previous)
+                self._journal.write(_Record(previous.namespace, baseline, False))
                 raise
             return _Process(child, self._kernel, pins)
 
@@ -529,13 +560,17 @@ class LinuxTunnelPlatform:
         claim(self._process)
         self._transferred = True
 
-    async def route_probe(self, address: IPAddress) -> None:
+    async def route_probe(self, address: IPAddress, port: int) -> None:
         process = self._process
         if process is None or process.interface is None:
             raise ProxyError("proxy_route_failed")
         with _native_error("proxy_route_failed"):
             if (
                 await asyncio.to_thread(self._kernel.route, address)
+                != process.interface
+                or await asyncio.to_thread(
+                    self._kernel.route, address, protocol=socket.IPPROTO_TCP, port=port
+                )
                 != process.interface
             ):
                 raise ProxyError("proxy_route_failed")
@@ -547,13 +582,12 @@ class LinuxTunnelPlatform:
                 if self._process is None or self._process.interface is None:
                     raise ProxyError("proxy_dns_failed")
                 for dest in dict.fromkeys((*self._kernel.nameservers(), _DNS)):
-                    await self.route_probe(dest)
-                    for protocol in (socket.IPPROTO_TCP, socket.IPPROTO_UDP):
-                        index = await asyncio.to_thread(
-                            self._kernel.route, dest, protocol=protocol, port=53
-                        )
-                        if index != self._process.interface:
-                            raise ProxyError("proxy_dns_failed")
+                    await self.route_probe(dest, 53)
+                    index = await asyncio.to_thread(
+                        self._kernel.route, dest, protocol=socket.IPPROTO_UDP, port=53
+                    )
+                    if index != self._process.interface:
+                        raise ProxyError("proxy_dns_failed")
 
             await check_resolvers()
             answers = await self._lookup(hostname)

@@ -135,7 +135,10 @@ async def test_privilege_checks_bound_file_capability_and_tun_identity(tmp_path)
 
     mask = 1 << 12
     caps = struct.pack("<5I", 0x02000001, mask, 0, 0, 0)
-    status = f"CapBnd:\t{mask:x}\nCapAmb:\t0\nCapEff:\t0\nNoNewPrivs:\t0\n"
+    status = (
+        f"CapBnd:\t{mask:x}\nCapAmb:\t0\nCapEff:\t0\nCapPrm:\t0\n"
+        "Uid:1000 1000 1000 1000\nNoNewPrivs:\t0\n"
+    )
     linux.check_privileges(stat.S_IFCHR, (10, 200), status, caps, 1000)
     for mode, device, proc, xattr, code in (
         (stat.S_IFREG, (10, 200), status, caps, "proxy_tun_failed"),
@@ -143,7 +146,7 @@ async def test_privilege_checks_bound_file_capability_and_tun_identity(tmp_path)
         (
             stat.S_IFCHR,
             (10, 200),
-            status.replace("1000", "0"),
+            status.replace("CapBnd:\t1000", "CapBnd:\t0"),
             caps,
             "proxy_privilege_required",
         ),
@@ -199,11 +202,11 @@ async def test_dns_requires_captured_destination_and_route_probe_checks_target(
     with pytest.raises(ProxyError, match="proxy_dns_failed"):
         await rig.adapter.dns_probe("blocked.example")
     assert rig.queries == ["example.org"]
-    await rig.adapter.route_probe(TARGET)
+    await rig.adapter.route_probe(TARGET, 443)
     for index in (None, 2):
         rig.kernel.interfaces[TARGET] = index
         with pytest.raises(ProxyError, match="proxy_route_failed"):
-            await rig.adapter.route_probe(TARGET)
+            await rig.adapter.route_probe(TARGET, 443)
 
 
 async def test_late_or_rejected_claim_is_joined_before_namespace_cleanup(tmp_path):
@@ -456,7 +459,7 @@ async def test_native_netlink_errors_stay_fixed_and_timeouts_remain_retriable(tm
     with pytest.raises(ProxyError, match="proxy_route_failed"):
         await process.check_ready()
     with pytest.raises(ProxyError, match="proxy_route_failed"):
-        await rig.adapter.route_probe(TARGET)
+        await rig.adapter.route_probe(TARGET, 443)
     rig.kernel.tunnel = unreadable
     with pytest.raises(ProxyError, match="proxy_tun_failed"):
         await process.check_ready()
@@ -484,3 +487,144 @@ async def test_lost_or_corrupt_native_state_cannot_clear_ownership(tmp_path, rec
         path.write_text(json.dumps(record))
     with pytest.raises(ProxyError, match="proxy_route_failed"):
         await rig.new().stop()
+
+
+@pytest.mark.parametrize(
+    ("uid", "effective", "permitted", "ambient"),
+    [(0, 0, 0, 0), (1000, 4096, 0, 0), (1000, 0, 4096, 0), (1000, 0, 0, 4096)],
+)
+async def test_privileged_supervisor_cannot_launch_capable_helper(
+    uid, effective, permitted, ambient
+):
+    import stat
+    import struct
+
+    caps = struct.pack("<5I", 0x02000001, 4096, 0, 0, 0)
+    status = (
+        f"Uid:{uid} {uid} {uid} {uid}\nCapBnd:1000\n"
+        f"CapEff:{effective:x}\nCapPrm:{permitted:x}\n"
+        f"CapAmb:{ambient:x}\nNoNewPrivs:0\n"
+    )
+    with pytest.raises(ProxyError, match="proxy_privilege_required"):
+        linux.check_privileges(stat.S_IFCHR, (10, 200), status, caps, uid)
+
+
+async def test_tcp_policy_for_custom_https_port_cannot_select_direct(tmp_path):
+    rig = Rig(tmp_path)
+
+    def route(dest, *, protocol=None, port=None):
+        if (dest, protocol, port) == (TARGET, 6, 8443):
+            return 2
+        return rig.kernel.interfaces.get(dest)
+
+    rig.kernel.route = route
+    process = await rig.launch()
+    await process.wait_ready()
+    with pytest.raises(ProxyError, match="proxy_route_failed"):
+        await rig.adapter.route_probe(TARGET, 8443)
+
+
+@pytest.mark.parametrize("protocol", [None, 6, 17])
+async def test_mapped_resolver_uses_effective_ipv4_route(monkeypatch, protocol):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    address = ip_address("::ffff:127.0.0.11")
+
+    def rows(dest):
+        class Route(dict):
+            def get_attr(self, name):
+                assert name == "RTA_OIF"
+                return 1 if str(dest) == "127.0.0.11" else 7
+
+        return [Route(type=1)]
+
+    fake = SimpleNamespace(route=lambda cmd, *, dst: rows(dst))
+    monkeypatch.setattr(linux, "_netlink", lambda: nullcontext(fake))
+    monkeypatch.setattr(
+        linux, "_transport_route", lambda ipr, dest, proto, port: rows(dest)
+    )
+    assert linux.LinuxKernel().route(address, protocol=protocol, port=53) == 1
+
+
+@pytest.mark.parametrize("collision", ["tun", "rules"])
+async def test_launch_time_collision_rejects_helper(tmp_path, collision):
+    rig = Rig(tmp_path)
+    await rig.adapter.preflight()
+    if collision == "tun":
+        rig.kernel.tun = 7
+    else:
+
+        def fingerprint(*, require_unused=False):
+            if require_unused:
+                raise ProxyError("proxy_route_failed")
+            return "2" * 64
+
+        rig.kernel.fingerprint = fingerprint
+    with pytest.raises(ProxyError):
+        await rig.adapter.start(rig.path, (PIN,), rig.claimed.append)
+    assert not rig.children
+
+
+async def test_launch_time_route_digest_is_cleanup_reference(tmp_path):
+    rig = Rig(tmp_path)
+    await rig.adapter.preflight()
+    rig.kernel.baseline = "2" * 64
+    await rig.adapter.start(rig.path, (PIN,), rig.claimed.append)
+    await rig.claimed[0].terminate()
+    await rig.adapter.stop()
+
+
+async def test_netlink_debug_records_are_private_during_route_lookup(
+    monkeypatch, caplog
+):
+    import logging
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    logger = logging.getLogger("pyroute2.netlink.core")
+
+    def get(command, *, dst):
+        logger.debug("message %s", dst)
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pyroute2",
+        SimpleNamespace(IPRoute=lambda: nullcontext(SimpleNamespace(route=get))),
+    )
+    with caplog.at_level("DEBUG", logger=logger.name):
+        assert linux.LinuxKernel().route(TARGET) is None
+        logger.debug("unrelated rtnetlink request")
+    assert str(TARGET) not in caplog.text
+    assert "unrelated rtnetlink request" in caplog.text
+
+
+async def test_equal_priority_rule_reordering_invalidates_cleanup_digest(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    tables = [100, 200]
+    ipr = SimpleNamespace(
+        get_routes=lambda **kw: [],
+        get_rules=lambda **kw: [
+            {"attrs": [("FRA_PRIORITY", 1234), ("FRA_TABLE", t)]} for t in tables
+        ],
+    )
+    monkeypatch.setattr(linux, "_netlink", lambda: nullcontext(ipr))
+    kernel = linux.LinuxKernel()
+    before = kernel.fingerprint()
+    tables.reverse()
+    assert kernel.fingerprint() != before
+
+
+@pytest.mark.parametrize("uids", ["0 1000 1000 1000", "1000 1000 0 1000"])
+async def test_supervisor_cannot_retain_real_or_saved_root(uids):
+    import stat
+    import struct
+
+    caps = struct.pack("<5I", 0x02000001, 4096, 0, 0, 0)
+    status = f"Uid:{uids}\nCapBnd:1000\nCapEff:0\nCapPrm:0\nCapAmb:0\nNoNewPrivs:0\n"
+    with pytest.raises(ProxyError, match="proxy_privilege_required"):
+        linux.check_privileges(stat.S_IFCHR, (10, 200), status, caps, 1000)

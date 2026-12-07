@@ -36,7 +36,7 @@ async def test_only_upstream_is_resolved_before_tun_and_https_uses_checked_ip(
     assert rig.platform.events == [
         ("bootstrap", "mixed.example"),
         ("dns", "target.example"),
-        ("route", "203.0.113.8"),
+        ("route", "203.0.113.8", 8443),
         ("https", "203.0.113.8", None),
     ]
     assert result.checks.route and result.checks.dns and result.checks.https
