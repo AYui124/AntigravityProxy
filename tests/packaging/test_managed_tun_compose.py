@@ -208,3 +208,46 @@ def test_native_gate_requires_explicit_upstream_without_credentials():
         with pytest.raises(ValueError):
             module.endpoint(value)
     assert module.endpoint("[2001:db8::1]:8080") == (ip_address("2001:db8::1"), 8080)
+
+
+def test_routed_resolver_must_answer_its_own_bounded_query(monkeypatch, capsys):
+    import os
+    from types import SimpleNamespace
+
+    import dns.exception
+    import dns.resolver
+
+    check = checker()
+    kernel = SimpleNamespace(
+        verify=lambda path: "1.14.8",
+        nameservers=lambda: (ip_address("1.1.1.1"), ip_address("9.9.9.9")),
+        route=lambda *args, **kw: 2,
+    )
+    monkeypatch.setattr(check, "LinuxKernel", lambda: kernel)
+    monkeypatch.setattr(check.sys, "platform", "linux")
+    monkeypatch.setattr(os, "ST_RDONLY", 1, raising=False)
+    monkeypatch.setattr(os, "ST_NOSUID", 2, raising=False)
+    monkeypatch.setattr(
+        os, "statvfs", lambda _: SimpleNamespace(f_flag=1), raising=False
+    )
+    monkeypatch.setattr(check.socket, "if_nametoindex", lambda _: 1)
+    monkeypatch.setattr(
+        check.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n"),
+    )
+    seen = []
+
+    def resolve(resolver, qname, rdtype, *, lifetime, search):
+        assert qname == "www.google.com." and rdtype == "A"
+        assert search is False and 0 < lifetime <= 5
+        seen.append(list(resolver.nameservers))
+        if resolver.nameservers == ["9.9.9.9"]:
+            raise dns.exception.Timeout("private diagnostic")
+        return [ip_address("192.0.2.1")]
+
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", resolve)
+    with pytest.raises(ProxyError, match="^proxy_dns_failed$"):
+        check.preflight()
+    assert seen == [["1.1.1.1"], ["9.9.9.9"]]
+    assert capsys.readouterr() == ("", "")

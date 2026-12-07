@@ -11,7 +11,11 @@ import tarfile
 from ipaddress import ip_network
 from pathlib import Path
 from tempfile import TemporaryFile
+from time import monotonic
 from urllib.request import urlopen
+
+import dns.exception
+import dns.resolver
 
 from antigravity_proxy.managed_proxy.assets import Asset, AssetManifest
 from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
@@ -73,10 +77,24 @@ def preflight() -> None:
     resolvers = kernel.nameservers()
     check_resolvers(resolvers)
     loopback = socket.if_nametoindex("lo")
-    for address in resolvers:
+    deadline = monotonic() + 5
+    for address in dict.fromkeys(resolvers):
         for protocol in (socket.IPPROTO_UDP, socket.IPPROTO_TCP):
             if kernel.route(address, protocol=protocol, port=53) in (None, loopback):
                 raise ProxyError("proxy_dns_failed")
+        # Exercise the file's individual resolver before any TUN or account exists.
+        resolver = dns.resolver.Resolver(configure=False)
+        resolver.nameservers = [str(address)]
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ProxyError("proxy_dns_failed")
+        try:
+            if not resolver.resolve(
+                "www.google.com.", "A", lifetime=remaining, search=False
+            ):
+                raise ProxyError("proxy_dns_failed")
+        except (dns.exception.DNSException, OSError):
+            raise ProxyError("proxy_dns_failed") from None
 
 
 if __name__ == "__main__":

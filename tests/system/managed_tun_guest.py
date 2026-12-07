@@ -5,7 +5,7 @@ import json
 import os
 import re
 import socket
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from ipaddress import ip_address
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +21,7 @@ from antigravity_proxy.acp.events import (
 )
 from antigravity_proxy.db.models import ApiKey, Task
 from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
+from antigravity_proxy.managed_proxy.probes import lookup_managed_dns, probe_https
 from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
 from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
 from antigravity_proxy.services.api_keys import ApiKeyPrincipal
@@ -109,7 +110,68 @@ def capabilities(pid):
     return dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
 
 
-async def exercise(state):
+async def measured_probes(platform, resolver, upstream, timeout):
+    record("resolver", str(resolver))
+    await wait_for("armed")
+    async with asyncio.timeout(timeout):
+        await platform.route_probe(resolver, 53)
+        answers = await lookup_managed_dns("www.google.com", resolver)
+        target = next(ip for ip in answers if ip != upstream)
+    record("google-target", str(target))
+    await wait_for("https-armed")
+    async with asyncio.timeout(timeout):
+        await platform.route_probe(target, 443)
+        await probe_https(
+            "https://www.google.com/generate_204",
+            target=target,
+            proxy=None,
+            timeout=timeout,
+        )
+    record("probed")
+
+
+@asynccontextmanager
+async def active_fetch(handle):
+    # Closing a live scheduler event stream disconnects the task. Hold the
+    # selected stream until the caller finishes its outage/termination checks.
+    async with aclosing(handle.events()) as events:
+        async with asyncio.timeout(120):
+            async for event in events:
+                if isinstance(event, ToolStarted) and event.update.kind == "fetch":
+                    break
+            else:
+                raise AssertionError("Selected turn ended before its fetch started")
+        yield
+
+
+def namespace_processes(proc=Path("/proc")):
+    identities = set()
+    for entry in proc.iterdir():
+        if entry.name.isdecimal():
+            try:
+                status = (entry / "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            # starttime (field 22) and PID survive rename and reparenting. The
+            # command (field 2) may itself contain spaces and closing parentheses.
+            ticks = int(status.rsplit(b")", 1)[1].split()[19])
+            identities.add((int(entry.name), ticks))
+    return identities
+
+
+async def verify_reaped(before, proc=Path("/proc"), timeout=2):
+    # Docker's short health execs can overlap a scan. Fail closed if we cannot
+    # observe a namespace containing only the pre-application identities.
+    deadline = asyncio.get_running_loop().time() + timeout
+    while namespace_processes(proc) - before:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(
+                "Post-start processes remain in the Proxy PID namespace"
+            )
+        await asyncio.sleep(0.05)
+
+
+async def exercise(state, before):
     inputs = json.loads((CONTROL / "inputs").read_text())
     address, port = ip_address(inputs["address"]), inputs["port"]
     manager = state.managed_proxy
@@ -154,14 +216,17 @@ async def exercise(state):
     assert tunnel and direct not in (None, tunnel)
     helpers = [p for p in psutil.Process().children() if p.name() == "sing-box"]
     assert len(helpers) == 1 and int(capabilities(helpers[0].pid)["CapEff"], 16) == mask
-    await fresh_health(state)
     if inputs["phase"] in ("recreate", "restart"):
+        await fresh_health(state)
         await failed_rows(state, json.loads((CONTROL / "failed-tasks").read_text()))
         record("recreated" if inputs["phase"] == "recreate" else "restarted")
         return
 
     record("interface", socket.if_indextoname(tunnel))
-    await wait_for("armed")
+    await measured_probes(
+        manager.platform, kernel.nameservers()[0], address, config.probe_timeout_seconds
+    )
+    await fresh_health(state)
     await fetch(state)
     # A long real prompt keeps an ACP turn active while one further task queues.
     spec = await task_spec(
@@ -174,25 +239,20 @@ async def exercise(state):
     queued = await state.scheduler.submit(
         await task_spec(state, "Reply with the word ready.")
     )
-    assert (
-        running.id in state.scheduler.snapshot().running
-        and queued.id in state.scheduler.snapshot().queued
-    )
-    owned = [p for p in psutil.Process().children(recursive=True) if p.name() == "agy"]
-    assert owned
-    descendants = {
-        child for root in owned for child in [root, *root.children(recursive=True)]
-    }
-    record("running-queued")
-    async with asyncio.timeout(30):
-        while (await manager.status()).phase != "suspended":
-            await asyncio.sleep(0.05)
-        for handle in (running, queued):
-            event = await handle.wait()
-            assert isinstance(event, TaskError) and event.code.startswith("proxy_")
-    assert not any(p.is_running() for p in descendants)
+    async with active_fetch(running):
+        assert (
+            running.id in state.scheduler.snapshot().running
+            and queued.id in state.scheduler.snapshot().queued
+        )
+        record("running-queued")
+        async with asyncio.timeout(30):
+            while (await manager.status()).phase != "suspended":
+                await asyncio.sleep(0.05)
+            for handle in (running, queued):
+                event = await handle.wait()
+                assert isinstance(event, TaskError) and event.code.startswith("proxy_")
+    await verify_reaped(before)
     assert state.agy_manager.locator.provider.registry.descendants_reaped()
-    assert not any(p.name() == "agy" for p in psutil.Process().children(recursive=True))
     ids = [running.id, queued.id]
     await failed_rows(state, ids)
     record("failed-tasks", json.dumps(ids))
@@ -221,9 +281,9 @@ def create_app():
     app = docker_app()
     lifespan = app.router.lifespan_context
 
-    async def run():
+    async def run(before):
         try:
-            await exercise(app.state)
+            await exercise(app.state, before)
         except Exception:
             # No child output, model text, URLs or exceptions in evidence.
             record("failed")
@@ -234,8 +294,9 @@ def create_app():
         assert await asyncio.to_thread(LinuxKernel().tunnel) is None
         record("prestart-" + phase)
         await wait_for("baseline-" + phase)
+        before = namespace_processes() if phase == "managed" else set()
         async with lifespan(application):
-            gate = asyncio.create_task(run())
+            gate = asyncio.create_task(run(before))
             try:
                 yield
             finally:

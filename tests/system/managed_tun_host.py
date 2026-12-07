@@ -123,6 +123,7 @@ class Gate:
             and info["HostConfig"]["ReadonlyRootfs"]
         )
         assert info["HostConfig"]["NetworkMode"] == self.project + "_default"
+        assert info["HostConfig"]["PidMode"] in ("", "private")
         mounts = {m["Destination"]: m for m in info["Mounts"]}
         assert {m["Name"] for m in mounts.values() if m["Type"] == "volume"} == {
             self.project + "_" + name
@@ -190,9 +191,16 @@ class Gate:
             if "counter" in entry
         }
 
+    def observed_ip(self, marker):
+        value = self.observe(marker)
+        assert "%" not in value
+        return ip_address(value)
+
     def outage(self, baseline):
         interface = self.observe("interface")
         assert re.fullmatch(r"[a-zA-Z0-9_-]{1,15}", interface)
+        resolver = self.observed_ip("resolver")
+        dns_family = "ip" if resolver.version == 4 else "ip6"
         assert host_routes() == baseline
         family = "ip" if self.address.version == 4 else "ip6"
         upstream = (
@@ -204,8 +212,17 @@ class Gate:
             f"create table {table}",
             *(
                 f"add counter {table} {name}"
-                for name in ("mixed", "tun", "direct", "loss", "direct_dns")
+                for name in (
+                    "mixed",
+                    "tun",
+                    "direct",
+                    "loss",
+                    "direct_dns",
+                    "dns",
+                    "google",
+                )
             ),
+            f"add chain {table} outage",
             f"add chain {table} dnscheck "
             "{ type filter hook output priority raw; policy accept; }",
             f"add rule {table} dnscheck {upstream} return",
@@ -217,6 +234,9 @@ class Gate:
         chain = f"add rule {table} out"
         rules.extend(
             [
+                f"{chain} jump outage",
+                f'{chain} oifname "{interface}" {dns_family} daddr {resolver} '
+                "tcp dport 53 counter name dns",
                 f'{chain} oifname "{interface}" counter name tun return',
                 f"{chain} {upstream} counter name mixed return",
                 f'{chain} oifname "lo" return',
@@ -227,7 +247,27 @@ class Gate:
         )
         command(*self.net, "-f", "-", data="\n".join(rules) + "\n")
         try:
+            dns_before = self.counters()["dns"]
             (self.control / "armed").touch()
+            google = self.observed_ip("google-target")
+            dns_packets = self.counters()["dns"] - dns_before
+            assert dns_packets > 0
+            google_family = "ip" if google.version == 4 else "ip6"
+            command(
+                *self.net,
+                "-f",
+                "-",
+                data=(
+                    f'insert rule {table} out oifname "{interface}" '
+                    f"{google_family} daddr {google} "
+                    "tcp dport 443 counter name google\n"
+                ),
+            )
+            google_before = self.counters()["google"]
+            (self.control / "https-armed").touch()
+            self.observe("probed")
+            google_packets = self.counters()["google"] - google_before
+            assert google_packets > 0
             self.observe("running-queued")
             before = self.counters()
             assert before["mixed"] > 0 and before["tun"] > 0 and before["direct"] == 0
@@ -236,7 +276,7 @@ class Gate:
                 *self.net,
                 "-f",
                 "-",
-                data=(f"insert rule {table} out {upstream} counter name loss drop\n"),
+                data=(f"add rule {table} outage {upstream} counter name loss drop\n"),
             )
             started = time.monotonic()
             self.observe("suspended", 30)
@@ -247,23 +287,36 @@ class Gate:
             after = self.counters()
             assert after["loss"] > 0 and after["direct"] == 0
             assert after["direct_dns"] == 0
+            # The dedicated outage chain holds one rule. Keep observing both paths
+            # across reconnection, automatic/manual retry, and the fresh ACP fetch.
+            command(*self.net, "flush", "chain", "inet", self.table, "outage")
+            (self.control / "reconnected").touch()
+            self.observe("recovered", 240)
+            recovered = self.counters()
+            assert recovered["direct"] == 0 and recovered["direct_dns"] == 0
+            assert (
+                recovered["mixed"] > after["mixed"] and recovered["tun"] > after["tun"]
+            )
             print(
                 "outage evidence",
                 json.dumps(
                     {
                         "detection_and_reap_ms": elapsed_ms,
+                        "probe_dns_packets": dns_packets,
+                        "probe_google_https_packets": google_packets,
+                        "recovery_tunnel_packets": recovered["tun"] - after["tun"],
+                        "recovery_upstream_packets": recovered["mixed"]
+                        - after["mixed"],
                         "tunnel_packets": after["tun"],
                         "upstream_packets": after["mixed"],
                         "blocked_upstream_packets": after["loss"],
-                        "direct_packets": after["direct"],
-                        "direct_dns_packets": after["direct_dns"],
+                        "direct_packets": recovered["direct"],
+                        "direct_dns_packets": recovered["direct_dns"],
                     }
                 ),
             )
         finally:
             command(*self.net, "delete", "table", "inet", self.table)
-        (self.control / "reconnected").touch()
-        self.observe("recovered", 240)
 
     def run(self):
         if not __debug__:
