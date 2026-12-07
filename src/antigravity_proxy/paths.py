@@ -36,6 +36,18 @@ class AppPaths:
     database: Path
 
     @property
+    def managed_proxy_assets(self) -> Path:
+        return self.data_dir / "managed-proxy-assets"
+
+    @property
+    def managed_proxy_runtime(self) -> Path:
+        return self.data_dir / "managed-proxy-runtime"
+
+    @property
+    def managed_proxy_state(self) -> Path:
+        return self.data_dir / "managed-proxy-state"
+
+    @property
     def cli_home(self) -> Path:
         return self.data_dir / "cli-home"
 

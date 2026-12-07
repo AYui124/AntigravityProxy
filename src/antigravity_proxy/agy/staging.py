@@ -127,7 +127,9 @@ if sys.platform == "win32":
         finally:
             _free(descriptor)
 
-    def _verify_acl(handle: int, sid: str, directory: bool) -> None:
+    def _verify_acl(
+        handle: int, sid: str, directory: bool, *, current_user_only: bool = False
+    ) -> None:
         descriptor, text = _ptr(), _ptr()
         # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
         error = _read_sd(handle, 1, 5, None, None, None, None, ctypes.byref(descriptor))
@@ -140,7 +142,7 @@ if sys.platform == "win32":
         finally:
             _free(text)
             _free(descriptor)
-        _validate_sddl(sddl, sid, directory)
+        _validate_sddl(sddl, sid, directory, current_user_only=current_user_only)
 
     def _numeric_sid(value: str) -> str:
         binary, text = _ptr(), _ptr()
@@ -154,7 +156,9 @@ if sys.platform == "win32":
             _free(text)
             _free(binary)
 
-    def _validate_sddl(sddl: str, sid: str, directory: bool) -> None:
+    def _validate_sddl(
+        sddl: str, sid: str, directory: bool, *, current_user_only: bool = False
+    ) -> None:
         owner, _, dacl = sddl.partition("D:")
         authorized = {sid, "S-1-5-18", "S-1-5-32-544"}
         if _numeric_sid(owner.removeprefix("O:")) not in authorized or (
@@ -166,10 +170,11 @@ if sys.platform == "win32":
             raise PermissionError("installer staging DACL is missing")
         for ace in aces:
             kind, _, rights, _, _, trustee = ace.split(";")
-            if kind != "A" or rights != "FA" or _numeric_sid(trustee) not in authorized:
+            trustees = {sid} if current_user_only else authorized
+            if kind != "A" or rights != "FA" or _numeric_sid(trustee) not in trustees:
                 raise PermissionError("installer staging grants unexpected access")
 
-    def _pin(stack: ExitStack, path: Path, sid: str, *, directory: bool) -> None:
+    def _pin(stack: ExitStack, path: Path, sid: str, *, directory: bool) -> int:
         # READ_CONTROL + FILE_READ_DATA/FILE_LIST_DIRECTORY, share read/write only.
         # OPEN_EXISTING with BACKUP_SEMANTICS and OPEN_REPARSE_POINT.
         handle = _open(str(path), 0x20001, 3, None, 3, 0x02200000, None)
@@ -179,6 +184,7 @@ if sys.platform == "win32":
         if path.is_symlink() or path.is_junction():
             raise PermissionError("installer staging cannot be a reparse point")
         _verify_acl(handle, sid, directory)
+        return handle
 
 
 @contextmanager

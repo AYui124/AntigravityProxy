@@ -1,0 +1,129 @@
+import json
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv6Address, ip_address
+from typing import Literal
+from urllib.parse import urlsplit
+
+from antigravity_proxy.managed_proxy.types import (
+    TUN_IPV4,
+    TUN_IPV6,
+    ManagedProxyConfig,
+    ProxyError,
+)
+
+_LOCAL_NETWORKS = (
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SecretDocument:
+    _content: bytes = field(repr=False)
+
+    def to_bytes(self) -> bytes:
+        return self._content
+
+
+class SingBoxCompiler:
+    @staticmethod
+    def compile(
+        config: ManagedProxyConfig,
+        password: str | None,
+        upstream_ips: tuple[IPv4Address | IPv6Address, ...],
+        platform: Literal["linux", "win32"],
+    ) -> SecretDocument:
+        if (
+            platform not in ("linux", "win32")
+            or not config.upstream_host
+            or not config.upstream_port
+            or not upstream_ips
+        ):
+            raise ProxyError("proxy_configuration_error")
+        if config.password_configured and password is None:
+            raise ProxyError("proxy_secret_unavailable")
+        try:
+            literal = ip_address(config.upstream_host)
+        except ValueError:
+            literal = None
+        pins = []
+        for address in dict.fromkeys(upstream_ips):
+            effective = address
+            if isinstance(address, IPv6Address):
+                effective = address.ipv4_mapped or address
+            if (
+                effective in TUN_IPV4.network
+                or effective in TUN_IPV6.network
+                or (literal is not None and address != literal)
+                or (isinstance(address, IPv6Address) and address.scope_id is not None)
+            ):
+                raise ProxyError("proxy_configuration_error")
+            pins.append(f"{address}/{address.max_prefixlen}")
+        socks: dict[str, object] = {
+            "type": "socks",
+            "tag": "upstream",
+            "version": "5",
+            "server": str(upstream_ips[0]),
+            "server_port": config.upstream_port,
+            "connect_timeout": f"{config.connect_timeout_seconds}s",
+        }
+        if config.username is not None:
+            socks["username"] = config.username
+        if password is not None:
+            socks["password"] = password
+        tun: dict[str, object] = {
+            "type": "tun",
+            "tag": "tun",
+            "address": [str(TUN_IPV4), str(TUN_IPV6)],
+            "auto_route": True,
+            "strict_route": True,
+            "route_exclude_address": pins,
+        }
+        if platform == "linux":
+            tun["auto_redirect"] = True
+        url = urlsplit(config.remote_dns_url)
+        # The pinned DoH transport accepts a URL path but no RawQuery option.
+        if url.query:
+            raise ProxyError("proxy_configuration_error")
+        resolver = {
+            "type": "https",
+            "tag": "remote",
+            "server": url.hostname,
+            "server_port": url.port or 443,
+            "path": url.path or "/dns-query",
+            "detour": "upstream",
+        }
+        document = {
+            "log": {"disabled": True},
+            "dns": {"servers": [resolver], "final": "remote"},
+            "inbounds": [tun],
+            "outbounds": [
+                socks,
+                {"type": "direct", "tag": "local"},
+                {"type": "block", "tag": "block"},
+            ],
+            "route": {
+                "auto_detect_interface": True,
+                "rules": [
+                    {"port": 53, "action": "hijack-dns"},
+                    {
+                        "ip_cidr": [str(TUN_IPV4.network), str(TUN_IPV6.network)],
+                        "action": "route",
+                        "outbound": "block",
+                    },
+                    {
+                        "ip_cidr": [*_LOCAL_NETWORKS, *pins],
+                        "action": "route",
+                        "outbound": "local",
+                    },
+                ],
+                "final": "upstream",
+            },
+        }
+        return SecretDocument(json.dumps(document).encode("utf-8"))

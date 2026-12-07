@@ -29,6 +29,9 @@ dependencies = [
 [project.scripts]
 antigravity-proxy = "antigravity_proxy.cli:main"
 
+[tool.hatch.build.targets.wheel.force-include]
+"packaging/managed-proxy-assets.lock.json" = "antigravity_proxy/managed_proxy/managed-proxy-assets.lock.json"
+
 [dependency-groups]
 dev = [
     "httpx2>=2",
