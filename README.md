@@ -4,6 +4,8 @@
 
 ## 本地开发
 
+Windows 单文件 EXE 的构建、运行和服务注册步骤见 [Windows 部署说明](docs/deployment/windows.md)。
+
 在仓库根目录使用 Python 3.12 和 uv。以下命令安装开发依赖，并将 SQLite 数据库迁移到当前版本。
 
 ```sh

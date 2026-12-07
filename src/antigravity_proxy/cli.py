@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from antigravity_proxy.db.models import Administrator
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
-from antigravity_proxy.paths import AppPaths
+from antigravity_proxy.paths import AppPaths, frozen_root
 from antigravity_proxy.services.admin_auth import AdminAuthService
 from antigravity_proxy.settings import Settings, load_settings
 
@@ -33,10 +34,31 @@ async def _reset(settings: Settings) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="antigravity-proxy")
     commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("serve", help="Initialize and serve the proxy")
+    serve.add_argument("--data-dir", type=Path, help="Proxy data directory")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", default=8000, type=int)
     reset = commands.add_parser("admin-reset", help="Revoke sessions and restart setup")
     reset.add_argument("--data-dir", type=Path, help="Existing proxy data directory")
     args = parser.parse_args()
+    if frozen_root() is not None:
+        directory = args.data_dir or os.environ.get("ANTIGRAVITY_PROXY_DATA_DIR")
+        if not directory or not Path(directory).is_absolute():
+            parser.error("Set an absolute --data-dir or ANTIGRAVITY_PROXY_DATA_DIR")
     settings = Settings(data_dir=args.data_dir) if args.data_dir else load_settings()
+    if args.command == "serve":
+        import uvicorn
+
+        from antigravity_proxy.main import create_app
+
+        uvicorn.run(
+            create_app(settings),
+            host=args.host,
+            port=args.port,
+            proxy_headers=False,
+            access_log=False,
+        )
+        return 0
     try:
         asyncio.run(_reset(settings))
     except (OSError, SQLAlchemyError, CommandError):

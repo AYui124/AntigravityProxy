@@ -11,6 +11,12 @@ if TYPE_CHECKING:
     from antigravity_proxy.settings import Settings
 
 
+def frozen_root() -> Path | None:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return None
+
+
 def ensure_private_data_dir(data_dir: Path) -> None:
     directory = data_dir.expanduser()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

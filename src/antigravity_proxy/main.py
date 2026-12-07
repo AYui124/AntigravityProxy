@@ -32,6 +32,7 @@ from antigravity_proxy.api.admin.auth import router as auth_router
 from antigravity_proxy.api.errors import DomainError, register_error_handlers
 from antigravity_proxy.api.middleware import RequestMiddleware, proxy_networks
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
+from antigravity_proxy.frontend import mount_admin_frontend
 from antigravity_proxy.logging import configure_logging
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
 from antigravity_proxy.managed_proxy.manager import ManagedTunnelManager
@@ -43,7 +44,7 @@ from antigravity_proxy.managed_proxy.probes import TunnelProbes
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
-from antigravity_proxy.paths import AppPaths
+from antigravity_proxy.paths import AppPaths, frozen_root
 from antigravity_proxy.scheduler.repository import TaskRepository
 from antigravity_proxy.scheduler.service import Scheduler
 from antigravity_proxy.security.secrets import new_token
@@ -273,4 +274,6 @@ def create_app(
     async def liveness() -> dict[str, str]:
         return {"status": "ok"}
 
+    if bundle := frozen_root():
+        mount_admin_frontend(app, bundle / "web/dist")
     return app

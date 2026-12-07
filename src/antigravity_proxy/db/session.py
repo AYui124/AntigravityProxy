@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from antigravity_proxy.paths import ensure_private_data_dir
+from antigravity_proxy.paths import ensure_private_data_dir, frozen_root
 from antigravity_proxy.settings import Settings
 
 
@@ -58,6 +58,9 @@ def session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 
 
 def run_migrations(database_url: str) -> None:
-    config = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
+    root = frozen_root() or Path(__file__).resolve().parents[3]
+    config = Config(str(root / "alembic.ini"))
+    # Alembic interpolates %(here)s through ConfigParser, even for literal paths.
+    config.file_config["DEFAULT"]["here"] = root.as_posix().replace("%", "%%")
     config.attributes["database_url"] = database_url
     command.upgrade(config, "head")
