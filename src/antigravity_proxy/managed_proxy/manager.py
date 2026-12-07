@@ -477,7 +477,12 @@ class ManagedTunnelManager:
             self._snapshot = replace(self._snapshot, phase="suspended")
         await self._record("fail_closed", self._snapshot.error_code)
 
-    async def _activate(self, action: ProxyAuditAction) -> None:
+    async def _activate(
+        self,
+        action: ProxyAuditAction,
+        *,
+        disabled_check: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._cancel_timer()
         self._fence("starting", None)
         if not await self._restore_routes():
@@ -494,6 +499,8 @@ class ManagedTunnelManager:
             if pending:
                 config = self._config = await self._transitions.commit(pending)
                 if not config.enabled:
+                    if disabled_check is not None:
+                        await disabled_check()
                     self._snapshot = replace(self._snapshot, phase="disabled")
                     await self._record(action, None)
                     return
@@ -576,7 +583,7 @@ class ManagedTunnelManager:
                 if self.files.directory.exists():
                     self.files.cleanup_stale()
                 if pending is not None:
-                    await self._activate("auto_restore")
+                    await self._activate("auto_restore", disabled_check=disabled_check)
                     return
                 self._config = await self.settings.get_nonsecret()
                 if not self._config.enabled and disabled_check is not None:

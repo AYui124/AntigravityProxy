@@ -508,6 +508,42 @@ async def test_interrupted_disable_verifies_route_restoration_on_restart(
     await reopened.manager.close()
 
 
+@pytest.mark.parametrize("resolver_answers", [False, True])
+async def test_staged_disable_provisions_before_direct_admission(
+    database, tmp_path, resolver_answers
+):
+    from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
+
+    rig = Rig(database, tmp_path)
+    transitions = ConfigTransitions(rig.settings)
+    await rig.settings.update(
+        config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
+    )
+    await transitions.set_routes_owned(True)
+    await transitions.stage(config(enabled=False), "unchanged", restore_required=True)
+    calls = []
+
+    async def provision():
+        await transitions.require_disabled()
+        calls.append((await rig.manager.status()).phase)
+        assert rig.manager.network_admission()[1] is not None
+        assert "restored" in rig.platform.events
+        if not resolver_answers:
+            raise ProxyError("proxy_dns_failed")
+
+    try:
+        await rig.manager.start(disabled_check=provision)
+        assert calls == ["starting"]
+        if not resolver_answers:
+            assert (await rig.manager.status()).error_code == "proxy_dns_failed"
+            assert rig.manager.network_admission()[1] == "proxy_dns_failed"
+        else:
+            assert (await rig.manager.status()).phase == "disabled"
+            assert rig.manager.network_admission()[1] is None
+    finally:
+        await rig.manager.close()
+
+
 async def test_verified_generation_waits_for_success_audit_before_admitting_work(
     database, tmp_path, monkeypatch
 ):
