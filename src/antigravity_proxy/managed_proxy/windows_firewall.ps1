@@ -6,6 +6,16 @@ function Check-Set($actual, $expected) {
         ($left.Count -and (Compare-Object $left $right))) { throw 'policy mismatch' }
 }
 
+function Check-InterfaceAliases($aliases) {
+    if ($null -eq $aliases -or @($aliases).Count -eq 0) { throw 'missing interface' }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($alias in $aliases) {
+        if ($alias -isnot [string] -or $alias.Trim() -cne $alias -or
+            $alias -ieq 'Any' -or $alias -cnotmatch '\A[\w(][\w .()#-]{0,254}\z' -or
+            !$seen.Add($alias)) { throw 'invalid interface selector' }
+    }
+}
+
 function Check-Profiles($profiles, $aliases) {
     Check-Set @($profiles | ForEach-Object Name) @('Domain', 'Private', 'Public')
     foreach ($profile in $profiles) {
@@ -94,6 +104,7 @@ function Invoke-ManagedPolicy {
         return
     }
     $policy = ConvertFrom-Json -InputObject $env:AG_POLICY
+    Check-InterfaceAliases $policy.Aliases
     Check-Profiles @(NetSecurity\Get-NetFirewallProfile -PolicyStore ActiveStore) $policy.Aliases
     $wanted = @{}
     foreach ($spec in $policy.Filters) {
@@ -123,6 +134,10 @@ function Invoke-ManagedPolicy {
         $expected = $wanted[$id]
         $securityFilter = $security[$id]
         if ($r.InstanceID -ne $id -or $r.Group -ne $env:AG_GROUP -or
+            $null -eq $r.PSObject.Properties['PackageFamilyName'] -or
+            ![string]::IsNullOrEmpty($r.PackageFamilyName) -or
+            $null -eq $r.PSObject.Properties['Platform'] -or
+            ($null -ne $r.Platform -and @($r.Platform).Count -ne 0) -or
             $r.PrimaryStatus -ne 'OK' -or
             $r.Enabled -ne 'True' -or $r.Action -ne $expected.Spec.Action -or
             $r.Direction -ne 'Outbound' -or $r.Profile -ne 'Any' -or
@@ -138,6 +153,7 @@ function Invoke-ManagedPolicy {
             throw 'rule mismatch'
         }
         Check-Enforcement $r.EnforcementStatus
+        Check-InterfaceAliases $interfaces[$id].InterfaceAlias
         Check-Set $interfaces[$id].InterfaceAlias $policy.Aliases
         Check-Filters $expected.Spec $expected.Protocol $addresses[$id] $ports[$id]
     }

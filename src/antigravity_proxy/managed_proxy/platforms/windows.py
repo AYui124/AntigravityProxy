@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager, contextmanager
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from tempfile import mkstemp
+from threading import Event, Lock
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -205,6 +206,11 @@ def _addresses(node):
         node = entry.next
 
 
+class _IpInterfaceIdentity(c.Structure):
+    # NotifyIpInterfaceChange supplies the identifying prefix of MIB_IPINTERFACE_ROW.
+    _fields_ = [("family", c.c_uint16), ("luid", U64), ("index", U32)]
+
+
 class WindowsKernel:
     def __init__(self, directory: Path, archives: Path | None = None):
         self.directory = directory
@@ -263,10 +269,19 @@ class WindowsKernel:
                 break
         raise ProxyError("proxy_route_failed")
 
-    def notify_interfaces(self, wake: Callable[[], None]) -> Callable[[], None]:
+    def notify_interfaces(
+        self, notify: Callable[[int | None, int], None]
+    ) -> Callable[[], None]:
         api = system_library("iphlpapi")
-        callback_type = getattr(c, "WINFUNCTYPE")(None, HANDLE, HANDLE, c.c_int)
-        callback = callback_type(lambda context, row, kind: wake())
+        callback_type = getattr(c, "WINFUNCTYPE")(
+            None, HANDLE, c.POINTER(_IpInterfaceIdentity), c.c_int
+        )
+
+        @callback_type
+        def callback(context, row, kind):
+            if kind != 3:  # MibInitialNotification carries no change.
+                notify(row.contents.luid if row else None, kind)
+
         handle = HANDLE()
         register = function(
             api,
@@ -502,6 +517,9 @@ class _Process:
         self.interface: int | None = None
         self.reaped = False
         self._changed = asyncio.Event()
+        self.invalidated = Event()
+        self._notification_lock = Lock()
+        self._startup_interfaces: set[int] = set()
 
     def _topology(self):
         current = self.kernel.interfaces()
@@ -514,13 +532,29 @@ class _Process:
         # in the thread observing loss or during the live generation.
         loop = asyncio.get_running_loop()
 
-        def wake() -> None:
+        def wake(luid: int | None, kind: int) -> None:
+            # Record before waking the event loop. Identical end snapshots
+            # cannot erase an intervening add, delete or parameter change.
+            with self._notification_lock:
+                if (
+                    self.interface is None
+                    and luid
+                    and luid not in self.physical
+                    and kind in (0, 1)
+                ):
+                    # Creating/configuring the helper's own Wintun is expected.
+                    # Keep every candidate until its native identity is proven.
+                    self._startup_interfaces.add(luid)
+                else:
+                    self.invalidated.set()
             loop.call_soon_threadsafe(self._changed.set)
 
         cancel = self.kernel.notify_interfaces(wake)
         try:
             while True:
                 self._changed.clear()
+                if self.invalidated.is_set():
+                    return 1
                 code = await asyncio.to_thread(self.job.poll)
                 if code is not None:
                     return code
@@ -538,7 +572,7 @@ class _Process:
 
     def _check(self, initial=False):
         with _errors("proxy_tun_failed"):
-            if self.job.poll() is not None:
+            if self.invalidated.is_set() or self.job.poll() is not None:
                 raise ProxyError("proxy_lost")
             tun = self.kernel.tunnel()
             if initial and tun is None:
@@ -557,8 +591,12 @@ class _Process:
                     if initial:
                         return False
                     raise ProxyError("proxy_route_failed")
-            self.interface = tun
-            if not self._topology():
+            with self._notification_lock:
+                if self._startup_interfaces - {tun}:
+                    self.invalidated.set()
+                self._startup_interfaces.clear()
+                self.interface = tun
+            if self.invalidated.is_set() or not self._topology():
                 raise ProxyError("proxy_lost")
             return True
 
@@ -664,6 +702,7 @@ class WindowsTunnelPlatform:
         if (
             not process
             or process.reaped
+            or process.invalidated.is_set()
             or not process.interface
             or self.kernel.tunnel() != process.interface
         ):

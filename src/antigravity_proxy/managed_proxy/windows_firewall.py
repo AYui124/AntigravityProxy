@@ -124,7 +124,12 @@ def policy_script() -> str:
 
 
 def _valid_alias(alias: str) -> bool:
-    return bool(re.fullmatch(r"[\w(][\w .()#-]{0,254}", alias))
+    return (
+        isinstance(alias, str)
+        and alias == alias.strip()
+        and alias.casefold() != "any"
+        and bool(re.fullmatch(r"[\w(][\w .()#-]{0,254}", alias))
+    )
 
 
 def run_rules(operation: str, rules: list[dict[str, str]]) -> None:

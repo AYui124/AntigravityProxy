@@ -193,8 +193,9 @@ async def test_interface_change_invalidates_generation_before_firewall_mutation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transient", [False, True], ids=["add", "add-then-delete"])
 async def test_manager_fences_before_tree_reap_then_rechecks_dns_https(
-    fixture, database, monkeypatch
+    fixture, database, monkeypatch, transient
 ):
     from .fakes import Rig
 
@@ -224,25 +225,69 @@ async def test_manager_fences_before_tree_reap_then_rechecks_dns_https(
         assert getattr(kernel, "wake", None) is not None
         before = calls.copy()
         async with manager.acquire("acp") as lease, lease.child(launch, reap):
-            kernel.adapters[35] = "USB"
-            kernel.wake()
-            await asyncio.wait_for(reap_started.wait(), 3)
-            assert lease.revoked and calls == before and job.status is None
-            with pytest.raises(ProxyError):
-                async with manager.acquire("login"):
-                    pytest.fail("live lease during reconciliation")
-            release.set()
+            try:
+                kernel.adapters[35] = "USB"
+                kernel.wake(35, 1)
+                if transient:
+                    # No await between native reports. The next topology snapshot
+                    # is identical to the verified one when the waiter resumes.
+                    del kernel.adapters[35]
+                    kernel.wake(35, 2)
+                await asyncio.wait_for(reap_started.wait(), 3)
+                assert lease.revoked and calls == before and job.status is None
+                with pytest.raises(ProxyError, match="proxy_lost"):
+                    await platform.guard.reconcile()
+                assert calls == before
+                with pytest.raises(ProxyError):
+                    async with manager.acquire("login"):
+                        pytest.fail("live lease during reconciliation")
+            finally:
+                release.set()
         await rig.phase("suspended")
+        assert kernel.wake is None
         assert calls[-1] == "remove" and job.status == 1
         kernel.calls.clear()
         rig.platform.events.clear()
         assert (await manager.retry()).phase == "ready"
         assert (DNS, 53) in kernel.calls and (PUBLIC, 443) in kernel.calls
         assert ("https", "8.8.8.8", None) in rig.platform.events
-        assert calls.count("add") == 5
+        assert calls.count("add") == (4 if transient else 5)
     finally:
         release.set()
         await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_luid", [99, 35])
+async def test_only_proven_wintun_setup_events_survive_startup(fixture, reported_luid):
+    factory, kernel, _, config, _ = fixture
+    platform = factory()
+    await platform.preflight()
+    claimed = []
+    await platform.start(config, (PIN,), claimed.append, upstream_port=1080)
+    (process,) = claimed
+    waiter = asyncio.create_task(process.wait())
+    try:
+        async with asyncio.timeout(2):
+            while not getattr(kernel, "wake", None):
+                await asyncio.sleep(0)
+        kernel.wake(reported_luid, 1)
+        kernel.wake(reported_luid, 0)
+        if reported_luid == 99:
+            await process.wait_ready()
+            await process.verify_guard()
+            assert not waiter.done()
+            # Parameter-only notification after startup also fences, even
+            # though the same aliases and routes remain visible in the fake.
+            kernel.wake(8, 0)
+        else:
+            with pytest.raises(ProxyError, match="proxy_lost"):
+                await process.wait_ready()
+        assert await asyncio.wait_for(asyncio.shield(waiter), 2) == 1
+    finally:
+        await process.terminate()
+        await asyncio.wait_for(waiter, 2)
+        await platform.stop()
 
 
 @pytest.mark.asyncio
@@ -431,7 +476,7 @@ def test_native_readonly_routes_and_luids():
     from antigravity_proxy.managed_proxy.platforms.windows import WindowsKernel
 
     kernel = WindowsKernel(Path("unused"))
-    cancel = kernel.notify_interfaces(lambda: None)
+    cancel = kernel.notify_interfaces(lambda luid, kind: None)
     cancel()
     luid = kernel.best_route(ip_address("127.0.0.1"), 443)
     assert luid in kernel.interfaces()

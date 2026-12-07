@@ -163,7 +163,18 @@ def test_effective_rule_drift_and_profile_exclusions_are_rejected():
 @pytest.mark.skipif(
     sys.platform != "win32", reason="Windows PowerShell policy execution"
 )
-def test_native_policy_publishes_and_checks_every_disjoint_rule(monkeypatch):
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "address",
+        "package",
+        "platform",
+        "missing-package",
+        "missing-platform",
+        "reserved-alias",
+    ],
+)
+def test_native_policy_publishes_and_checks_every_disjoint_rule(monkeypatch, drift):
     from antigravity_proxy.managed_proxy import windows_firewall as fw
 
     native = subprocess.run
@@ -189,6 +200,7 @@ def test_native_policy_publishes_and_checks_every_disjoint_rule(monkeypatch):
                 IcmpType='Any';DynamicTarget='Any';Service='Any';InterfaceType='Any'
                 Authentication='NotRequired';Encryption='NotRequired';OverrideBlockRules=$false;
                 LocalUser='Any';RemoteUser='Any';RemoteMachine='Any'
+                PackageFamilyName=$null; Platform=@()
             })
         }
         function Get-NetFirewallRule($PolicyStore,$Group) { $global:entries.Values }
@@ -218,10 +230,29 @@ def test_native_policy_publishes_and_checks_every_disjoint_rule(monkeypatch):
             if ($entry.Program -ne 'C:\private\agy.exe') {exit 33}
         }
         $env:AG_OPERATION='check'
-        $allow[0].RemoteAddress='Any'
+        switch ($env:DRIFT) {
+          'address' {$allow[0].RemoteAddress='Any'}
+          'package' {$allow[0].PackageFamilyName='restricted_abc123'}
+          'platform' {$allow[0].Platform=@('10.0')}
+          'missing-package' {$allow[0].PSObject.Properties.Remove('PackageFamilyName')}
+          'missing-platform' {$allow[0].PSObject.Properties.Remove('Platform')}
+          'reserved-alias' {
+              $policy = ConvertFrom-Json -InputObject $env:AG_POLICY
+              $policy.Aliases=@('aNy')
+              $env:AG_POLICY = ConvertTo-Json $policy -Depth 10 -Compress
+              $global:entries.Clear()
+              $env:AG_OPERATION='add'
+              try {Invoke-ManagedPolicy} catch {
+                  if ($global:entries.Count) {exit 35}
+                  exit 0
+              }
+              exit 36
+          }
+        }
         try {Invoke-ManagedPolicy} catch {exit 0}
         exit 34
         """
+        kwargs["env"]["DRIFT"] = drift
         return native([*argv[:-1], store + script + exercise], **kwargs)
 
     monkeypatch.setattr(subprocess, "run", isolated)
@@ -310,7 +341,20 @@ async def test_guard_blocks_only_exact_program_on_each_other_interface(rules):
     assert calls[-1][0] == "remove"
 
 
-@pytest.mark.parametrize("alias", ["*", "Ethernet[12]", "Wi-Fi\n;whoami", "", "-All"])
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "*",
+        "Ethernet[12]",
+        "Ethernet?",
+        "Wi-Fi\n;whoami",
+        "",
+        "-All",
+        "Any",
+        "aNY",
+        "ANY ",
+    ],
+)
 @pytest.mark.asyncio
 async def test_unrepresentable_interface_rejects_entire_batch(rules, alias):
     agy, topology, guard, calls, _ = rules
