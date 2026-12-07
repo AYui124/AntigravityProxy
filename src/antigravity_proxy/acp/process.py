@@ -315,6 +315,10 @@ class _SessionCallbacks:
         if (session := self.sessions.get(session_id)) is not None:
             session.prompt_response()
 
+    def admit_prompt(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        return session is not None and session.admit_prompt()
+
     def disconnect(self, reason: str) -> None:
         for session in self.sessions.values():
             session.disconnect(reason)
@@ -325,6 +329,7 @@ class _Service:
     agent: ClientSideConnection
     capabilities: AgentCapabilities
     callbacks: _SessionCallbacks
+    client: AcpClient
     transport: SessionUpdateTransport
     lease: AgyExecutionLease
 
@@ -489,6 +494,7 @@ class AcpProcessManager:
                     callbacks.update,
                     callbacks.invalid_update,
                     callbacks.prompt_response,
+                    callbacks.admit_prompt,
                 )
                 client = self._client_factory(
                     AcpClientContext(
@@ -534,6 +540,7 @@ class AcpProcessManager:
                         agent,
                         initialized.agent_capabilities or AgentCapabilities(),
                         callbacks,
+                        client,
                         transport,
                         lease,
                     )
@@ -686,8 +693,41 @@ class AcpProcessManager:
         service.check_lease()
         if self._service is not service or service.transport.disconnected.is_set():
             raise AcpRuntimeError("service_lost")
+
+        async def retire(close_remote: bool) -> None:
+            current = self._service
+            if service.callbacks.sessions.get(session_id) is not session:
+                return
+            del service.callbacks.sessions[session_id]
+            service.callbacks.loading.add(session_id)
+            if (
+                current is None
+                or current is service
+                or session_id not in current.callbacks.sessions
+            ):
+                self._workspaces.pop(session_id, None)
+            try:
+                try:
+                    await service.client.release_session(session_id)
+                finally:
+                    if (
+                        close_remote
+                        and self._service is service
+                        and not service.lease.revoked
+                    ):
+                        await self._rpc(
+                            service.agent.close_session(session_id=session_id),
+                            "session_close_failed",
+                        )
+            finally:
+                service.callbacks.loading.remove(session_id)
+
         session = AcpSession(
-            session_id, cwd, service.agent, supports_close=service.supports_close
+            session_id,
+            cwd,
+            service.agent,
+            supports_close=service.supports_close,
+            on_retire=retire,
         )
         service.callbacks.sessions[session_id] = session
         self._workspaces[session_id] = cwd

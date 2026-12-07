@@ -44,6 +44,7 @@ class Session(Protocol):
         before_send: PromptAdmission | None = None,
     ) -> AsyncIterator[RuntimeEvent]: ...
     async def cancel(self) -> None: ...
+    async def retire(self) -> None: ...
 
 
 class SessionManager(Protocol):
@@ -258,7 +259,13 @@ class Scheduler:
             spec.workspace, spec.model, spec.effort
         )
         handle._session = session
+        try:
+            return await self._consume(handle, session)
+        finally:
+            await session.retire()
+            handle._session = None
 
+    async def _consume(self, handle: TaskHandle, session: Session) -> TerminalEvent:
         def before_send() -> TerminalEvent | None:
             if handle._stop is not None:
                 return handle._stop
@@ -269,7 +276,7 @@ class Scheduler:
             handle._sent = True
             return None
 
-        async for event in session.prompt(spec.content, before_send=before_send):
+        async for event in session.prompt(handle.spec.content, before_send=before_send):
             if isinstance(
                 event, (TaskCompleted, TaskError, TaskCancelled, WaitingForInput)
             ):

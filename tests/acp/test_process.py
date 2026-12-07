@@ -390,3 +390,81 @@ async def test_loss_hides_pending_rpc_exception_chain(
         finish.set()
         await manager.stop()
         await rig.manager.close()
+
+
+@pytest.mark.asyncio
+async def test_retiring_one_shot_leaves_continuation_owned_session_live(runtime):
+    manager = runtime.manager()
+    await manager.start()
+    continuation = await manager.create_session(runtime.workspace)
+    transient = await manager.create_session(runtime.workspace)
+    await collect(transient, "hello")
+    await transient.retire()
+    await transient.retire()
+    assert (
+        set(manager._workspaces)
+        == set(manager._service.callbacks.sessions)
+        == {continuation.id}
+    )
+    assert await manager.resume_session(continuation.id) is continuation
+    assert (await collect(continuation, "again"))[-1].kind == "completed"
+    assert [
+        entry["params"]["sessionId"]
+        for entry in requests(runtime.home)
+        if entry["method"] == "session/close"
+    ] == [transient.id]
+
+
+@pytest.mark.asyncio
+async def test_retiring_active_session_reaps_only_its_terminals(runtime):
+    import sys
+
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+
+    manager = runtime.manager(client_factory=WorkspaceAcpClient)
+    await manager.start()
+    client = manager._service.client
+    one, two = [await manager.create_session(runtime.workspace) for _ in range(2)]
+    streams = [s.prompt("hold") for s in (one, two)]
+    try:
+        for stream in streams:
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+        for s in (one, two):
+            await client.create_terminal(
+                s.id, sys.executable, args=["-Ic", "import time; time.sleep(30)"]
+            )
+        retiring = asyncio.create_task(one.retire())
+        await asyncio.wait_for(asyncio.shield(retiring), 3)
+        assert [t.owner for t in client._terminals.values()] == [two.id]
+        assert set(manager._service.callbacks.sessions) == {two.id}
+    finally:
+        for stream in streams:
+            await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_waits_for_retirement_of_same_session(runtime, monkeypatch):
+    from antigravity_proxy.acp.session import AcpRuntimeError
+
+    manager = runtime.manager()
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    agent = manager._service.agent
+    close_session = type(agent).close_session
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_close(connection, **params):
+        entered.set()
+        await release.wait()
+        return await close_session(connection, **params)
+
+    monkeypatch.setattr(type(agent), "close_session", slow_close)
+    retiring = asyncio.create_task(session.retire())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        with pytest.raises(AcpRuntimeError, match="session_busy"):
+            await manager.resume_session(session.id, cwd=runtime.workspace)
+    finally:
+        release.set()
+        await retiring

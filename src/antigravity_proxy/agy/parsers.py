@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from antigravity_proxy.logging import redact_fields
 
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9./:_-]{0,127}")
-_PRIVATE_VALUE = re.compile(r"^(?:ya29\.|1//|4/|AIza|eyJ|sk-|agp_)", re.I)
+_PRIVATE_VALUE = re.compile(r"(?:^|[/:])(?:ya29\.|1//|4/|AIza|eyJ|sk-|agp_)", re.I)
 _REDACTED = "[REDACTED]"
 
 type UsageState = Literal[
@@ -64,12 +64,12 @@ class UsageSnapshot(BaseModel):
     diagnostics: tuple[Diagnostic, ...] = ()
 
 
-def _model_id(value: object) -> bool:
+def valid_model_id(value: object) -> bool:
     return bool(
         isinstance(value, str)
         and _MODEL_ID.fullmatch(value)
         and "://" not in value
-        and not _PRIVATE_VALUE.match(value)
+        and not _PRIVATE_VALUE.search(value)
         and redact_fields(value) == value
     )
 
@@ -94,7 +94,7 @@ def _evidence(
         return _REDACTED
     if isinstance(value, dict):
         return {
-            _REDACTED if _PRIVATE_VALUE.match(k) else k: _evidence(
+            _REDACTED if _PRIVATE_VALUE.search(k) else k: _evidence(
                 v, (*path, k), models=models
             )
             for k, v in value.items()
@@ -103,7 +103,7 @@ def _evidence(
         return [_evidence(v, (*path, "[]"), models=models) for v in value]
     if isinstance(value, str):
         model_path = path[1:] if path[:1] == ("models",) else path
-        if models and model_path in {("[]",), ("[]", "id")} and _model_id(value):
+        if models and model_path in {("[]",), ("[]", "id")} and valid_model_id(value):
             return value
         if path[-1:] in {("reset_at",), ("resetAt",)} and _timestamp(value):
             return value
@@ -125,7 +125,7 @@ def parse_models(raw: str) -> ModelsSnapshot:
         payload = json.loads(raw)
     except (ValueError, RecursionError):
         lines = [line.strip() for line in raw.strip().splitlines()]
-        if raw.lstrip().startswith(("{", "[")) or not any(map(_model_id, lines)):
+        if raw.lstrip().startswith(("{", "[")) or not any(map(valid_model_id, lines)):
             return ModelsSnapshot(
                 raw=_unparsed(raw), diagnostics=(Diagnostic(code="malformed_models"),)
             )
@@ -146,7 +146,7 @@ def parse_models(raw: str) -> ModelsSnapshot:
     partial = False
     for row in rows:
         model = row.get("id") if isinstance(row, dict) else row
-        if isinstance(model, str) and _model_id(model):
+        if isinstance(model, str) and valid_model_id(model):
             ids[model] = None
         else:
             partial = True
@@ -181,7 +181,9 @@ def _window(
         )
     limit = _quantity(value.get("limit"))
     reset = _timestamp(value.get("reset_at", value.get("resetAt")))
-    if "limit" in value and limit is None:
+    if "limit" in value and (
+        limit is None or (remaining is not None and remaining > limit)
+    ):
         diagnostics.append(Diagnostic(code="invalid_limit", field=f"{name}.limit"))
     if ("reset_at" in value or "resetAt" in value) and reset is None:
         diagnostics.append(Diagnostic(code="invalid_reset", field=f"{name}.reset_at"))
@@ -200,7 +202,12 @@ def parse_usage(raw: str) -> UsageSnapshot:
         return UsageSnapshot(
             raw=evidence, diagnostics=(Diagnostic(code="invalid_usage"),)
         )
-    if (error := payload.get("error")) is not None:
+    windows = payload.get("usage", payload)
+    error = payload.get("error")
+    field = "error"
+    if error is None and isinstance(windows, dict) and windows is not payload:
+        error, field = windows.get("error"), "usage.error"
+    if error is not None:
         codes = (
             (error.get("status"), error.get("code"))
             if isinstance(error, dict)
@@ -213,13 +220,12 @@ def parse_usage(raw: str) -> UsageSnapshot:
                 return UsageSnapshot(
                     state=state,
                     raw=evidence,
-                    diagnostics=(Diagnostic(code=state, field="error"),),
+                    diagnostics=(Diagnostic(code=state, field=field),),
                 )
         return UsageSnapshot(
             raw=evidence,
-            diagnostics=(Diagnostic(code="upstream_error", field="error"),),
+            diagnostics=(Diagnostic(code="upstream_error", field=field),),
         )
-    windows = payload.get("usage", payload)
     if not isinstance(windows, dict):
         return UsageSnapshot(
             raw=evidence, diagnostics=(Diagnostic(code="invalid_usage"),)
@@ -232,7 +238,7 @@ def parse_usage(raw: str) -> UsageSnapshot:
         "exhausted"
         if 0 in remaining
         else "available"
-        if None not in remaining
+        if None not in remaining and not diagnostics
         else "unknown"
     )
     return UsageSnapshot(

@@ -92,6 +92,9 @@ class Agent:
                 await agent.cancel_ready.wait()
                 self.events.put_nowait(TaskCancelled())
 
+            async def retire(self):
+                pass
+
         return Session()
 
 
@@ -473,6 +476,10 @@ async def test_quota_at_acp_send_boundary(runtime, monkeypatch, already_sent):
 
     class Client:
         async def prompt(self, **params):
+            if not session.admit_prompt():
+                from antigravity_proxy.acp.client import PromptNotAdmitted
+
+                raise PromptNotAdmitted()
             observed.append(("prompt", scheduler.snapshot().suspended_reason))
             sent.set()
             await complete.wait()
@@ -489,7 +496,11 @@ async def test_quota_at_acp_send_boundary(runtime, monkeypatch, already_sent):
             return await super()._send_prompt(*args)
 
     async def create(cwd, model, effort):
-        return PausedSession("real-session", cwd, Client())
+        nonlocal session
+        session = PausedSession("real-session", cwd, Client())
+        return session
+
+    session = None
 
     monkeypatch.setattr(manager, "create_session", create)
     handle = await scheduler.submit(spec("turn"))

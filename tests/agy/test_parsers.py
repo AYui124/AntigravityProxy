@@ -67,6 +67,54 @@ def test_usage_extensions_cannot_expose_account_ids_or_credentials_as_keys():
 
 
 @pytest.mark.parametrize(
+    "error,expected",
+    [
+        ("QUOTA_EXHAUSTED", "exhausted"),
+        ("LOGIN_REQUIRED", "auth_required"),
+        ("UNKNOWN", "unknown"),
+    ],
+)
+def test_nested_error_takes_priority_over_positive_windows(error, expected):
+    from antigravity_proxy.agy.parsers import parse_usage
+
+    usage = {
+        "error": {"code": error},
+        "weekly": {"remaining": 2},
+        "five_hour": {"remaining": 1},
+    }
+    result = parse_usage(json.dumps({"usage": usage}))
+    assert result.state == expected
+    assert result.diagnostics[0].field == "usage.error"
+
+
+@pytest.mark.parametrize("limit", [0, 3, -1, True, None, "4"])
+def test_contradictory_window_cannot_establish_recovery(limit):
+    from antigravity_proxy.agy.parsers import parse_usage
+
+    raw = {"weekly": {"remaining": 4, "limit": limit}, "five_hour": {"remaining": 1}}
+    result = parse_usage(json.dumps(raw))
+    assert result.state == "unknown"
+    assert any(d.field == "weekly.limit" for d in result.diagnostics)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ya29.SYNTHETIC-CANARY",
+        "1//SYNTHETIC-CANARY",
+        "AIzaSYNTHETIC-CANARY",
+        "4/SYNTHETIC-CANARY",
+    ],
+)
+def test_model_path_credential_segments_are_private(token):
+    from antigravity_proxy.agy.parsers import parse_models
+
+    models = parse_models(json.dumps({"models": [{"id": "org/models/" + token}]}))
+    assert models.ids == () and models.diagnostics
+    assert "SYNTHETIC-CANARY" not in models.model_dump_json()
+
+
+@pytest.mark.parametrize(
     ("file", "expected"),
     [
         ("exhausted.json", "exhausted"),

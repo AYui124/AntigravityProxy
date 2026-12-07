@@ -528,6 +528,15 @@ class WorkspaceAcpClient(AcpClient):
         await self._release(terminal_id, self._terminal(session_id, terminal_id))
         return ReleaseTerminalResponse()
 
+    async def release_session(self, session_id: str) -> None:
+        await asyncio.gather(
+            *(
+                self._release(key, terminal)
+                for key, terminal in self._terminals.items()
+                if terminal.owner == session_id
+            )
+        )
+
     async def _shutdown(self) -> None:
         results = await asyncio.gather(
             *(

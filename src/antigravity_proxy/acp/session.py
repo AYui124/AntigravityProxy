@@ -1,7 +1,7 @@
 """A single ACP session and its serialized, cancellable prompt stream."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
 
 from acp import RequestError
@@ -21,6 +21,7 @@ from acp.schema import (
 )
 from pydantic import ValidationError
 
+from antigravity_proxy.acp.client import PromptNotAdmitted
 from antigravity_proxy.acp.events import (
     RuntimeEvent,
     TaskCancelled,
@@ -85,17 +86,20 @@ class AcpSession:
         agent: ClientSideConnection,
         *,
         supports_close: bool = False,
+        on_retire: Callable[[bool], Awaitable[None]] | None = None,
     ):
         self.id = session_id
         self.workspace = workspace
         self._agent = agent
         self._supports_close = supports_close
+        self._on_retire = on_retire
+        self._retiring: asyncio.Task[None] | None = None
         self._turn: _Turn | None = None
         self._failure: str | None = None
 
     @property
     def usable(self) -> bool:
-        return self._failure is None
+        return self._failure is None and self._retiring is None
 
     @property
     def accepting_callbacks(self) -> bool:
@@ -116,8 +120,8 @@ class AcpSession:
         *,
         before_send: PromptAdmission | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
-        if self._failure is not None:
-            raise AcpRuntimeError(self._failure)
+        if not self.usable:
+            raise AcpRuntimeError(self._failure or "session_retired")
         if self._turn is not None:
             raise AcpRuntimeError("session_busy")
         blocks: list[ContentBlock] = (
@@ -143,6 +147,19 @@ class AcpSession:
         if (turn := self._turn) is not None:
             self._request_cancel(turn)
             await wait_for_cleanup(turn.runner)
+
+    async def retire(self) -> None:
+        """End this owner's session after its final turn."""
+        if self._retiring is None:
+            self._retiring = asyncio.create_task(self._retire())
+        await wait_for_cleanup(self._retiring)
+
+    async def _retire(self) -> None:
+        await self.cancel()
+        self._failure = self._failure or "session_retired"
+        if self._on_retire is not None:
+            cleanup, self._on_retire = self._on_retire, None
+            await cleanup(self._supports_close)
 
     @staticmethod
     def _request_cancel(turn: _Turn) -> None:
@@ -234,6 +251,11 @@ class AcpSession:
                 if self._failure not in (None, "invalid_update"):
                     return
                 async with asyncio.timeout(CANCEL_TIMEOUT):
+                    if not turn.dispatched and turn.cancel_requested:
+                        request.cancel()
+                        await asyncio.gather(request, return_exceptions=True)
+                        turn.finish(TaskCancelled())
+                        return
                     if turn.dispatched and turn.question is None:
                         await self._agent.cancel(session_id=self.id)
                     await asyncio.shield(request)
@@ -269,6 +291,7 @@ class AcpSession:
                     with suppress(RequestError, ValidationError, OSError):
                         async with asyncio.timeout(CANCEL_TIMEOUT):
                             await self._agent.close_session(session_id=self.id)
+                            self._supports_close = False
             finally:
                 self._turn = None
 
@@ -277,11 +300,26 @@ class AcpSession:
     ) -> PromptResponse | None:
         if turn.cancel_requested or turn.terminal:
             return None
+        try:
+            return await self._agent.prompt(session_id=self.id, prompt=blocks)
+        except PromptNotAdmitted:
+            return None
+
+    def admit_prompt(self) -> bool:
+        turn = self._turn
+        if (
+            turn is None
+            or turn.terminal
+            or turn.cancel_requested
+            or turn.dispatched
+            or not self.usable
+        ):
+            return False
         if turn.before_send is not None and (denial := turn.before_send()) is not None:
             turn.finish(denial)
-            return None
+            return False
         turn.dispatched = True
-        return await self._agent.prompt(session_id=self.id, prompt=blocks)
+        return True
 
     @staticmethod
     def _complete(turn: _Turn, response: PromptResponse) -> None:

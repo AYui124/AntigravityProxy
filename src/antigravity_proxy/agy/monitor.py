@@ -8,11 +8,12 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import literal_column, select
+from sqlalchemy import delete, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.agy.manager import AgyManager
 from antigravity_proxy.agy.parsers import (
     Diagnostic,
@@ -20,17 +21,20 @@ from antigravity_proxy.agy.parsers import (
     UsageSnapshot,
     parse_models,
     parse_usage,
+    valid_model_id,
 )
 from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.db.models import (
     CliHealthSnapshot,
     CliInstallation,
     CliQuotaSnapshot,
+    SystemSetting,
 )
 from antigravity_proxy.scheduler.service import Scheduler
 
 USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
 PROBE_INTERVAL_SECONDS = 15 * 60
+_ACCOUNT_HOLD = "agy.account_suspension"
 logger = logging.getLogger(__name__)
 
 
@@ -77,11 +81,18 @@ class AgyMonitor:
                 .order_by(literal_column("rowid").desc())
                 .limit(1)
             )
+            hold = await db.get(SystemSetting, _ACCOUNT_HOLD)
         if previous is not None:
             self.snapshot = HealthSnapshot.model_validate(previous.details)
-            await self.scheduler.set_suspended(
-                self.snapshot.account_suspension, owner="account"
-            )
+            if self.snapshot.catalog is not None:
+                self.snapshot.catalog = tuple(
+                    filter(valid_model_id, self.snapshot.catalog)
+                )
+        if hold is not None:
+            self.snapshot.account_suspension = hold.value
+        await self.scheduler.set_suspended(
+            self.snapshot.account_suspension, owner="account"
+        )
         await self.probe()
         self._periodic = asyncio.create_task(self._run())
 
@@ -123,9 +134,15 @@ class AgyMonitor:
                         self.snapshot = prior.model_copy(
                             update={"account_suspension": state.account_suspension}
                         )
-                        await self.scheduler.set_suspended(
-                            state.account_suspension, owner="account"
+                        checkpoint = asyncio.create_task(
+                            self._save_hold(state.account_suspension)
                         )
+                        try:
+                            await self.scheduler.set_suspended(
+                                state.account_suspension, owner="account"
+                            )
+                        finally:
+                            await wait_for_cleanup(checkpoint)
                     await self._models(state)
             except (DomainError, TimeoutError) as exc:
                 self._diagnose(state, exc)
@@ -193,8 +210,23 @@ class AgyMonitor:
         elif not state.models.diagnostics:
             state.catalog = state.models.ids
 
+    async def _save_hold(self, reason: str) -> None:
+        # Queue draining can wait on subprocesses. This private checkpoint
+        # commits independently and is joined even if the probe is cancelled.
+        async with self.sessions.begin() as db:
+            statement = insert(SystemSetting).values(key=_ACCOUNT_HOLD, value=reason)
+            await db.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["key"], set_={"value": reason}
+                )
+            )
+
     async def _save(self, state: HealthSnapshot) -> None:
         async with self.sessions.begin() as db:
+            if state.account_suspension is None:
+                await db.execute(
+                    delete(SystemSetting).where(SystemSetting.key == _ACCOUNT_HOLD)
+                )
             # A managed-network denial can predate the first CLI discovery.
             await db.execute(
                 insert(CliInstallation)

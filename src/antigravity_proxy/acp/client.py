@@ -2,8 +2,9 @@
 
 import asyncio
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from acp import AGENT_METHODS, CLIENT_METHODS, Client, RequestError
 from acp._transport import NdjsonTransport
@@ -55,6 +56,9 @@ class AcpClient(Client):
     async def close(self) -> None:
         """Release any resources owned by this callback client."""
 
+    async def release_session(self, session_id: str) -> None:
+        """Release callback resources owned by a retiring session."""
+
     async def request_permission(
         self,
         session_id: str,
@@ -98,6 +102,39 @@ class AcpClient(Client):
         raise RequestError.method_not_found(f"_{method}")
 
 
+class PromptNotAdmitted(Exception):
+    """The sender acquired its lock and discarded this unsent prompt."""
+
+
+@dataclass
+class _PromptFrame:
+    session_id: str
+    written: bool = False
+
+
+class _AdmittingWriter:
+    """The SDK calls write synchronously under its own MessageSender lock."""
+
+    def __init__(self, writer: asyncio.StreamWriter, admit: Callable[[str], bool]):
+        self.writer = writer
+        self.admit = admit
+        self.frame: ContextVar[_PromptFrame | None] = ContextVar(
+            "prompt_frame", default=None
+        )
+
+    def write(self, data: bytes) -> None:
+        frame = self.frame.get()
+        if frame is not None:
+            if not self.admit(frame.session_id):
+                return
+            frame.written = True
+        self.writer.write(data)
+
+    async def drain(self) -> None:
+        if (frame := self.frame.get()) is None or frame.written:
+            await self.writer.drain()
+
+
 class SessionUpdateTransport(NdjsonTransport):
     """Keep SDK decoding and schemas while routing notifications in wire order."""
 
@@ -108,8 +145,13 @@ class SessionUpdateTransport(NdjsonTransport):
         on_update: Callable[[SessionNotification], None],
         on_invalid_update: Callable[[str], None],
         on_prompt_response: Callable[[str], None],
+        admit_prompt: Callable[[str], bool] = lambda _: True,
     ):
-        super().__init__(reader, MessageSender(writer))
+        self._writer = _AdmittingWriter(writer, admit_prompt)
+        # MessageSender consumes the write/drain interface of StreamWriter.
+        super().__init__(
+            reader, MessageSender(cast(asyncio.StreamWriter, self._writer))
+        )
         self.on_update = on_update
         self.on_invalid_update = on_invalid_update
         self.on_prompt_response = on_prompt_response
@@ -151,7 +193,23 @@ class SessionUpdateTransport(NdjsonTransport):
                 message["error"] = RequestError.invalid_params().to_error_obj()
         method = message.get("method")
         if method == AGENT_METHODS["session_prompt"]:
-            self._prompt_requests[message["id"]] = message["params"]["sessionId"]
+            frame = _PromptFrame(message["params"]["sessionId"])
+            self._prompt_requests[message["id"]] = frame.session_id
+            token = self._writer.frame.set(frame)
+            try:
+                await super().send(message)
+            except asyncio.CancelledError:
+                if frame.written:
+                    raise
+            finally:
+                self._writer.frame.reset(token)
+                if not frame.written:
+                    self._prompt_requests.pop(message["id"], None)
+            if not frame.written:
+                # Raise outside the SDK sender so the connection stays usable.
+                # Its request registry drops this ID without a wire cancel.
+                raise PromptNotAdmitted()
+            return
         elif method == PROTOCOL_METHODS["cancel_request"]:
             self._prompt_requests.pop(message["params"]["requestId"], None)
         await super().send(message)

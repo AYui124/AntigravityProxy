@@ -9,8 +9,8 @@ from api.test_admin_managed_proxy import sign_in
 from fastapi.testclient import TestClient
 
 from antigravity_proxy.acp import process
+from antigravity_proxy.acp.client import SessionUpdateTransport
 from antigravity_proxy.acp.events import TaskCancelled, TaskCompleted, TaskError
-from antigravity_proxy.acp.session import AcpSession
 from antigravity_proxy.agy.manager import AgyManager
 from antigravity_proxy.agy.types import CommandResult
 from antigravity_proxy.db.models import ApiKey, Workspace
@@ -103,8 +103,8 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
         def spec(name, prompt):
             return TaskSpec(name, "key", workspace, "responses", prompt, "gemini")
 
-        # Keep two slots past session/prompt. Park the third inside the real
-        # AcpSession, immediately before Task 5's final SDK send/admission hook.
+        # Keep two slots past session/prompt. Backpressure a preceding NDJSON
+        # frame so that the SDK writer lock blocks the third prompt.
         one, two = [await scheduler.submit(spec(i, "hold")) for i in ("one", "two")]
         for handle in (one, two):
             events = handle.events()
@@ -115,15 +115,34 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
                 events_one = events
             else:
                 events_two = events
-        arrived, release = asyncio.Event(), asyncio.Event()
-        original = AcpSession._send_prompt
+        arrived, release, draining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        acp = scheduler._manager.process
+        transport = acp._service.transport
+        sender = transport._sender
+        drain = sender._writer.drain
 
-        async def pause(self, *args):
-            arrived.set()
-            await release.wait()
-            return await original(self, *args)
+        async def backpressure():
+            if block is asyncio.current_task():
+                draining.set()
+                await release.wait()
+            await drain()
 
-        monkeypatch.setattr(AcpSession, "_send_prompt", pause)
+        block = None
+        monkeypatch.setattr(sender._writer, "drain", backpressure)
+        original = SessionUpdateTransport.send
+
+        async def pause(self, message):
+            nonlocal block
+            if message.get("method") == "session/prompt" and block is None:
+                block = asyncio.create_task(
+                    original(self, {"jsonrpc": "2.0", "method": "test/backpressure"})
+                )
+                await draining.wait()
+                assert sender._lock.locked()
+                arrived.set()
+            return await original(self, message)
+
+        monkeypatch.setattr(SessionUpdateTransport, "send", pause)
         third = await scheduler.submit(spec("three", "unsent"))
         await arrived.wait()
         queued = await scheduler.submit(spec("four", "queued"))
@@ -134,6 +153,7 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
             await asyncio.sleep(0.001)
         release.set()
         await refresh
+        await block
         assert (
             await third.wait() == await queued.wait() == TaskError("insufficient_quota")
         )
@@ -165,6 +185,43 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
             if r["method"] == "session/prompt"
         ] == ["hold", "hold", "tools"]
         assert len([r for r in requests if r["method"] == "session/cancel"]) == 2
+        assert len([r for r in requests if r["method"] == "session/close"]) == 4
+        assert not acp._service.callbacks.sessions and not acp._workspaces
+
+        error = await scheduler.submit(spec("seven", "out-of-order"))
+        assert await error.wait() == TaskError("invalid_update")
+        assert not acp._service.callbacks.sessions and not acp._workspaces
+
+        # The worker exists remotely before the session/new response reaches
+        # create_session. An interrupted owner still has to obtain and close it.
+        created, deliver = asyncio.Event(), asyncio.Event()
+        new_session = type(acp._service.agent).new_session
+
+        async def delayed_response(agent, **kwargs):
+            response = await new_session(agent, **kwargs)
+            created.set()
+            await deliver.wait()
+            return response
+
+        monkeypatch.setattr(type(acp._service.agent), "new_session", delayed_response)
+        allocating = await scheduler.submit(spec("eight", "allocating"))
+        await created.wait()
+        cancelled = asyncio.create_task(allocating.cancel("admin_cancelled"))
+        while allocating._stop is None:
+            await asyncio.sleep(0)
+        deliver.set()
+        await cancelled
+        assert await allocating.wait() == TaskCancelled()
+        assert not acp._service.callbacks.sessions and not acp._workspaces
+        frames = [
+            json.loads(line)
+            for line in (app.state.paths.cli_home / "requests.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        assert sum(r["method"] == "session/new" for r in frames) == sum(
+            r["method"] == "session/close" for r in frames
+        )
 
 
 @pytest.mark.asyncio

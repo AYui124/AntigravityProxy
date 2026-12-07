@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from antigravity_proxy.acp.process import AcpProcessManager
 from antigravity_proxy.acp.session import AcpRuntimeError, AcpSession
 from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.agy.environment import AgyEnvironmentProvider
 from antigravity_proxy.agy.login import LoginSlot
 from antigravity_proxy.agy.manager import AgyManager
@@ -84,7 +85,15 @@ class _AgySessions:
                 self.process = self.build(installation)
             process = self.process
             await process.start()
-        return await process.create_session(cwd, model, effort)
+        # session/new allocates upstream before we receive its ID. Retain
+        # ownership of the bounded RPCs until we can hand off or retire it.
+        allocation = asyncio.create_task(process.create_session(cwd, model, effort))
+        try:
+            return await wait_for_cleanup(allocation)
+        except asyncio.CancelledError:
+            if not allocation.cancelled() and allocation.exception() is None:
+                await allocation.result().retire()
+            raise
 
     async def stop(self) -> None:
         if self.process is not None:
