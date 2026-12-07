@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from acp import AGENT_METHODS, CLIENT_METHODS, Client, RequestError
@@ -19,6 +19,7 @@ from acp.schema import (
 )
 from acp.task import MessageSender
 
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 
 _TYPED_CLIENT_METHODS = frozenset(CLIENT_METHODS.values())
@@ -40,6 +41,7 @@ def parse_session_update(message: dict[str, Any]) -> SessionNotification:
 class AcpClientContext:
     workspace_for: Callable[[str], ResolvedWorkspace | None]
     elicitation: Callable[[str, str], bool]
+    lease: AgyExecutionLease | None = field(default=None, repr=False, compare=False)
 
 
 class AcpClient(Client):

@@ -1056,3 +1056,38 @@ async def test_known_reparented_child_waits_until_exit_after_kill():
         finally:
             exited.set()
             await stop
+
+
+async def test_installer_transport_logs_hide_url_and_reason(tmp_path, caplog):
+    import logging
+
+    import httpx
+
+    from antigravity_proxy.agy.manager import POSIX_INSTALLER, download_installer
+
+    reason = b"secret-response-reason"
+    url_canary = "secret-debug-proxy-url"
+
+    class Transport(httpx.AsyncBaseTransport):
+        async def __aenter__(self):
+            logging.getLogger("httpcore.proxy").debug(url_canary)
+            return self
+
+        async def handle_async_request(self, request):
+            return httpx.Response(502, extensions={"reason_phrase": reason})
+
+        async def __aexit__(self, *args):
+            logging.getLogger("httpcore.connection").debug(url_canary)
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(OSError):
+            await download_installer(
+                POSIX_INSTALLER,
+                tmp_path / "download",
+                proxy=None,
+                transport=Transport(),
+            )
+        logging.getLogger("httpx").info("unrelated traffic retained")
+    assert reason.decode() not in caplog.text
+    assert url_canary not in caplog.text
+    assert "unrelated traffic retained" in caplog.text

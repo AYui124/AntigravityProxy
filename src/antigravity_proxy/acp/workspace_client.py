@@ -4,6 +4,7 @@ import asyncio
 import codecs
 import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from acp import RequestError
@@ -44,6 +46,7 @@ from antigravity_proxy.acp.client import AcpClient, AcpClientContext
 from antigravity_proxy.acp.process import _open_child
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.agy.environment import is_proxy_variable
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
 from antigravity_proxy.security.workspace_policy import MAX_PATH_BYTES, WorkspacePolicy
 from antigravity_proxy.services.resources import ResourceError
 
@@ -127,7 +130,40 @@ def _terminal_arguments(command: str, args: list[str] | None) -> tuple[str, ...]
     return argv
 
 
-def _terminal_environment(variables: list[EnvVariable] | None) -> dict[str, str]:
+def _private_terminal_value(value: str, lease: AgyExecutionLease | None) -> bool:
+    if lease is None or lease.http_proxy_url is None:
+        return False
+    auth = urlsplit(lease.http_proxy_url)
+    pieces = (
+        lease.http_proxy_url,
+        lease.environment.get("ALL_PROXY"),
+        auth.username,
+        auth.password,
+    )
+    # Each component in the trusted URL is quoted exactly once. A literal "%2F"
+    # in the stored password is distinct from a slash in an ordinary override.
+    needles = [unquote(piece).casefold() for piece in pieces if piece]
+    literal_percent = any("%" in needle for needle in needles)
+    while True:
+        folded = value.casefold()
+        if any(needle in folded for needle in needles):
+            return True
+        if "%" not in value:
+            return False
+        if not literal_percent:
+            # Skip repeated escape-of-percent prefixes in deeply nested URL fields.
+            value = re.sub(r"%25(?:25)+(?=[0-9a-fA-F]{2})", "%", value)
+        decoded = unquote(value)
+        if decoded == value:
+            return False
+        value = decoded
+
+
+def _terminal_environment(
+    variables: list[EnvVariable] | None, lease: AgyExecutionLease | None = None
+) -> dict[str, str]:
+    if lease is not None and lease.revoked:
+        raise RequestError.invalid_params()
     if variables is not None and len(variables) > MAX_ENV_VARIABLES:
         raise RequestError.invalid_params()
     # Keep system command discovery without inheriting proxy secrets or CLI state.
@@ -146,6 +182,7 @@ def _terminal_environment(variables: list[EnvVariable] | None) -> dict[str, str]
             or "=" in name
             or not _fits(name, 256)
             or not _fits(value, MAX_ARGUMENT_BYTES)
+            or _private_terminal_value(value, lease)
         ):
             raise RequestError.invalid_params()
         key = name.upper() if sys.platform == "win32" else name
@@ -398,7 +435,7 @@ class WorkspaceAcpClient(AcpClient):
         ):
             raise RequestError.invalid_params()
         argv = _terminal_arguments(command, args)
-        environment = _terminal_environment(env)
+        environment = _terminal_environment(env, self.context.lease)
         limit = MAX_TERMINAL_RETAINED_BYTES
         if output_byte_limit is not None:
             limit = min(output_byte_limit, limit)

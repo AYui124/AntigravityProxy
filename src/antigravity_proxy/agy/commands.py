@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +50,9 @@ if sys.platform == "win32":
     async def spawn_windows_cli(
         *argv: str, **options: Any
     ) -> asyncio.subprocess.Process:
-        from antigravity_proxy.agy.process_registry import cli_image
+        from antigravity_proxy.agy.process_registry import pin_cli_image
 
-        identity = cli_image(Path(argv[0]))
-        with identity.pin_for_spawn() if identity else nullcontext():
+        with pin_cli_image(Path(argv[0])):
             return await asyncio.create_subprocess_exec(*argv, **options)
 
     def attach_cli(pid: int) -> WindowsJob:

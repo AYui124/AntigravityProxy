@@ -90,6 +90,9 @@ class AgyExecutionLease:
     generation: int
     environment: dict[str, str] = field(repr=False)
     http_proxy_url: str | None = field(repr=False)
+    _invalidate: Callable[[int, ProxyErrorCode], None] | None = field(
+        default=None, repr=False
+    )
     _code: ProxyErrorCode | None = field(default=None, init=False, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _children: dict[object, Callable[[], Awaitable[None]]] = field(
@@ -107,6 +110,11 @@ class AgyExecutionLease:
     def check(self) -> None:
         if self._code:
             raise ProxyError(self._code)
+
+    def guard_failed(self, code: ProxyErrorCode) -> None:
+        if self._invalidate is not None:
+            self._invalidate(self.generation, code)
+        self._revoke(code)
 
     def _revoke(self, code: ProxyErrorCode) -> None:
         self._code = self._code or code
@@ -130,6 +138,7 @@ class AgyExecutionLease:
         if self.revoked:
             self.environment.clear()
             self.http_proxy_url = None
+            self._invalidate = None
 
     @asynccontextmanager
     async def child[T](
@@ -156,7 +165,11 @@ class AgyExecutionLease:
                 raise ProxyError(self._code)
             yield child
         finally:
-            await _finish(self._release_child(key))
+            try:
+                await _finish(self._release_child(key))
+            except Exception:
+                self.check()  # teardown owns failed reap; caller owns its original loss
+                raise
 
 
 class AgyNetworkGate(Protocol):
@@ -231,14 +244,34 @@ class ManagedTunnelManager:
             self._generation,
             self._environment.copy(),
             self._environment.get("HTTP_PROXY"),
+            self.fence_generation,
         )
         self._leases.add(lease)
         try:
             yield lease
         finally:
+            originating_loss = lease.loss_code
             lease._revoke("proxy_lost")
-            await _finish(lease._drain())
+            try:
+                await _finish(lease._drain())
+            except Exception:
+                if originating_loss:
+                    raise ProxyError(originating_loss) from None
+                raise
             self._leases.discard(lease)
+
+    def fence_generation(self, generation: int, code: ProxyErrorCode) -> None:
+        """Close sibling admission now. Drain outside the detecting child's stack."""
+        if self._generation != generation or self._snapshot.phase != "ready":
+            return
+        self._fence("degraded", code)
+        self._exit_handler = asyncio.create_task(self._guard_lost(generation, code))
+
+    async def _guard_lost(self, generation: int, code: ProxyErrorCode) -> None:
+        async with self._lock:
+            if self._generation == generation and self._snapshot.phase == "degraded":
+                await self._fail(ProxyError(code), code)
+                self._arm_timer()
 
     def _fence(self, phase: TunnelPhase, code: ProxyErrorCode | None) -> None:
         if self._snapshot.phase in {"ready", "disabled"}:
@@ -697,6 +730,44 @@ class ManagedTunnelManager:
             except Exception as exc:
                 return await self._change_failed("disable", exc)
             return await self._change(candidate, "unchanged", None, abandon=True)
+
+    async def rotate_generation(self, expected: int) -> int:
+        """Replace an immutable program guard only if its source is still current."""
+        return await _finish(self._rotate_generation(expected))
+
+    async def _rotate_generation(self, expected: int) -> int:
+        async with self._lock:
+            self._require_started()
+
+            def current() -> bool:
+                return (
+                    self._generation == expected
+                    and self._snapshot.phase == "ready"
+                    and self._exit is not None
+                    and not self._exit.done()
+                )
+
+            if not current():
+                raise ProxyError("proxy_lost")
+            original, password = self._config, self._password
+            if (
+                await self._transitions.pending() is not None
+                or await self.settings.get() != original
+                or await self._secret(original) != password
+            ):
+                self.fence_generation(expected, "proxy_configuration_error")
+                raise ProxyError("proxy_configuration_error")
+            if not current():
+                raise ProxyError("proxy_lost")
+            await self._activate("retry")
+            if (
+                self._snapshot.phase != "ready"
+                or self._config != original
+                or self._password != password
+                or self._generation != expected + 1
+            ):
+                raise ProxyError(self._snapshot.error_code or "proxy_lost")
+            return self._generation
 
     async def retry(self) -> ManagedProxySnapshot:
         if self._retrying is None or self._retrying.done():

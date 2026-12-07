@@ -66,6 +66,8 @@ for line in sys.stdin:
     method = message.get("method")
     params = message.get("params") or {}
     record(method or "callback/result", params)
+    if (block := HOME / "hold-rpc").exists() and block.read_text() == method:
+        continue
     session = params.get("sessionId")
     if method == "initialize":
         assert params["protocolVersion"] == 1

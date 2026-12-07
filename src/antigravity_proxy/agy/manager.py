@@ -16,7 +16,7 @@ from antigravity_proxy.agy.commands import (
     installer_argv,
     wait_for_cleanup,
 )
-from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+from antigravity_proxy.agy.environment import AgyEnvironmentProvider, IdentityRotation
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.staging import installer_staging
@@ -30,6 +30,9 @@ from antigravity_proxy.agy.types import (
 )
 from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.managed_proxy.manager import AgyExecutionLease, AgyPurpose
+from antigravity_proxy.managed_proxy.probes import private_transport_logs
+from antigravity_proxy.managed_proxy.types import ProxyError
+from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
 from antigravity_proxy.paths import AppPaths, ensure_private_data_dir
 from antigravity_proxy.settings import Settings
 
@@ -56,37 +59,38 @@ async def download_installer(
     if url not in {WINDOWS_INSTALLER, POSIX_INSTALLER}:
         raise ValueError("unknown installer")
     limit = 4 * 1024 * 1024
-    async with (
-        asyncio.timeout(deadline),
-        httpx.AsyncClient(
-            transport=transport,
-            proxy=proxy,
-            trust_env=False,
-            follow_redirects=False,
-            timeout=10,
-            headers={"Accept-Encoding": "identity"},
-        ) as client,
-    ):
-        async with client.stream("GET", url) as response:
-            if (
-                response.status_code != 200
-                or response.headers.get("content-encoding", "identity").lower()
-                != "identity"
-            ):
-                raise OSError("installer download failed")
-            length = response.headers.get("content-length")
-            expected = int(length) if length is not None else None
-            if expected is not None and not 0 < expected <= limit:
-                raise ValueError("installer download limit exceeded")
-            size = 0
-            with destination.open("wb") as stream:
-                async for chunk in response.aiter_raw():
-                    size += len(chunk)
-                    if size > limit:
-                        raise ValueError("installer download limit exceeded")
-                    stream.write(chunk)
-            if not size or (expected is not None and expected != size):
-                raise OSError("incomplete installer")
+    with private_transport_logs():
+        async with (
+            asyncio.timeout(deadline),
+            httpx.AsyncClient(
+                transport=transport,
+                proxy=proxy,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=10,
+                headers={"Accept-Encoding": "identity"},
+            ) as client,
+        ):
+            async with client.stream("GET", url) as response:
+                if (
+                    response.status_code != 200
+                    or response.headers.get("content-encoding", "identity").lower()
+                    != "identity"
+                ):
+                    raise OSError("installer download failed")
+                length = response.headers.get("content-length")
+                expected = int(length) if length is not None else None
+                if expected is not None and not 0 < expected <= limit:
+                    raise ValueError("installer download limit exceeded")
+                size = 0
+                with destination.open("wb") as stream:
+                    async for chunk in response.aiter_raw():
+                        size += len(chunk)
+                        if size > limit:
+                            raise ValueError("installer download limit exceeded")
+                        stream.write(chunk)
+                if not size or (expected is not None and expected != size):
+                    raise OSError("incomplete installer")
 
 
 def _progress(callback: Progress | None, event: str) -> None:
@@ -198,8 +202,35 @@ class AgyManager:
             if (await self._run(command, 300, lease, existing)).returncode:
                 raise DomainError("request_failed", 502)
             _progress(progress, "verifying")
-        finally:
+        except BaseException:
+            # A partially applied installer/update still needs revalidation. Its
+            # failure or cancellation must never turn into a successful continuation.
+            try:
+                await self._finish_change(path, lease)
+            except IdentityRotation:
+                lease.guard_failed("proxy_helper_invalid")
+            raise
+
+        bound = self.locator.provider.registry.guard_identity()
+        if bound is not None and lease.http_proxy_url is not None:
+            try:
+                replaced = VerifiedAgy.capture(path.resolve(strict=True)) != bound
+            except (OSError, RuntimeError, ProxyError):
+                replaced = True
+            if replaced:
+                raise IdentityRotation(verify=path)
+        return await self._verify_change(path, lease, progress)
+
+    async def _verify_change(
+        self, path: Path, lease: AgyExecutionLease, progress: Progress | None
+    ) -> AgyStatus:
+        try:
             installation = await self._finish_change(path, lease)
+        except IdentityRotation as change:
+            # Only verification can continue across this boundary. Neither the
+            # downloaded script nor the update command is replayed.
+            change.verify = path
+            raise
         if installation is None:
             raise DomainError("request_failed", 502)
         _progress(progress, "ready")
@@ -207,7 +238,9 @@ class AgyManager:
 
     async def install(self, progress: Progress | None = None) -> AgyStatus:
         return await self.locator.provider.run(
-            "install", lambda lease: self._install(progress, lease)
+            "install",
+            lambda lease: self._install(progress, lease),
+            verification=lambda path, lease: self._verify_change(path, lease, progress),
         )
 
     async def _install(
@@ -239,7 +272,9 @@ class AgyManager:
 
     async def update(self, progress: Progress | None = None) -> AgyStatus:
         return await self.locator.provider.run(
-            "update", lambda lease: self._update(progress, lease)
+            "update",
+            lambda lease: self._update(progress, lease),
+            verification=lambda path, lease: self._verify_change(path, lease, progress),
         )
 
     async def _update(

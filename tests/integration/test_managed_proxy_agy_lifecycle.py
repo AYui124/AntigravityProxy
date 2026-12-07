@@ -47,7 +47,7 @@ async def lifecycle(tmp_path, monkeypatch):
     from ipaddress import ip_address
 
     guard = WindowsGuard(
-        rig.registry.verified_executable,
+        rig.registry.guard_identity,
         lambda: (1, {1: "TUN", 2: "Ethernet"}),
         rig.registry.descendants_reaped,
         uuid4(),
@@ -422,3 +422,303 @@ async def test_download_failure_removes_proxy_from_public_exception_chain(lifecy
         await rig.agy.install()
     assert caught.value.code == "request_failed"
     assert caught.value.__context__ is None
+
+
+async def test_guard_failure_fences_existing_acp_and_new_install(
+    lifecycle, monkeypatch
+):
+    import sys
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from antigravity_proxy.managed_proxy.types import ProxyError
+
+    rig = lifecycle
+    await rig.enable()
+    installation = (await rig.agy.status()).installation
+    fake = Path(__file__).parents[1] / "fixtures" / "fake_acp_agent.py"
+
+    def open_fixture(argv, *, cwd, env):
+        return process._open_child(
+            (sys.executable, "-I", "-B", str(fake), *argv[1:]),
+            cwd=lambda: nullcontext(cwd),
+            env=env,
+        )
+
+    monkeypatch.setattr(process, "_open_service", open_fixture)
+    acp = process.AcpProcessManager(installation, rig.locator)
+    await acp.start()
+    guard = rig.provider._guard()
+
+    async def broken(path):
+        raise ProxyError("proxy_route_failed")
+
+    monkeypatch.setattr(guard, "install", broken)
+    try:
+        with pytest.raises(DomainError, match="proxy_route_failed"):
+            await rig.agy.status()
+        with pytest.raises(DomainError, match="proxy_route_failed"):
+            await rig.agy.install()
+        assert all(kind != "http" for kind, value in rig.calls)
+        await rig.phase("suspended")
+        assert acp.last_exit.reason == "proxy_route_failed"
+        assert rig.registry.descendants_reaped()
+    finally:
+        await acp.stop()
+
+
+async def test_native_reap_error_preserves_originating_dns_code(lifecycle):
+    from antigravity_proxy.agy.process_registry import reap_owned
+
+    rig = lifecycle
+    await rig.enable()
+    ran = asyncio.Event()
+    fault = True
+    runner = rig.locator.runner
+
+    async def fail_reap():
+        if fault:
+            raise OSError("fixture cleanup private")
+
+    async def hold(argv, **kwargs):
+        if argv[1:] != ("models",):
+            return await runner(argv, **kwargs)
+        ran.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await reap_owned(fail_reap)
+
+    rig.locator.runner = hold
+    work = asyncio.create_task(rig.agy.list_models())
+    try:
+        async with asyncio.timeout(6):
+            await ran.wait()
+            rig.platform.faults["dns"] = "proxy_dns_failed"
+            await rig.clock.tick()
+            with pytest.raises(DomainError) as caught:
+                await work
+            assert caught.value.code == "proxy_dns_failed"
+            await rig.phase("error")
+            assert not rig.registry.descendants_reaped()
+            assert all(action != "remove" for action, rows in rig.rules)
+    finally:
+        fault = False
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("failed", [("--version",), ("acp", "--help")])
+async def test_bad_discovery_candidate_hands_off_to_valid_candidate(
+    lifecycle, tmp_path, failed
+):
+    rig = lifecycle
+    await rig.enable()
+    bad = tmp_path / "bad" / "agy.exe"
+    bad.parent.mkdir()
+    bad.write_bytes(b"invalid")
+    bad.chmod(0o700)
+    previous = rig.locator.runner
+    observations = []
+
+    async def run(argv, **kwargs):
+        observations.append((argv[0], argv[1:]))
+        if argv[0] == str(bad) and argv[1:] == failed:
+            return CommandResult(1, "failed private output")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = run
+    found = await rig.locator.discover(bad)
+    assert found.executable == rig.locator.managed_executable
+    assert observations.count((str(bad), failed)) == 1
+    assert rig.registry.verified_executable().path == found.executable
+    assert [action for action, _ in rig.rules].count("remove") == 1
+    assert rig.generations[-1][1] > rig.generations[0][1]
+
+
+async def test_successful_update_hands_off_verification_without_replay(lifecycle):
+    rig = lifecycle
+    await rig.enable()
+    previous = rig.locator.runner
+    observed = []
+    path = rig.locator.managed_executable
+
+    async def update(argv, **kwargs):
+        args = argv[1:]
+        observed.append((args, rig.generations[-1][1]))
+        if args == ("update",):
+            path.write_bytes(b"replacement image version two")
+        if args == ("--version",) and path.read_bytes().startswith(b"replacement"):
+            return CommandResult(0, "2.0.0")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = update
+    status = await rig.agy.update()
+    assert status.installation.version == "2.0.0"
+    changed = [gen for args, gen in observed if args == ("update",)]
+    assert len(changed) == 1 and observed[-1][1] > changed[0]
+    assert rig.registry.verified_executable() == status.installation.identity
+
+
+async def test_concurrent_candidate_rotations_admit_only_one_continuation(
+    lifecycle, tmp_path
+):
+    rig = lifecycle
+    await rig.enable()
+    bad = tmp_path / "bad" / "agy.exe"
+    bad.parent.mkdir()
+    bad.write_bytes(b"invalid")
+    bad.chmod(0o700)
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+    previous = rig.locator.runner
+
+    async def run(argv, **kwargs):
+        nonlocal attempts
+        if argv[0] == str(bad):
+            attempts += 1
+            if attempts == 2:
+                entered.set()
+            await release.wait()
+            return CommandResult(1, "")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = run
+    async with asyncio.timeout(6):
+        tasks = [asyncio.create_task(rig.locator.discover(bad)) for _ in range(2)]
+        await entered.wait()
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert (
+        sum(
+            getattr(result, "executable", None) == rig.locator.managed_executable
+            for result in results
+        )
+        == 1
+    )
+    assert sum(getattr(result, "code", None) == "proxy_lost" for result in results) == 1
+    assert attempts == 2
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "other_generation", "config"])
+async def test_interrupted_update_handoff_cannot_continue(
+    lifecycle, monkeypatch, interruption
+):
+    rig = lifecycle
+    await rig.enable()
+    path = rig.locator.managed_executable
+    previous = rig.locator.runner
+    calls = []
+
+    async def run(argv, **kwargs):
+        calls.append(argv[1:])
+        if argv[1:] == ("update",):
+            path.write_bytes(b"replaced once")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = run
+    entered, release = asyncio.Event(), asyncio.Event()
+    rotate = rig.manager.rotate_generation
+
+    async def hold(generation):
+        entered.set()
+        await release.wait()
+        return await rotate(generation)
+
+    monkeypatch.setattr(rig.manager, "rotate_generation", hold)
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(rig.agy.update())
+        await entered.wait()
+        if interruption == "cancel":
+            task.cancel()
+        elif interruption == "other_generation":
+            await rig.manager.disable()
+            await rig.enable()
+        else:
+            await rig.settings.update({"upstream_port": 1081})
+        release.set()
+        with pytest.raises((DomainError, asyncio.CancelledError)):
+            await task
+    assert calls == [("--version",), ("acp", "--help"), ("update",)]
+    if interruption == "cancel":
+        await rig.phase("suspended")  # an abandoned transition must not strand ready
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native suspended-spawn image pin")
+async def test_native_pin_failure_fences_before_new_install(lifecycle, monkeypatch):
+    from contextlib import contextmanager
+
+    from antigravity_proxy.agy.commands import run_process
+    from antigravity_proxy.managed_proxy.types import ProxyError
+    from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
+
+    rig = lifecycle
+    await rig.enable()
+    previous = rig.locator.runner
+
+    async def run(argv, **kwargs):
+        if argv[1:] == ("models",):
+            return await run_process(argv, **kwargs)
+        return await previous(argv, **kwargs)
+
+    @contextmanager
+    def failed_pin(self):
+        raise ProxyError("proxy_helper_invalid")
+        yield
+
+    rig.locator.runner = run
+    monkeypatch.setattr(VerifiedAgy, "pin_for_spawn", failed_pin)
+    with pytest.raises(DomainError, match="proxy_helper_invalid"):
+        await rig.agy.list_models()
+    with pytest.raises(DomainError, match="proxy_helper_invalid"):
+        await rig.agy.install()
+    assert all(kind != "http" for kind, value in rig.calls)
+
+
+async def test_cancel_during_owned_rotation_finishes_native_restore_without_replaying(
+    lifecycle,
+):
+    rig = lifecycle
+    await rig.enable()
+    path = rig.locator.managed_executable
+    calls = []
+    previous = rig.locator.runner
+
+    async def update(argv, **kwargs):
+        calls.append(argv[1:])
+        if argv[1:] == ("update",):
+            path.write_bytes(b"new controlled image")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = update
+    rig.platform.preflight_started.clear()
+    rig.platform.preflight_release.clear()
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(rig.agy.update())
+        try:
+            await rig.platform.preflight_started.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            rig.platform.preflight_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert (await rig.manager.status()).phase == "ready"
+    assert calls == [("--version",), ("acp", "--help"), ("update",)]
+
+
+async def test_cancelled_provisional_discovery_retires_its_guard(lifecycle):
+    rig = lifecycle
+    await rig.enable()
+    rig.block = ("--version",)
+    work = asyncio.create_task(rig.agy.status())
+    async with asyncio.timeout(7):
+        await rig.entered.wait()
+        assert rig.registry.verified_executable() is None
+        assert rig.registry.guard_identity() is not None
+        work.cancel()
+        rig.reaped.set()
+        await asyncio.gather(work, return_exceptions=True)
+        await rig.phase("suspended")
+        assert rig.registry.guard_identity() is None
+        assert [action for action, rows in rig.rules][-1] == "remove"

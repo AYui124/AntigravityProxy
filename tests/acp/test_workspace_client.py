@@ -732,3 +732,98 @@ async def test_agent_terminal_rejects_forwarded_proxy_credentials(
             "test", sys.executable, env=[EnvVariable(name=key, value="managed-secret")]
         )
     assert "managed-secret" not in repr(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [
+        "redirect=http://UsEr%2fname:p%40ss%2fword@192.0.2.44:1080",
+        "opaque-p@ss/word-suffix",
+        "opaque-uSeR%252fname-suffix",
+    ],
+)
+async def test_terminal_override_cannot_forward_managed_value(workspace, value):
+    from acp.schema import EnvVariable
+
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+    from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+
+    http = "http://user%2Fname:p%40ss%2Fword@192.0.2.44:1080"
+    lease = AgyExecutionLease(10, {"HTTP_PROXY": http}, http)
+    context = AcpClientContext(
+        lambda session: workspace, lambda session, text: False, lease=lease
+    )
+    client = WorkspaceAcpClient(context)
+    try:
+        assert value not in repr(context) and http not in repr(context)
+        with pytest.raises(RequestError) as caught:
+            await client.create_terminal(
+                "test",
+                sys.executable,
+                ["-V"],
+                env=[EnvVariable(name="EXTRA", value=value)],
+            )
+        assert value not in repr(caught.value)
+        terminal = await client.create_terminal(
+            "test",
+            sys.executable,
+            ["-V"],
+            env=[EnvVariable(name="EXTRA", value="ordinary")],
+        )
+        await client.release_terminal("test", terminal.terminal_id)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_service_supplies_live_credentials_to_actual_workspace_client(
+    runtime, tmp_path
+):
+    import sys
+
+    from acp import RequestError
+    from acp.schema import EnvVariable
+    from managed_proxy.fakes import Rig, config
+
+    from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+
+    clients = []
+
+    def client_factory(context):
+        client = WorkspaceAcpClient(context)
+        clients.append(client)
+        return client
+
+    manager = runtime.manager(client_factory=client_factory)
+    locator = manager._locator
+    locator.windows = False
+    rig = Rig(locator.repository.sessions, tmp_path)
+    locator.provider = AgyEnvironmentProvider(rig.manager)
+    rig.manager.register(locator.provider.registry)
+    await rig.manager.start()
+    try:
+        await rig.manager.apply(config(username="user/name"), "literal%2Fsecret", True)
+        await manager.start()
+        session = await manager.create_session(runtime.workspace)
+        stream = session.prompt("hold")
+        assert (await anext(stream)).kind == "started"
+        assert (await anext(stream)).text == "ready"
+        with pytest.raises(RequestError):
+            await clients[0].create_terminal(
+                session.id,
+                sys.executable,
+                ["-V"],
+                env=[EnvVariable(name="CUSTOM", value="prefix-literal%252fsecret")],
+            )
+        allowed = await clients[0].create_terminal(
+            session.id,
+            sys.executable,
+            ["-V"],
+            env=[EnvVariable(name="CUSTOM", value="literal/secret")],
+        )
+        await clients[0].release_terminal(session.id, allowed.terminal_id)
+    finally:
+        await manager.stop()
+        await rig.manager.close()

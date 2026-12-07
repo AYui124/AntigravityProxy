@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import stat
@@ -10,6 +11,7 @@ from antigravity_proxy.agy.commands import run_process
 from antigravity_proxy.agy.environment import (
     AgyEnvironmentProvider,
     DisabledNetworkGate,
+    IdentityRotation,
 )
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.types import AgyInstallation, ProcessRunner
@@ -141,40 +143,65 @@ class AgyLocator:
     async def _probe(
         self, executable: Path, entrypoint: Path, lease: AgyExecutionLease
     ) -> AgyInstallation | None:
-        identity = (
-            VerifiedAgy.capture(executable)
-            if self.windows and lease.http_proxy_url
-            else None
-        )
+        if self.provider.candidate_excluded(executable):
+            return None
+        identity = None
+        if self.windows and lease.http_proxy_url:
+            if executable.name.casefold() != "agy.exe":
+                return None
+            identity = VerifiedAgy.capture(executable)
+        try:
+            installation = await self._check_candidate(
+                executable, entrypoint, lease, identity
+            )
+        except (OSError, ValueError):
+            installation = None
+        except (Exception, asyncio.CancelledError):
+            if (
+                identity is not None
+                and self.provider.registry.verified_executable() is None
+                and self.provider.registry.guard_identity() == identity
+            ):
+                # A candidate whose verifier was interrupted cannot remain published
+                # for the next caller. Genuine integrity failures keep their own code.
+                lease.guard_failed(lease.loss_code or "proxy_lost")
+            raise
+        if identity is not None:
+            if installation is None:
+                raise IdentityRotation(rejected=executable)
+            self.provider.registry.accept_candidate(lease, identity)
+        return installation
+
+    async def _check_candidate(
+        self,
+        executable: Path,
+        entrypoint: Path,
+        lease: AgyExecutionLease,
+        identity: VerifiedAgy | None,
+    ) -> AgyInstallation | None:
         env = self.environment() | lease.environment
         await self.provider.guard_launch(
-            lease, executable, identity, windows=self.windows
+            lease, executable, identity, windows=self.windows, candidate=True
         )
-        try:
-            version = await self.runner(
-                (str(executable), "--version"),
-                env=env,
-                cwd=self.paths.cli_home,
-                timeout=5,
+        version = await self.runner(
+            (str(executable), "--version"), env=env, cwd=self.paths.cli_home, timeout=5
+        )
+        match = _VERSION.fullmatch(version.stdout.strip())
+        if version.returncode or not match:
+            return None
+        await self.provider.guard_launch(
+            lease, executable, identity, windows=self.windows, candidate=True
+        )
+        help_text = await self.runner(
+            (str(executable), "acp", "--help"),
+            env=env,
+            cwd=self.paths.cli_home,
+            timeout=5,
+        )
+        if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
+            return AgyInstallation(
+                executable, match[1], entrypoint.absolute(), identity
             )
-            match = _VERSION.fullmatch(version.stdout.strip())
-            if version.returncode or not match:
-                return None
-            await self.provider.guard_launch(
-                lease, executable, identity, windows=self.windows
-            )
-            help_text = await self.runner(
-                (str(executable), "acp", "--help"),
-                env=env,
-                cwd=self.paths.cli_home,
-                timeout=5,
-            )
-            if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
-                return AgyInstallation(
-                    executable, match[1], entrypoint.absolute(), identity
-                )
-        except (OSError, ValueError):
-            pass
         return None
 
     async def discover(

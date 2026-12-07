@@ -288,3 +288,45 @@ async def test_generation_loss_fails_active_session_and_does_not_restart(
     finally:
         await manager.stop()
         await rig.manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/new", "session/load", "session/resume"])
+async def test_pending_rpc_preserves_originating_loss(runtime, tmp_path, method):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.acp.session import AcpRuntimeError
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+
+    manager = runtime.manager()
+    locator = manager._locator
+    rig = Rig(locator.repository.sessions, tmp_path)
+    locator.provider = AgyEnvironmentProvider(rig.manager)
+    locator.windows = False  # fixture uses Python as a stand-in for the CLI
+    rig.manager.register(locator.provider.registry)
+    await rig.manager.start()
+    await rig.enable()
+    runtime.home.mkdir(parents=True, exist_ok=True)
+    (runtime.home / "hold-rpc").write_text(method)
+    if method == "session/load":
+        (runtime.home / "load-only").touch()
+    try:
+        async with asyncio.timeout(8):
+            await manager.start()
+            work = asyncio.create_task(
+                manager.create_session(runtime.workspace)
+                if method == "session/new"
+                else manager.resume_session("existing", cwd=runtime.workspace)
+            )
+            while not any(
+                entry["method"] == method for entry in requests(runtime.home)
+            ):
+                await asyncio.sleep(0.01)
+            rig.platform.faults["dns"] = "proxy_dns_failed"
+            await rig.clock.tick()
+            with pytest.raises(AcpRuntimeError) as caught:
+                await work
+            assert caught.value.code == "proxy_dns_failed"
+    finally:
+        await manager.stop()
+        await rig.manager.close()

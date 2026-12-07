@@ -349,6 +349,11 @@ class _Service:
     capabilities: AgentCapabilities
     callbacks: _SessionCallbacks
     transport: SessionUpdateTransport
+    lease: AgyExecutionLease
+
+    def check_lease(self) -> None:
+        if self.lease.loss_code:
+            raise AcpRuntimeError(self.lease.loss_code)
 
     @property
     def supports_close(self) -> bool:
@@ -419,6 +424,7 @@ class AcpProcessManager:
                 self._service is not None
                 and not self._service.transport.disconnected.is_set()
             ):
+                self._service.check_lease()
                 return self._service
             self._changed.clear()
             await self._changed.wait()
@@ -491,7 +497,9 @@ class AcpProcessManager:
                     callbacks.prompt_response,
                 )
                 client = self._client_factory(
-                    AcpClientContext(callbacks.workspace_for, callbacks.elicitation)
+                    AcpClientContext(
+                        callbacks.workspace_for, callbacks.elicitation, lease
+                    )
                 )
                 agent = None
                 try:
@@ -533,6 +541,7 @@ class AcpProcessManager:
                         initialized.agent_capabilities or AgentCapabilities(),
                         callbacks,
                         transport,
+                        lease,
                     )
                     self._changed.set()
                     returncode = await self._wait_for_loss(child, transport)
@@ -585,7 +594,20 @@ class AcpProcessManager:
         effort: str | None = None,
     ) -> AcpSession:
         service = await self._ready_service()
+        try:
+            return await self._create_session(service, cwd, model, effort)
+        finally:
+            service.check_lease()
+
+    async def _create_session(
+        self,
+        service: _Service,
+        cwd: ResolvedWorkspace,
+        model: str | None,
+        effort: str | None,
+    ) -> AcpSession:
         path = await self._path(cwd)
+        service.check_lease()
         response = await self._rpc(
             service.agent.new_session(cwd=path, mcp_servers=[]), "session_create_failed"
         )
@@ -609,7 +631,7 @@ class AcpProcessManager:
                 )
             return self._register(service, session_id, cwd)
         except BaseException:
-            if service.supports_close:
+            if service.supports_close and not service.lease.revoked:
                 closing = asyncio.create_task(
                     self._rpc(
                         service.agent.close_session(session_id=session_id),
@@ -629,7 +651,16 @@ class AcpProcessManager:
         if workspace is None or (cwd is not None and workspace != cwd):
             raise AcpRuntimeError("session_workspace_required")
         service = await self._ready_service()
+        try:
+            return await self._resume_session(service, id, workspace)
+        finally:
+            service.check_lease()
+
+    async def _resume_session(
+        self, service: _Service, id: str, workspace: ResolvedWorkspace
+    ) -> AcpSession:
         path = await self._path(workspace)
+        service.check_lease()
         if (session := service.callbacks.sessions.get(id)) is not None:
             if session.usable:
                 return session
@@ -664,6 +695,7 @@ class AcpProcessManager:
     def _register(
         self, service: _Service, session_id: str, cwd: ResolvedWorkspace
     ) -> AcpSession:
+        service.check_lease()
         if self._service is not service or service.transport.disconnected.is_set():
             raise AcpRuntimeError("service_lost")
         session = AcpSession(
@@ -688,6 +720,7 @@ class AcpProcessManager:
         category: str,
         value: str,
     ) -> ConfigOptions:
+        service.check_lease()
         keys = {"model"} if category == "model" else {"effort", "thought_level"}
         code = "model_unavailable" if category == "model" else "effort_unavailable"
         candidates = [

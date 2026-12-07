@@ -195,7 +195,12 @@ class AgyLoginSession:
 
     async def _run(self) -> str:
         try:
-            return await self._slot.manager.locator.provider.run("login", self._login)
+            async with asyncio.timeout(self._slot.timeout):
+                return await self._slot.manager.locator.provider.run(
+                    "login", self._login
+                )
+        except TimeoutError:
+            return "timed_out"
         except DomainError as exc:
             return exc.code if exc.code.startswith("proxy_") else "failed"
         except Exception:
@@ -204,26 +209,23 @@ class AgyLoginSession:
     async def _login(self, lease: AgyExecutionLease) -> str:
         manager = self._slot.manager
         try:
-            async with asyncio.timeout(self._slot.timeout):
-                installation = (await manager._status(lease)).installation
-                if installation is None:
-                    return "unavailable"
-                argv = (str(installation.executable), "acp", "--login")
-                await manager.locator.provider.guard_launch(
-                    lease,
-                    installation.executable,
-                    installation.identity,
-                    windows=manager.locator.windows,
-                )
-                async with self._slot.opener(
-                    argv,
-                    env=manager.locator.environment() | lease.environment,
-                    cwd=manager.locator.paths.cli_home,
-                ) as terminal:
-                    self._terminal = terminal
-                    await self._interact(terminal)
-                return "completed" if terminal.returncode == 0 else "failed"
-        except TimeoutError:
-            return "timed_out"
+            installation = (await manager._status(lease)).installation
+            if installation is None:
+                return "unavailable"
+            argv = (str(installation.executable), "acp", "--login")
+            await manager.locator.provider.guard_launch(
+                lease,
+                installation.executable,
+                installation.identity,
+                windows=manager.locator.windows,
+            )
+            async with self._slot.opener(
+                argv,
+                env=manager.locator.environment() | lease.environment,
+                cwd=manager.locator.paths.cli_home,
+            ) as terminal:
+                self._terminal = terminal
+                await self._interact(terminal)
+            return "completed" if terminal.returncode == 0 else "failed"
         except _OutputLimit:
             return "output_limit"
