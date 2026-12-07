@@ -101,8 +101,8 @@ class SingBoxCompiler:
             "dns_mode": "hijack",
             "route_exclude_address": [*_management_bypass(), *pins],
         }
-        if platform == "linux":
-            tun["auto_redirect"] = True
+        # Linux auto_redirect uses nftables marks. Ordinary unmarked route
+        # lookups must expose the actual TUN path to the unprivileged supervisor.
         url = urlsplit(config.remote_dns_url)
         # The pinned DoH transport accepts a URL path but no RawQuery option.
         if url.query:

@@ -1,0 +1,602 @@
+"""Read-only Linux namespace inspection and lifecycle of the pinned sing-box child."""
+
+import asyncio
+import hashlib
+import json
+import os
+import platform
+import re
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass
+from ipaddress import ip_address
+from pathlib import Path
+from tempfile import mkstemp
+from typing import Literal, Protocol
+
+from antigravity_proxy.managed_proxy.assets import AssetManifest, AssetVerifier
+from antigravity_proxy.managed_proxy.platforms.base import IPAddress, TunnelProcess
+from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
+from antigravity_proxy.managed_proxy.types import (
+    TUN_IPV4,
+    TUN_IPV6,
+    ProxyError,
+    ProxyErrorCode,
+)
+
+_DNS = ip_address("8.8.8.8")
+_RESOLV_CONF = Path("/etc/resolv.conf")
+_TERM_SECONDS = 3.0
+_POLL = 0.05
+_NET_ADMIN = 1 << 12
+
+
+@contextmanager
+def _native_error(code: ProxyErrorCode) -> Iterator[None]:
+    try:
+        yield
+    except (TimeoutError, ProxyError):
+        raise
+    except Exception:
+        raise ProxyError(code) from None
+
+
+def check_privileges(
+    mode: int, device: tuple[int, int], status: str, caps: bytes, uid: int
+) -> None:
+    if not stat.S_ISCHR(mode) or device != (10, 200):
+        raise ProxyError("proxy_tun_failed")
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    try:
+        bounded = int(fields["CapBnd"], 16) & _NET_ADMIN
+        ambient = int(fields["CapAmb"], 16) & _NET_ADMIN
+        # Root's capabilities are recomputed at exec. Non-root can gain the
+        # capability only via the ambient set or an effective file capability.
+        if bounded and (uid == 0 or ambient):
+            return
+        if bounded and int(fields["NoNewPrivs"]) == 0 and len(caps) in (20, 24):
+            magic, permitted = struct.unpack_from("<II", caps)
+            if (magic, len(caps)) in ((0x02000001, 20), (0x03000001, 24)):
+                if permitted & _NET_ADMIN:
+                    return
+    except (ValueError, KeyError):
+        pass
+    raise ProxyError("proxy_privilege_required")
+
+
+def _netlink():
+    from pyroute2 import IPRoute  # type: ignore[import-untyped,import-not-found]
+
+    return IPRoute()
+
+
+def _transport_route(ipr, address: IPAddress, protocol: int, port: int):
+    from pyroute2.netlink import NLM_F_REQUEST  # type: ignore[import-not-found]
+    from pyroute2.netlink.rtnl import RTM_GETROUTE  # type: ignore[import-not-found]
+    from pyroute2.netlink.rtnl.rtmsg import rtmsg  # type: ignore[import-not-found]
+
+    class FlowRoute(rtmsg):
+        # Linux uapi/rtnetlink.h RTA 24..29. The pinned pyroute2 map ends
+        # at RTA_EXPIRES (23); plain route("get") drops protocol/port attrs.
+        nla_map = rtmsg.nla_map[:24] + (
+            ("RTA_PAD", "none"),
+            ("RTA_UID", "uint32"),
+            ("RTA_TTL_PROPAGATE", "uint8"),
+            ("RTA_IP_PROTO", "uint8"),
+            ("RTA_SPORT", "be16"),
+            ("RTA_DPORT", "be16"),
+        )
+
+    request = FlowRoute()
+    # pyroute2 caches compiled NLA maps on the class; rtmsg may already
+    # have compiled its shorter map during an earlier route dump.
+    request.compile_nla_table()
+    request["family"] = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    request["dst_len"] = address.max_prefixlen
+    request["attrs"] = [
+        ("RTA_DST", str(address)),
+        ("RTA_IP_PROTO", protocol),
+        ("RTA_DPORT", port),
+    ]
+    return tuple(ipr.nlm_request(request, RTM_GETROUTE, NLM_F_REQUEST))
+
+
+class LinuxKernel:
+    def nameservers(self) -> tuple[IPAddress, ...]:
+        addresses = []
+        try:
+            for line in _RESOLV_CONF.read_text().splitlines():
+                fields = line.partition("#")[0].partition(";")[0].split()
+                if fields[:1] == ["nameserver"]:
+                    if len(fields) != 2:
+                        raise ValueError
+                    addresses.append(ip_address(fields[1]))
+        except (OSError, ValueError):
+            raise ProxyError("proxy_dns_failed") from None
+        if not addresses:
+            # glibc defaults to the local machine when there are no entries.
+            raise ProxyError("proxy_dns_failed")
+        return tuple(addresses)
+
+    def verify(self, helper: Path) -> str:
+        if sys.platform != "linux" or not helper.is_absolute():
+            raise ProxyError("proxy_helper_invalid")
+        asset = AssetManifest.load().select("sing-box", "linux", platform.machine())
+        AssetVerifier.verify(helper, asset)
+        try:
+            fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+            finally:
+                os.close(fd)
+        except PermissionError:
+            raise ProxyError("proxy_privilege_required") from None
+        except OSError:
+            raise ProxyError("proxy_tun_failed") from None
+        try:
+            status = Path("/proc/self/status").read_text()
+            caps = b""
+            with suppress(OSError):
+                caps = os.getxattr(helper, "security.capability", follow_symlinks=False)
+            check_privileges(
+                info.st_mode,
+                (os.major(info.st_rdev), os.minor(info.st_rdev)),
+                status,
+                caps,
+                os.geteuid(),
+            )
+        except OSError:
+            raise ProxyError("proxy_privilege_required") from None
+        return asset.version
+
+    def namespace(self) -> str:
+        info = Path("/proc/self/ns/net").stat()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}:{info.st_dev}:{info.st_ino}"
+
+    def tunnel(self) -> int | None:
+        with _netlink() as ipr:
+            interfaces: list[set[int]] = []
+            for address in (TUN_IPV4, TUN_IPV6):
+                interfaces.append(
+                    {
+                        row["index"]
+                        for row in ipr.get_addr()
+                        if row.get_attr("IFA_ADDRESS") == str(address.ip)
+                        and row["prefixlen"] == address.network.prefixlen
+                    }
+                )
+            indices = interfaces[0] & interfaces[1]
+            if len(indices) == 1:
+                index = indices.pop()
+                for link in ipr.get_links(index):
+                    info = link.get_attr("IFLA_LINKINFO")
+                    if (
+                        link["flags"] & 1
+                        and info
+                        and info.get_attr("IFLA_INFO_KIND") == "tun"
+                    ):
+                        return index
+        return None
+
+    def route(
+        self, address: IPAddress, *, protocol: int | None = None, port: int = 0
+    ) -> int | None:
+        with _netlink() as ipr:
+            if protocol is None:
+                rows = tuple(ipr.route("get", dst=str(address)))
+            else:
+                rows = _transport_route(ipr, address, protocol, port)
+            if len(rows) == 1 and rows[0]["type"] in (1, 2):  # unicast or local
+                index = rows[0].get_attr("RTA_OIF")
+                if isinstance(index, int) and index > 0:
+                    return index
+        return None
+
+    def fingerprint(self, *, require_unused: bool = False) -> str:
+        # Store a digest of forwarding state. Volatile cache counters, request
+        # headers and expiration timers change even in a quiescent namespace.
+        records = []
+        with _netlink() as ipr:
+            for family in (socket.AF_INET, socket.AF_INET6):
+                for kind, dump in (("route", ipr.get_routes), ("rule", ipr.get_rules)):
+                    for row in dump(family=family):
+                        attrs = [
+                            (k, v)
+                            for k, v in row["attrs"]
+                            if k not in ("RTA_CACHEINFO", "RTA_EXPIRES", "RTA_STATS")
+                        ]
+                        fixed = {
+                            k: v
+                            for k, v in row.items()
+                            if k not in ("attrs", "header", "event")
+                        }
+                        if require_unused:
+                            fields = dict(attrs)
+                            if 9000 <= fields.get(
+                                "FRA_PRIORITY", -1
+                            ) <= 9010 or 2022 in (
+                                fields.get("RTA_TABLE"),
+                                fields.get("FRA_TABLE"),
+                                fixed.get("table"),
+                            ):
+                                # The pinned helper tears down this rule priority
+                                # range and owns routing table 2022 on Linux.
+                                raise ProxyError("proxy_route_failed")
+                        records.append(
+                            json.dumps(
+                                [kind, fixed, attrs],
+                                sort_keys=True,
+                                default=str,
+                            )
+                        )
+        return hashlib.sha256(json.dumps(sorted(records)).encode()).hexdigest()
+
+
+async def _lookup(hostname: str) -> tuple[IPAddress, ...]:
+    import dns.asyncresolver  # type: ignore[import-not-found]
+    import dns.exception  # type: ignore[import-not-found]
+    import dns.resolver  # type: ignore[import-not-found]
+
+    resolver = dns.asyncresolver.Resolver(configure=False)
+    resolver.nameservers = [str(_DNS)]
+    addresses: list[IPAddress] = []
+    try:
+        for kind in ("A", "AAAA"):
+            result = await resolver.resolve(
+                hostname,
+                kind,
+                tcp=True,
+                search=False,
+                raise_on_no_answer=False,
+            )
+            addresses.extend(ip_address(record.to_text()) for record in result)
+    except dns.exception.Timeout:
+        raise TimeoutError from None
+    except (dns.exception.DNSException, ValueError, OSError):
+        raise ProxyError("proxy_dns_failed") from None
+    if not addresses:
+        raise ProxyError("proxy_dns_failed")
+    return tuple(addresses)
+
+
+class ChildGroup(Protocol):
+    def status(self) -> int | None: ...
+    def group_alive(self) -> bool: ...
+    def signal_group(self, force: bool) -> None: ...
+    def reap(self) -> int: ...
+
+
+class _Child:
+    def __init__(self, child: subprocess.Popen[bytes]):
+        self.child = child
+
+    def status(self) -> int | None:
+        if self.child.returncode is not None:
+            return self.child.returncode
+        if sys.platform != "linux":
+            raise ProxyError("proxy_tun_failed")
+        # WNOWAIT preserves the PID/PGID until the final group signal, even
+        # when the leader exits before its descendants.
+        info = os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is None:
+            return None
+        return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+    def signal_group(self, force: bool) -> None:
+        if sys.platform == "linux" and self.child.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(self.child.pid, signal.SIGKILL if force else signal.SIGTERM)
+
+    def group_alive(self) -> bool:
+        if sys.platform == "linux":
+            from antigravity_proxy.agy.commands import _group_has_live_members
+
+            return _group_has_live_members(self.child.pid)
+        raise ProxyError("proxy_tun_failed")
+
+    def reap(self) -> int:
+        return self.child.wait(timeout=1)
+
+
+def _launch(helper: Path, config: Path) -> ChildGroup:
+    child = subprocess.Popen(
+        [str(helper), "run", "-c", str(config)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        shell=False,
+        env={},
+    )
+    return _Child(child)
+
+
+async def _spawn(helper: Path, config: Path) -> ChildGroup:
+    return await asyncio.to_thread(_launch, helper, config)
+
+
+@dataclass(frozen=True)
+class _Record:
+    namespace: str
+    fingerprint: str
+    active: bool
+
+
+class _Journal:
+    """The SQLite ownership flag survives this journal's final clean checkpoint."""
+
+    def __init__(self, directory: Path):
+        self.files = PrivateRuntimeFiles(directory)
+        self.path = directory / "namespace.json"
+
+    def read(self) -> _Record | None:
+        with self.files._lease():
+            try:
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                fd = os.open(self.path, flags)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 1024:
+                    raise ValueError("invalid namespace record")
+                data = _Record(**json.load(stream))
+            if (
+                not isinstance(data.namespace, str)
+                or not re.fullmatch(
+                    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+:\d+",
+                    data.namespace,
+                )
+                or not isinstance(data.fingerprint, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", data.fingerprint)
+                or type(data.active) is not bool
+            ):
+                raise ValueError("invalid namespace record")
+            return data
+
+    def write(self, record: _Record) -> None:
+        with self.files._lease():
+            fd, pending = mkstemp(dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(json.dumps(asdict(record)).encode())
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(pending, self.path)
+                if sys.platform == "linux":
+                    fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            finally:
+                Path(pending).unlink(missing_ok=True)
+
+
+class _Process:
+    def __init__(
+        self, child: ChildGroup, kernel: LinuxKernel, pins: dict[IPAddress, int]
+    ):
+        self.child = child
+        self.kernel = kernel
+        self.pins = pins
+        self.interface: int | None = None
+        self.clean = False
+        self.reaped = False
+
+    async def wait(self) -> int:
+        while (status := self.child.status()) is None:
+            await asyncio.sleep(_POLL)
+        return status
+
+    def _evidence(self) -> int | None:
+        with _native_error("proxy_tun_failed"):
+            if self.child.status() is not None:
+                raise ProxyError("proxy_lost")
+            index = self.kernel.tunnel()
+        if index is not None:
+            if self.interface is not None and self.interface != index:
+                raise ProxyError("proxy_tun_failed")
+            with _native_error("proxy_route_failed"):
+                for pin, direct in self.pins.items():
+                    if direct == index or self.kernel.route(pin) != direct:
+                        raise ProxyError("proxy_route_failed")
+        return index
+
+    async def wait_ready(self) -> None:
+        # The manager owns the startup deadline. An interface may not exist yet.
+        while (index := await asyncio.to_thread(self._evidence)) is None:
+            await asyncio.sleep(_POLL)
+        self.interface = index
+
+    async def check_ready(self) -> None:
+        if self.interface is None or await asyncio.to_thread(self._evidence) is None:
+            raise ProxyError("proxy_tun_failed")
+
+    async def terminate(self) -> None:
+        if self.reaped:
+            return
+        graceful = self.child.status() is None
+        self.child.signal_group(False)
+        try:
+            async with asyncio.timeout(_TERM_SECONDS):
+                while self.child.group_alive():
+                    await asyncio.sleep(_POLL)
+        except TimeoutError:
+            graceful = False
+            async with asyncio.timeout(5):
+                while self.child.group_alive():
+                    self.child.signal_group(True)
+                    await asyncio.sleep(_POLL)
+        code = self.child.reap()
+        self.clean = graceful and code == 0
+        self.reaped = True
+
+
+class LinuxTunnelPlatform:
+    name: Literal["linux"] = "linux"
+
+    def __init__(
+        self,
+        helper: Path,
+        state_directory: Path,
+        *,
+        kernel: LinuxKernel | None = None,
+        spawn: Callable[[Path, Path], Awaitable[ChildGroup]] = _spawn,
+        lookup: Callable[[str], Awaitable[tuple[IPAddress, ...]]] = _lookup,
+    ):
+        self._helper = helper
+        self._kernel = kernel or LinuxKernel()
+        self._journal = _Journal(state_directory)
+        self._spawn = spawn
+        self._lookup = lookup
+        self._creation: asyncio.Task[_Process] | None = None
+        self._process: _Process | None = None
+        self._transferred = False
+
+    async def preflight(self) -> str:
+        version = await asyncio.to_thread(self._kernel.verify, self._helper)
+        try:
+            previous = self._journal.read()
+            namespace = self._kernel.namespace()
+            if previous and previous.namespace == namespace and previous.active:
+                raise ProxyError("proxy_route_failed")
+            if await asyncio.to_thread(self._kernel.tunnel) is not None:
+                raise ProxyError("proxy_tun_failed")
+            baseline = await asyncio.to_thread(
+                self._kernel.fingerprint, require_unused=True
+            )
+            self._journal.write(_Record(namespace, baseline, False))
+        except ProxyError:
+            raise
+        except Exception:
+            raise ProxyError("proxy_route_failed") from None
+        return version
+
+    async def start(
+        self,
+        path: Path,
+        upstream_ips: tuple[IPAddress, ...],
+        claim: Callable[[TunnelProcess], None],
+    ) -> None:
+        if not self._helper.is_absolute() or not path.is_absolute() or not upstream_ips:
+            raise ProxyError("proxy_helper_invalid")
+        if self._creation or self._process:
+            raise ProxyError("proxy_tun_failed")
+        await asyncio.to_thread(self._kernel.verify, self._helper)
+        previous = self._journal.read()
+        if (
+            previous is None
+            or previous.active
+            or previous.namespace != self._kernel.namespace()
+        ):
+            raise ProxyError("proxy_route_failed")
+        pins = {}
+        with _native_error("proxy_route_failed"):
+            for address in upstream_ips:
+                direct = await asyncio.to_thread(self._kernel.route, address)
+                if direct is None:
+                    raise ProxyError("proxy_route_failed")
+                pins[address] = direct
+        self._journal.write(_Record(previous.namespace, previous.fingerprint, True))
+
+        async def create() -> _Process:
+            try:
+                child = await self._spawn(self._helper, path)
+            except OSError:
+                # Popen waited for its exec-error pipe. No helper ran.
+                self._journal.write(previous)
+                raise
+            return _Process(child, self._kernel, pins)
+
+        self._creation = asyncio.create_task(create())
+        try:
+            self._process = await asyncio.shield(self._creation)
+        except OSError:
+            raise ProxyError("proxy_tun_failed") from None
+        self._creation = None
+        claim(self._process)
+        self._transferred = True
+
+    async def route_probe(self, address: IPAddress) -> None:
+        process = self._process
+        if process is None or process.interface is None:
+            raise ProxyError("proxy_route_failed")
+        with _native_error("proxy_route_failed"):
+            if (
+                await asyncio.to_thread(self._kernel.route, address)
+                != process.interface
+            ):
+                raise ProxyError("proxy_route_failed")
+
+    async def dns_probe(self, hostname: str) -> tuple[IPAddress, ...]:
+        try:
+
+            async def check_resolvers() -> None:
+                if self._process is None or self._process.interface is None:
+                    raise ProxyError("proxy_dns_failed")
+                for dest in dict.fromkeys((*self._kernel.nameservers(), _DNS)):
+                    await self.route_probe(dest)
+                    for protocol in (socket.IPPROTO_TCP, socket.IPPROTO_UDP):
+                        index = await asyncio.to_thread(
+                            self._kernel.route, dest, protocol=protocol, port=53
+                        )
+                        if index != self._process.interface:
+                            raise ProxyError("proxy_dns_failed")
+
+            await check_resolvers()
+            answers = await self._lookup(hostname)
+            await check_resolvers()
+            return answers
+        except TimeoutError:
+            raise
+        except Exception:
+            raise ProxyError("proxy_dns_failed") from None
+
+    async def stop(self) -> None:
+        try:
+            if self._creation:
+                # No callback after the start coroutine has returned or timed out.
+                try:
+                    self._process = await asyncio.shield(self._creation)
+                except OSError:
+                    # Popen reported exec failure; no native child took ownership.
+                    pass
+                self._creation = None
+            process = self._process
+            if process and not self._transferred:
+                await process.terminate()
+            previous = self._journal.read()
+            if previous is None:
+                raise ProxyError("proxy_route_failed")
+            namespace = self._kernel.namespace()
+            if namespace == previous.namespace:
+                if previous.active and (process is None or not process.clean):
+                    raise ProxyError("proxy_route_failed")
+                if (
+                    await asyncio.to_thread(self._kernel.tunnel) is not None
+                    or await asyncio.to_thread(self._kernel.fingerprint)
+                    != previous.fingerprint
+                ):
+                    raise ProxyError("proxy_route_failed")
+            else:
+                # The old namespace's forwarding state cannot affect this one.
+                previous = _Record(
+                    namespace, await asyncio.to_thread(self._kernel.fingerprint), False
+                )
+            self._journal.write(_Record(namespace, previous.fingerprint, False))
+            self._process = None
+            self._transferred = False
+        except Exception:
+            raise ProxyError("proxy_route_failed") from None

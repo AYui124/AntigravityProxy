@@ -26,7 +26,7 @@ def test_public_routes_dns_and_pinned_upstream(platform, caplog):
     assert inbound["type"] == "tun"
     assert inbound["address"] == ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
     assert inbound["strict_route"] is True and inbound["auto_route"] is True
-    assert inbound.get("auto_redirect", False) == (platform == "linux")
+    assert inbound.get("auto_redirect", False) is False
     bypass = [ip_network(cidr) for cidr in inbound["route_exclude_address"]]
     for address in (
         "127.0.0.1",

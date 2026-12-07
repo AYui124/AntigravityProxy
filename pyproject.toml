@@ -14,6 +14,7 @@ dependencies = [
     "alembic",
     "argon2-cffi",
     "cryptography",
+    "dnspython>=2.7,<3; sys_platform == 'linux'",
     "fastapi",
     "httpx",
     "keyring>=25.7.0",
@@ -21,6 +22,7 @@ dependencies = [
     "pydantic",
     "pydantic-settings",
     "pyotp",
+    "pyroute2>=0.9,<1; sys_platform == 'linux'",
     "socksio>=1.0.0",
     "sqlalchemy[asyncio]>=2.1,<3",
     "uvicorn",
@@ -55,3 +57,4 @@ check_untyped_defs = true
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["managed_tun_linux: opt-in isolated Linux TUN and SOCKS5 integration"]
