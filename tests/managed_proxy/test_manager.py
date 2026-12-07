@@ -1,0 +1,480 @@
+import asyncio
+import json
+from dataclasses import asdict
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
+from antigravity_proxy.managed_proxy.types import ProxyError
+
+from .fakes import Rig, config
+
+pytestmark = pytest.mark.asyncio
+
+
+async def audits(database):
+    async with database() as db:
+        rows = await db.scalars(select(ProxyAuditEvent).order_by(ProxyAuditEvent.id))
+        return [(row.action, row.outcome, row.error_code) for row in rows]
+
+
+async def test_restoration_transitions_audit_and_idempotent_operations(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    manager = rig.manager
+    await asyncio.gather(manager.start(), manager.start())
+    assert (await manager.status()).phase == "disabled"
+    async with manager.acquire("install") as direct:
+        assert direct.http_proxy_url is None and not direct.environment
+    rig.platform.preflight_release.clear()
+    rig.platform.dns_release.clear()
+    enabling = asyncio.create_task(rig.enable())
+    async with asyncio.timeout(5):
+        await rig.platform.preflight_started.wait()
+        assert (await manager.status()).phase == "starting"
+        rig.platform.preflight_release.set()
+        await rig.platform.dns_started.wait()
+        assert (await manager.status()).phase == "verifying"
+        rig.platform.dns_release.set()
+        assert (await enabling).phase == "ready"
+    await asyncio.gather(manager.retry(), manager.retry())
+    assert len(rig.platform.processes) == 1
+    await asyncio.gather(manager.close(), manager.close())
+    assert (await rig.settings.get()).enabled
+    reopened = Rig(database, tmp_path)
+    await asyncio.gather(reopened.manager.start(), reopened.manager.start())
+    assert (await reopened.manager.status()).phase == "ready"
+    await asyncio.gather(reopened.manager.disable(), reopened.manager.disable())
+    assert len(reopened.platform.processes) == 1
+    assert reopened.platform.events.count("restored") == 1
+    assert [e for e in await audits(database) if e[0] != "config_update"] == [
+        ("enable", "success", None),
+        ("auto_restore", "success", None),
+        ("disable", "success", None),
+    ]
+    await reopened.manager.close()
+
+
+@pytest.mark.parametrize(
+    ("stage", "code"),
+    [
+        ("privilege", "proxy_privilege_required"),
+        ("route", "proxy_route_failed"),
+        ("dns", "proxy_dns_failed"),
+        ("tls", "proxy_google_probe_failed"),
+        ("auth", "proxy_google_probe_failed"),
+        ("refused", "proxy_google_probe_failed"),
+    ],
+)
+async def test_hard_failure_persists_enable_and_closes_gate_immediately(
+    database, tmp_path, stage, code
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    if stage in {"tls", "auth", "refused"}:
+        failure = {
+            "tls": httpx.ConnectError,
+            "auth": httpx.ProxyError,
+            "refused": ConnectionRefusedError,
+        }[stage]
+        rig.network.failures.append(failure("sensitive endpoint"))
+    else:
+        rig.platform.faults[stage] = code
+    async with asyncio.timeout(5):
+        failed = await rig.enable()
+    assert (failed.phase, failed.error_code) == ("suspended", code)
+    assert failed.last_failure_at and failed.duration_ms >= 0
+    with pytest.raises(ProxyError, match=code):
+        async with rig.manager.acquire("acp"):
+            pytest.fail("suspended gate admitted work")
+    assert (await rig.settings.get()).enabled and rig.clock.waits[2].empty()
+    events = await audits(database)
+    assert ("enable", "failure", code) in events
+    assert ("fail_closed", "failure", code) in events
+    await rig.manager.close()
+
+
+async def test_timeout_retries_once_after_two_seconds_then_recovers(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    rig.network.failures.extend([httpx.ReadTimeout("private")] * 2)
+    enabling = asyncio.create_task(rig.enable())
+    async with asyncio.timeout(5):
+        await rig.clock.tick(2)
+        failed = await enabling
+        assert failed.phase == "suspended"
+        assert [e[0] for e in rig.platform.events if isinstance(e, tuple)].count(
+            "https"
+        ) == 2
+        await rig.clock.tick()
+        ready = await rig.phase("ready")
+    assert ready.last_success_at and ready.last_failure_at
+    assert ("auto_restore", "success", None) in await audits(database)
+    await rig.manager.close()
+
+
+async def test_failed_candidate_switch_revokes_old_lease_and_retries_new_candidate(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable()
+    async with rig.manager.acquire("acp") as old:
+        rig.platform.faults["dns"] = "proxy_dns_failed"
+        candidate = config(upstream_host="replacement.example")
+        assert (await rig.manager.apply(candidate, None, True)).phase == "suspended"
+        assert (await rig.settings.get()) == candidate
+        assert old.revoked
+        with pytest.raises(ProxyError):
+            async with rig.manager.acquire("detect"):
+                pytest.fail("candidate failure reopened the old route")
+        del rig.platform.faults["dns"]
+        first, second = await asyncio.gather(rig.manager.retry(), rig.manager.retry())
+        assert first.phase == second.phase == "ready"
+        assert len(rig.platform.processes) == 3
+        async with rig.manager.acquire("acp") as new:
+            assert new.generation > old.generation and old.revoked
+    assert ("retry", "success", None) in await audits(database)
+    await rig.manager.close()
+
+
+async def test_windows_requires_confirmation_before_first_mutation(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    rig.platform.name = "win32"
+    await rig.manager.start()
+    with pytest.raises(ProxyError, match="proxy_configuration_error"):
+        await rig.manager.apply(config(), None, False)
+    assert (await rig.manager.status()).phase == "disabled"
+    assert not (await rig.settings.get()).enabled and not rig.platform.processes
+    await rig.manager.close()
+
+
+async def test_restore_failure_preserves_closed_gate_and_enabled_intent(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable()
+    rig.platform.faults["stop"] = "proxy_route_failed"
+    failed = await rig.manager.disable()
+    assert (failed.phase, failed.error_code) == ("error", "proxy_route_failed")
+    assert (await rig.settings.get()).enabled
+    with pytest.raises(ProxyError, match="proxy_route_failed"):
+        async with rig.manager.acquire("install"):
+            pytest.fail("restore failure permitted a direct lease")
+    assert ("disable", "failure", "proxy_route_failed") in await audits(database)
+    del rig.platform.faults["stop"]
+    assert (await rig.manager.disable()).phase == "disabled"
+    await rig.manager.close()
+
+
+@pytest.mark.parametrize("new_value", [None, "different secret"])
+async def test_monitor_detects_external_keyring_change(database, tmp_path, new_value):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    ready = await rig.manager.apply(config(username="private-user"), "p@ss", True)
+    assert ready.phase == "ready"
+    async with rig.manager.acquire("usage") as lease:
+        assert "p%40ss" in lease.http_proxy_url
+        rig.keyring.value = new_value
+        await rig.clock.tick()
+        failed = await rig.phase("suspended")
+        assert failed.error_code == "proxy_secret_unavailable" and lease.revoked
+        for value in (
+            "mixed.example",
+            "192.0.2.44",
+            "203.0.113.8",
+            "p@ss",
+            "private-user",
+        ):
+            assert value not in repr(asdict(failed)) + repr(lease)
+    await rig.manager.close()
+
+
+async def test_helper_exit_drains_inflight_spawn_and_all_participants_before_routes(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    manager = rig.manager
+    await manager.start()
+    await rig.enable()
+    spawned, admit_child = asyncio.Event(), asyncio.Event()
+    participant_entered, release_participant = asyncio.Event(), asyncio.Event()
+    killed, finish_work = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Participant:
+        async def proxy_lost(self, code, generation):
+            calls.append((code, generation))
+            participant_entered.set()
+            await release_participant.wait()
+
+    unregister = manager.register(Participant())
+
+    async def launch():
+        spawned.set()
+        await admit_child.wait()
+        return object()
+
+    async def kill(child):
+        killed.set()
+
+    async with manager.acquire("login") as lease:
+
+        async def work():
+            async with lease.child(launch, kill):
+                await finish_work.wait()
+
+        task = asyncio.create_task(work())
+        async with asyncio.timeout(5):
+            await spawned.wait()
+            rig.platform.processes[0].exit.set()
+            await participant_entered.wait()
+            assert lease.revoked
+            with pytest.raises(ProxyError, match="proxy_lost"):
+                async with manager.acquire("models"):
+                    pytest.fail("new waiter admitted during generation loss")
+            assert "restored" not in rig.platform.events
+            admit_child.set()
+            await killed.wait()
+            assert "restored" not in rig.platform.events
+            release_participant.set()
+            await rig.phase("suspended")
+            finish_work.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert calls == [("proxy_lost", lease.generation)]
+        assert (await manager.retry()).phase == "ready"
+        with pytest.raises(ProxyError):
+            async with lease.child(launch, kill):
+                pytest.fail("old generation admitted an extra child")
+        assert len(calls) == 1
+    unregister()
+    await manager.close()
+
+
+class Interrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("previous", [None, "previous-password"])
+async def test_interrupted_password_intent_cannot_restore_guest_or_stale_password(
+    database, tmp_path, monkeypatch, previous
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    if previous:
+        await rig.manager.apply(config(), previous, True)
+
+    async def crash_before_native_write(password):
+        raise Interrupted()
+
+    monkeypatch.setattr(rig.settings, "set_password", crash_before_native_write)
+    with pytest.raises(Interrupted):
+        await rig.manager.apply(
+            config(upstream_host="replacement.example"), "next-password", True
+        )
+    await rig.manager.close()
+    reopened = Rig(database, tmp_path)
+    reopened.keyring.value = previous
+    await reopened.manager.start()
+    assert (await reopened.manager.status()).phase == "suspended"
+    assert (await reopened.manager.retry()).error_code == "proxy_secret_unavailable"
+    assert not reopened.platform.processes
+    async with database() as db:
+        row = await db.get(SystemSetting, "managed_proxy.transition")
+        payload = json.dumps(row.value)
+        assert "next-password" not in payload and "previous-password" not in payload
+        assert (
+            "managed-proxy-upstream" not in payload and "replacement.example" in payload
+        )
+    assert (
+        await reopened.manager.apply(
+            config(upstream_host="replacement.example"), "next-password", True
+        )
+    ).phase == "ready"
+    assert reopened.keyring.value == "next-password"
+    await reopened.manager.close()
+
+
+async def test_explicit_disable_abandons_pending_candidate_but_preserves_secret(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "keep", True)
+
+    async def crash(password):
+        raise Interrupted()
+
+    monkeypatch.setattr(rig.settings, "set_password", crash)
+    with pytest.raises(Interrupted):
+        await rig.manager.apply(
+            config(upstream_host="replacement.example"), "new", True
+        )
+    assert (await rig.manager.disable()).phase == "disabled"
+    async with database() as db:
+        assert await db.get(SystemSetting, "managed_proxy.transition") is None
+    await rig.manager.close()
+    reopened = Rig(database, tmp_path)
+    reopened.keyring.value = rig.keyring.value
+    await reopened.manager.start()
+    assert (await reopened.manager.status()).phase == "disabled"
+    assert reopened.keyring.value == "keep"
+    await reopened.manager.close()
+
+
+async def test_explicit_clear_reverifies_and_omitted_password_preserves_secret(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "retained", True)
+    await rig.manager.apply(config(upstream_host="replacement.example"), None, True)
+    assert rig.keyring.value == "retained"
+    async with rig.manager.acquire("login") as old:
+        cleared = await rig.manager.clear_password()
+        assert old.revoked and cleared.phase == "ready"
+    assert (
+        rig.keyring.value is None and not (await rig.settings.get()).password_configured
+    )
+    await rig.manager.close()
+
+
+async def test_concurrent_enable_of_same_config_preserves_verified_generation(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await asyncio.gather(rig.enable(), rig.enable())
+    assert len(rig.platform.processes) == 1
+    await rig.manager.close()
+
+
+async def test_overlapping_retries_share_failed_attempt(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    rig.platform.faults["dns"] = "proxy_dns_failed"
+    assert (await rig.enable()).phase == "suspended"
+    rig.platform.preflight_started.clear()
+    rig.platform.preflight_release.clear()
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(rig.manager.retry())
+        await rig.platform.preflight_started.wait()
+        second = asyncio.create_task(rig.manager.retry())
+        await asyncio.sleep(0)
+        rig.platform.preflight_release.set()
+        results = await asyncio.gather(first, second)
+    assert [r.phase for r in results] == ["suspended", "suspended"]
+    assert len(rig.platform.processes) == 2
+    await rig.manager.close()
+
+
+async def test_unchanged_enabled_candidate_with_missing_secret_revokes_ready_lease(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "required", True)
+    async with rig.manager.acquire("usage") as old:
+        rig.keyring.value = None
+        result = await rig.manager.apply(config(), None, True)
+        assert (result.phase, result.error_code) == (
+            "suspended",
+            "proxy_secret_unavailable",
+        )
+        assert old.revoked
+    await rig.manager.close()
+
+
+async def test_native_commit_crash_distinguishes_first_set_from_replacement(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    native_set = rig.settings.set_password
+
+    async def crash_after_write(password):
+        await native_set(password)
+        raise Interrupted()
+
+    monkeypatch.setattr(rig.settings, "set_password", crash_after_write)
+    with pytest.raises(Interrupted):
+        await rig.manager.apply(config(), "first", True)
+    await rig.manager.close()
+    reopened = Rig(database, tmp_path)
+    reopened.keyring.value = rig.keyring.value
+    await reopened.manager.start()
+    assert (await reopened.manager.status()).phase == "ready"
+    native_set = reopened.settings.set_password
+    monkeypatch.setattr(reopened.settings, "set_password", crash_after_write)
+    with pytest.raises(Interrupted):
+        await reopened.manager.apply(config(), "second", True)
+    await reopened.manager.close()
+    final = Rig(database, tmp_path)
+    final.keyring.value = reopened.keyring.value
+    await final.manager.start()
+    assert (await final.manager.status()).error_code == "proxy_secret_unavailable"
+    assert not final.platform.processes
+    await final.manager.close()
+
+
+async def test_interrupted_disable_verifies_route_restoration_on_restart(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "keep", True)
+    stop = rig.platform.stop
+
+    async def crash_during_restore():
+        raise Interrupted()
+
+    monkeypatch.setattr(rig.platform, "stop", crash_during_restore)
+    with pytest.raises(Interrupted):
+        await rig.manager.disable()
+    monkeypatch.setattr(rig.platform, "stop", stop)
+    await rig.manager.close()
+    reopened = Rig(database, tmp_path)
+    reopened.keyring.value = "keep"
+    reopened.platform.faults["stop"] = "proxy_route_failed"
+    await reopened.manager.start()
+    assert (await reopened.manager.status()).phase == "error"
+    with pytest.raises(ProxyError, match="proxy_route_failed"):
+        async with reopened.manager.acquire("acp"):
+            pytest.fail("incomplete disable allowed direct work")
+    del reopened.platform.faults["stop"]
+    assert (await reopened.manager.disable()).phase == "disabled"
+    assert reopened.keyring.value == "keep" and not reopened.platform.processes
+    await reopened.manager.close()
+
+
+async def test_verified_generation_waits_for_success_audit_before_admitting_work(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    record = rig.settings.audit.record
+
+    async def slow_audit(action, outcome, **fields):
+        if (action, outcome) == ("enable", "success"):
+            entered.set()
+            await resume.wait()
+        await record(action, outcome, **fields)
+
+    monkeypatch.setattr(rig.settings.audit, "record", slow_audit)
+    enabling = asyncio.create_task(rig.enable())
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert (await rig.manager.status()).phase == "verifying"
+            with pytest.raises(ProxyError):
+                async with rig.manager.acquire("install"):
+                    pytest.fail("unaudited generation was admitted")
+    finally:
+        resume.set()
+        await enabling
+        await rig.manager.close()

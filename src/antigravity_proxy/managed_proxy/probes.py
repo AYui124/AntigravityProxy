@@ -1,0 +1,197 @@
+import asyncio
+import socket
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from ipaddress import IPv6Address, ip_address
+from time import monotonic
+from typing import Protocol
+from urllib.parse import quote
+
+import httpx
+
+from antigravity_proxy.managed_proxy.platforms.base import IPAddress, TunnelPlatform
+from antigravity_proxy.managed_proxy.types import (
+    TUN_IPV4,
+    TUN_IPV6,
+    ManagedProxyConfig,
+    ProxyError,
+    ProxyErrorCode,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeSummary:
+    helper: bool = False
+    dns: bool = False
+    route: bool = False
+    https: bool = False
+    upstream: bool = False
+    error_code: ProxyErrorCode | None = None
+    duration_ms: int = 0
+
+
+class ProbeFailure(ProxyError):
+    def __init__(self, summary: ProbeSummary, timed_out: bool):
+        assert summary.error_code is not None
+        super().__init__(summary.error_code)
+        self.summary = summary
+        self.timed_out = timed_out
+
+
+def proxy_url(
+    scheme: str, config: ManagedProxyConfig, address: IPAddress, password: str | None
+) -> str:
+    host = f"[{address}]" if isinstance(address, IPv6Address) else str(address)
+    auth = ""
+    if config.username is not None or password is not None:
+        auth = quote(config.username or "", safe="")
+        if password is not None:
+            auth += ":" + quote(password, safe="")
+        auth += "@"
+    return f"{scheme}://{auth}{host}:{config.upstream_port}"
+
+
+async def _resolve(host: str, port: int) -> tuple[IPAddress, ...]:
+    answers = await asyncio.get_running_loop().getaddrinfo(
+        host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+    )
+    return tuple(dict.fromkeys(ip_address(row[4][0]) for row in answers))
+
+
+class HttpsProbe(Protocol):
+    async def __call__(
+        self, url: str, *, target: IPAddress | None, proxy: str | None, timeout: int
+    ) -> None: ...
+
+
+async def probe_https(
+    url: str, *, target: IPAddress | None, proxy: str | None, timeout: int
+) -> None:
+    # A fresh transport ignores all ambient proxy/CA variables, does not follow
+    # redirects, and avoids logging the probe URL in httpx's client request log.
+    original = httpx.URL(url)
+    request = httpx.Request(
+        "GET",
+        original,
+        extensions={
+            "timeout": httpx.Timeout(timeout).as_dict(),
+            "sni_hostname": original.raw_host.decode("ascii"),
+        },
+    )
+    if target is not None:
+        # Keep the original Host (including any port) for this exact TLS peer.
+        request.url = original.copy_with(host=str(target))
+    async with httpx.AsyncHTTPTransport(trust_env=False, proxy=proxy) as transport:
+        response = await transport.handle_async_request(request)
+        try:
+            if not response.is_success:
+                raise ProxyError(
+                    "proxy_upstream_unreachable"
+                    if proxy
+                    else "proxy_google_probe_failed"
+                )
+        finally:
+            await response.aclose()
+
+
+class TunnelProbes:
+    def __init__(
+        self,
+        *,
+        resolve: Callable[[str, int], Awaitable[tuple[IPAddress, ...]]] = _resolve,
+        request: HttpsProbe = probe_https,
+    ):
+        self._resolve = resolve
+        self._request = request
+
+    async def bootstrap(self, config: ManagedProxyConfig) -> tuple[IPAddress, ...]:
+        if not config.upstream_host or not config.upstream_port:
+            raise ProxyError("proxy_configuration_error")
+        try:
+            literal = ip_address(config.upstream_host)
+        except ValueError:
+            literal = None
+        addresses: tuple[IPAddress, ...]
+        if literal is not None:
+            addresses = (literal,)
+        else:
+            async with asyncio.timeout(config.connect_timeout_seconds):
+                addresses = await self._resolve(
+                    config.upstream_host, config.upstream_port
+                )
+        if not addresses:
+            raise ProxyError("proxy_upstream_unreachable")
+        for address in addresses:
+            effective = address
+            if isinstance(address, IPv6Address):
+                if address.scope_id is not None:
+                    raise ProxyError("proxy_configuration_error")
+                effective = address.ipv4_mapped or address
+            if effective in TUN_IPV4.network or effective in TUN_IPV6.network:
+                raise ProxyError("proxy_configuration_error")
+        return addresses
+
+    async def upstream(
+        self, config: ManagedProxyConfig, password: str | None
+    ) -> ProbeSummary:
+        began = monotonic()
+        code: ProxyErrorCode | None = None
+        try:
+            addresses = await self.bootstrap(config)
+            proxy = proxy_url("socks5h", config, addresses[0], password)
+            async with asyncio.timeout(config.probe_timeout_seconds):
+                await self._request(
+                    config.probe_url,
+                    target=None,
+                    proxy=proxy,
+                    timeout=config.probe_timeout_seconds,
+                )
+        except ProxyError as exc:
+            code = exc.code
+        except (OSError, ValueError, httpx.HTTPError):
+            code = "proxy_upstream_unreachable"
+        return ProbeSummary(
+            upstream=code is None,
+            error_code=code,
+            duration_ms=int((monotonic() - began) * 1000),
+        )
+
+    async def verify(
+        self, platform: TunnelPlatform, config: ManagedProxyConfig
+    ) -> ProbeSummary:
+        began = monotonic()
+        checks = ProbeSummary(helper=True)
+        stage: ProxyErrorCode = "proxy_dns_failed"
+        timed_out = False
+        try:
+            async with asyncio.timeout(config.probe_timeout_seconds):
+                hostname = httpx.URL(config.probe_url).raw_host.decode("ascii")
+                answers = await platform.dns_probe(hostname)
+                if not answers:
+                    raise ProxyError(stage)
+                checks = replace(checks, dns=True)
+                stage = "proxy_route_failed"
+                await platform.route_probe(answers[0])
+                checks = replace(checks, route=True)
+                stage = "proxy_google_probe_failed"
+                await self._request(
+                    config.probe_url,
+                    target=answers[0],
+                    proxy=None,
+                    timeout=config.probe_timeout_seconds,
+                )
+            return replace(
+                checks, https=True, duration_ms=int((monotonic() - began) * 1000)
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            timed_out = True
+        except ProxyError as exc:
+            stage = exc.code
+        except (OSError, ValueError, httpx.HTTPError):
+            pass
+        raise ProbeFailure(
+            replace(
+                checks, error_code=stage, duration_ms=int((monotonic() - began) * 1000)
+            ),
+            timed_out,
+        )

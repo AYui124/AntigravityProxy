@@ -21,6 +21,7 @@ dependencies = [
     "pydantic",
     "pydantic-settings",
     "pyotp",
+    "socksio>=1.0.0",
     "sqlalchemy[asyncio]>=2.1,<3",
     "uvicorn",
     "websockets>=17.4",

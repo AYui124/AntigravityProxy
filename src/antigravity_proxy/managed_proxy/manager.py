@@ -1,0 +1,647 @@
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from time import monotonic
+from typing import Any, Literal, Protocol, get_args
+
+from pydantic import ValidationError
+
+from antigravity_proxy.managed_proxy.platforms.base import TunnelPlatform, TunnelProcess
+from antigravity_proxy.managed_proxy.probes import (
+    ProbeFailure,
+    ProbeSummary,
+    TunnelProbes,
+    proxy_url,
+)
+from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
+from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+from antigravity_proxy.managed_proxy.sing_box import SingBoxCompiler
+from antigravity_proxy.managed_proxy.transitions import (
+    ConfigTransitions,
+    PasswordIntent,
+)
+from antigravity_proxy.managed_proxy.types import (
+    CONFIG_FIELDS,
+    ManagedProxyConfig,
+    ProxyAuditAction,
+    ProxyError,
+    ProxyErrorCode,
+)
+
+AgyPurpose = Literal["detect", "install", "update", "login", "models", "usage", "acp"]
+TunnelPhase = Literal[
+    "disabled",
+    "starting",
+    "verifying",
+    "ready",
+    "degraded",
+    "suspended",
+    "stopping",
+    "error",
+]
+
+
+class FailClosedParticipant(Protocol):
+    async def proxy_lost(self, code: ProxyErrorCode, generation: int) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedProxySnapshot:
+    phase: TunnelPhase
+    error_code: ProxyErrorCode | None = None
+    last_success_at: datetime | None = None
+    last_failure_at: datetime | None = None
+    duration_ms: int = 0
+    helper_version: str | None = None
+    checks: ProbeSummary = ProbeSummary()
+
+
+def _public_candidate(candidate: ManagedProxyConfig) -> ManagedProxyConfig:
+    if candidate.password_secret_ref is None:
+        try:
+            return ManagedProxyConfig.model_validate(
+                candidate.model_dump(include=set(CONFIG_FIELDS))
+            )
+        except ValidationError:
+            pass
+    raise ProxyError("proxy_configuration_error")
+
+
+async def _join[T](task: asyncio.Task[T]) -> T:
+    # Caller disconnect/cancellation must not strand half a spawn or route switch.
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.shield(task)
+        raise
+
+
+async def _finish[T](operation: Coroutine[Any, Any, T]) -> T:
+    return await _join(asyncio.create_task(operation))
+
+
+@dataclass(eq=False, slots=True)
+class AgyExecutionLease:
+    generation: int
+    environment: dict[str, str] = field(repr=False)
+    http_proxy_url: str | None = field(repr=False)
+    _code: ProxyErrorCode | None = field(default=None, init=False, repr=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _children: dict[object, Callable[[], Awaitable[None]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    @property
+    def revoked(self) -> bool:
+        return self._code is not None
+
+    def _revoke(self, code: ProxyErrorCode) -> None:
+        self._code = self._code or code
+        self.environment.clear()
+        self.http_proxy_url = None
+
+    async def _release_child(self, key: object) -> None:
+        async with self._lock:
+            if key in self._children:
+                await self._children[key]()
+                del self._children[key]
+
+    async def _drain(self) -> None:
+        # An in-flight launch holds this lock until its cleanup is registered.
+        async with self._lock:
+            keys = list(self._children)
+        results = await asyncio.gather(
+            *(self._release_child(key) for key in keys), return_exceptions=True
+        )
+        if any(isinstance(result, BaseException) for result in results):
+            raise ProxyError("proxy_lost")
+
+    @asynccontextmanager
+    async def child[T](
+        self,
+        launch: Callable[[], Awaitable[T]],
+        terminate: Callable[[T], Awaitable[None]],
+    ) -> AsyncIterator[T]:
+        """Register launch plus idempotent terminate-and-reap as one operation."""
+        key = object()
+
+        async def spawn() -> T:
+            async with self._lock:
+                if self._code:
+                    raise ProxyError(self._code)
+                child = await launch()
+                self._children[key] = lambda: terminate(child)
+                if self._code:
+                    raise ProxyError(self._code)
+                return child
+
+        try:
+            child = await _finish(spawn())
+            if self._code:
+                raise ProxyError(self._code)
+            yield child
+        finally:
+            await _finish(self._release_child(key))
+
+
+class AgyNetworkGate(Protocol):
+    def acquire(
+        self, purpose: AgyPurpose
+    ) -> AbstractAsyncContextManager[AgyExecutionLease]: ...
+
+
+class ManagedTunnelManager:
+    """One instance per application. Only lifecycle writers take the operation lock."""
+
+    def __init__(
+        self,
+        settings: ManagedProxySettingsService,
+        platform: TunnelPlatform,
+        files: PrivateRuntimeFiles,
+        *,
+        probes: TunnelProbes | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
+        self.settings = settings
+        self._transitions = ConfigTransitions(settings)
+        self.platform = platform
+        self.files = files
+        self.probes = probes or TunnelProbes()
+        self._sleep = sleep
+        self._lock = asyncio.Lock()
+        self._started = self._closed = False
+        self._snapshot = ManagedProxySnapshot("starting")
+        self._generation = 0
+        self._config = ManagedProxyConfig()
+        self._password: str | None = None
+        self._environment: dict[str, str] = {}
+        self._participants: dict[int, FailClosedParticipant] = {}
+        self._leases: set[AgyExecutionLease] = set()
+        self._pending: dict[int, FailClosedParticipant] = {}
+        self._drain_generation = 0
+        self._drain_code: ProxyErrorCode = "proxy_lost"
+        self._process: TunnelProcess | None = None
+        self._exit: asyncio.Task[int] | None = None
+        self._routes_owned = False
+        self._timer: asyncio.Task[None] | None = None
+        self._exit_handler: asyncio.Task[None] | None = None
+        self._retrying: asyncio.Task[ManagedProxySnapshot] | None = None
+        self._disabling: asyncio.Task[ManagedProxySnapshot] | None = None
+
+    def register(self, participant: FailClosedParticipant) -> Callable[[], None]:
+        key = id(participant)
+        self._participants[key] = participant
+
+        def unregister() -> None:
+            self._participants.pop(key, None)
+
+        return unregister
+
+    async def status(self) -> ManagedProxySnapshot:
+        return self._snapshot
+
+    @asynccontextmanager
+    async def acquire(self, purpose: AgyPurpose) -> AsyncIterator[AgyExecutionLease]:
+        if purpose not in get_args(AgyPurpose):
+            raise ProxyError("proxy_configuration_error")
+        if (
+            not self._started
+            or self._closed
+            or self._snapshot.phase not in {"ready", "disabled"}
+            or (self._exit is not None and self._exit.done())
+        ):
+            raise ProxyError(self._snapshot.error_code or "proxy_lost")
+        lease = AgyExecutionLease(
+            self._generation,
+            self._environment.copy(),
+            self._environment.get("HTTP_PROXY"),
+        )
+        self._leases.add(lease)
+        try:
+            yield lease
+        finally:
+            lease._revoke("proxy_lost")
+            await _finish(lease._drain())
+            self._leases.discard(lease)
+
+    def _fence(self, phase: TunnelPhase, code: ProxyErrorCode | None) -> None:
+        if self._snapshot.phase in {"ready", "disabled"}:
+            self._pending.update(self._participants)
+            self._drain_generation = self._generation
+            self._drain_code = code or "proxy_lost"
+        self._snapshot = replace(self._snapshot, phase=phase, error_code=code)
+        for lease in self._leases:
+            lease._revoke(code or "proxy_lost")
+        self._password = None
+        self._environment.clear()
+
+    async def _teardown(self) -> None:
+        async def notify(key: int, participant: FailClosedParticipant) -> None:
+            await participant.proxy_lost(self._drain_code, self._drain_generation)
+            self._pending.pop(key, None)
+
+        results = await asyncio.gather(
+            *(notify(key, p) for key, p in self._pending.items()),
+            *(lease._drain() for lease in self._leases),
+            return_exceptions=True,
+        )
+        if any(isinstance(result, BaseException) for result in results):
+            raise ProxyError("proxy_lost")
+        if self._process is not None:
+            exit_task, self._exit = self._exit, None
+            await self._process.terminate()
+            if exit_task is not None:
+                await asyncio.gather(exit_task, return_exceptions=True)
+            self._process = None
+        if self._routes_owned:
+            await self.platform.stop()
+            self._routes_owned = False
+
+    def _cancel_timer(self) -> None:
+        timer, self._timer = self._timer, None
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+
+    def _arm_timer(self) -> None:
+        self._cancel_timer()
+        if not self._closed and self._snapshot.phase in {"suspended", "ready"}:
+            self._timer = asyncio.create_task(self._monitor())
+
+    async def _monitor(self) -> None:
+        await self._sleep(self._config.probe_interval_seconds)
+        async with self._lock:
+            if self._timer is not asyncio.current_task():
+                return
+            if self._snapshot.phase == "suspended":
+                await self._activate("auto_restore")
+                return
+            if self._snapshot.phase != "ready":
+                return
+            try:
+                current = await self.settings.get()
+                if current != self._config:
+                    raise ProxyError("proxy_configuration_error")
+                if await self._secret(current) != self._password:
+                    raise ProxyError("proxy_secret_unavailable")
+                checks = await self._alive(self._verify(current))
+                self._snapshot = replace(
+                    self._snapshot,
+                    checks=checks,
+                    last_success_at=datetime.now(UTC),
+                    duration_ms=checks.duration_ms,
+                )
+            except Exception as exc:
+                await self._fail(exc, "proxy_lost")
+            self._arm_timer()
+
+    def _on_exit(self, task: asyncio.Task[int]) -> None:
+        if self._exit is task and self._snapshot.phase in {
+            "verifying",
+            "starting",
+            "ready",
+        }:
+            self._fence("degraded", "proxy_lost")
+            self._exit_handler = asyncio.create_task(self._helper_lost(task))
+
+    async def _helper_lost(self, task: asyncio.Task[int]) -> None:
+        async with self._lock:
+            if self._exit is task:
+                await self._fail(ProxyError("proxy_lost"), "proxy_lost")
+                self._arm_timer()
+
+    async def _alive[T](self, operation: Coroutine[Any, Any, T]) -> T:
+        assert self._exit is not None
+        work = asyncio.create_task(operation)
+        try:
+            done, _ = await asyncio.wait(
+                (self._exit, work), return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._exit in done or self._exit.done():
+                raise ProxyError("proxy_lost")
+            return await work
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    async def _verify(self, config: ManagedProxyConfig) -> ProbeSummary:
+        try:
+            return await self.probes.verify(self.platform, config)
+        except ProbeFailure as exc:
+            if not exc.timed_out:
+                raise
+        await self._sleep(2)
+        return await self.probes.verify(self.platform, config)
+
+    async def _secret(self, config: ManagedProxyConfig) -> str | None:
+        if config.password_secret_ref is None:
+            return None
+        value = await self.settings.credentials.get(config.password_secret_ref)
+        if value is None:
+            raise ProxyError("proxy_secret_unavailable")
+        return value
+
+    async def _record(
+        self, action: ProxyAuditAction, code: ProxyErrorCode | None
+    ) -> None:
+        await self.settings.audit.record(
+            action, "failure" if code else "success", error_code=code
+        )
+
+    async def _restore_routes(self) -> bool:
+        try:
+            await self._teardown()
+            return True
+        except Exception as exc:
+            code = exc.code if isinstance(exc, ProxyError) else "proxy_route_failed"
+        self._fence("error", code)
+        self._snapshot = replace(self._snapshot, last_failure_at=datetime.now(UTC))
+        return False
+
+    async def _fail(self, exc: Exception, fallback: ProxyErrorCode) -> None:
+        code = exc.code if isinstance(exc, ProxyError) else fallback
+        self._fence("degraded", code)
+        checks = (
+            exc.summary
+            if isinstance(exc, ProbeFailure)
+            else ProbeSummary(error_code=code)
+        )
+        self._snapshot = replace(
+            self._snapshot, checks=checks, last_failure_at=datetime.now(UTC)
+        )
+        if await self._restore_routes():
+            self._snapshot = replace(self._snapshot, phase="suspended")
+        await self._record("fail_closed", self._snapshot.error_code)
+
+    async def _activate(self, action: ProxyAuditAction) -> None:
+        self._cancel_timer()
+        self._fence("starting", None)
+        if not await self._restore_routes():
+            await self._record(action, self._snapshot.error_code)
+            return
+        self._generation += 1
+        began = monotonic()
+        self._snapshot = replace(
+            self._snapshot, checks=ProbeSummary(), helper_version=None
+        )
+        stage: ProxyErrorCode = "proxy_configuration_error"
+        try:
+            pending = await self._transitions.pending()
+            if pending:
+                config = self._config = await self._transitions.commit(pending)
+                if not config.enabled:
+                    self._snapshot = replace(self._snapshot, phase="disabled")
+                    await self._record(action, None)
+                    return
+            else:
+                config = self._config = await self.settings.get()
+            if not config.enabled:
+                raise ProxyError(stage)
+            password = await self._secret(config)
+            stage = "proxy_helper_invalid"
+            version = await self.platform.preflight()
+            self._snapshot = replace(self._snapshot, helper_version=version)
+            stage = "proxy_upstream_unreachable"
+            addresses = await self.probes.bootstrap(config)
+            document = SingBoxCompiler.compile(
+                config, password, addresses, self.platform.name
+            )
+            stage = "proxy_tun_failed"
+            async with self.files.write_config(document) as path:
+                self._routes_owned = True
+                async with asyncio.timeout(config.connect_timeout_seconds):
+                    self._process = await self.platform.start(path, addresses)
+                    self._exit = asyncio.create_task(self._process.wait())
+                    self._exit.add_done_callback(self._on_exit)
+                    await self._alive(self._process.wait_ready())
+            self._snapshot = replace(self._snapshot, phase="verifying")
+            checks = await self._alive(self._verify(config))
+            if await self.settings.get() != config:
+                raise ProxyError("proxy_configuration_error")
+            if await self._secret(config) != password:
+                raise ProxyError("proxy_secret_unavailable")
+            http = proxy_url("http", config, addresses[0], password)
+            socks = proxy_url("socks5h", config, addresses[0], password)
+            if self._exit.done():
+                raise ProxyError("proxy_lost")
+            await self._record(action, None)
+            if self._exit.done():
+                # Verification succeeded, then the helper exited during commit.
+                # Record the distinct loss without ever publishing a ready lease.
+                await self._fail(ProxyError("proxy_lost"), "proxy_lost")
+                self._arm_timer()
+                return
+            self._environment = {
+                "HTTP_PROXY": http,
+                "HTTPS_PROXY": http,
+                "ALL_PROXY": socks,
+                "NO_PROXY": "localhost,127.0.0.1,::1",
+            }
+            self._password = password
+            self._snapshot = replace(
+                self._snapshot,
+                phase="ready",
+                error_code=None,
+                checks=checks,
+                last_success_at=datetime.now(UTC),
+            )
+        except Exception as exc:
+            await self._fail(exc, stage)
+            await self._record(action, self._snapshot.error_code)
+        self._snapshot = replace(
+            self._snapshot, duration_ms=int((monotonic() - began) * 1000)
+        )
+        self._arm_timer()
+
+    async def start(self) -> None:
+        await _finish(self._start())
+
+    async def _start(self) -> None:
+        async with self._lock:
+            if self._started or self._closed:
+                return
+            self._started = True
+            try:
+                if self.files.directory.exists():
+                    self.files.cleanup_stale()
+                pending = await self._transitions.pending()
+                if pending is not None:
+                    # An interrupted switch may have left routes behind. Require
+                    # the platform's verified restoration before accepting work.
+                    self._routes_owned = pending.restore_required
+                    await self._activate("auto_restore")
+                    return
+                self._config = await self.settings.get()
+            except Exception as exc:
+                await self._fail(exc, "proxy_configuration_error")
+                await self._record("auto_restore", self._snapshot.error_code)
+                self._arm_timer()
+                return
+            if self._config.enabled:
+                await self._activate("auto_restore")
+            else:
+                self._snapshot = ManagedProxySnapshot("disabled")
+
+    async def close(self) -> None:
+        await _finish(self._close())
+
+    async def _close(self) -> None:
+        async with self._lock:
+            if self._closed and self._snapshot.phase != "error":
+                return
+            self._closed = True
+            self._cancel_timer()
+            self._fence("stopping", None)
+            if await self._restore_routes():
+                self._snapshot = replace(self._snapshot, phase="disabled")
+
+    async def test_upstream(
+        self, candidate: ManagedProxyConfig, password: str | None = None
+    ) -> ProbeSummary:
+        try:
+            candidate = _public_candidate(candidate)
+            if password is None:
+                async with self._lock:
+                    pending = await self._transitions.pending()
+                    if pending is not None:
+                        raise ProxyError("proxy_secret_unavailable")
+                    password = await self._secret(await self.settings.get())
+            result = await self.probes.upstream(candidate, password)
+        except ProxyError as exc:
+            result = ProbeSummary(error_code=exc.code)
+        except Exception:
+            result = ProbeSummary(error_code="proxy_upstream_unreachable")
+        await self._record("upstream_test", result.error_code)
+        return result
+
+    async def apply(
+        self,
+        candidate: ManagedProxyConfig,
+        password: str | None,
+        confirm_global_route: bool,
+    ) -> ManagedProxySnapshot:
+        return await _finish(self._apply(candidate, password, confirm_global_route))
+
+    async def _apply(
+        self,
+        candidate: ManagedProxyConfig,
+        password: str | None,
+        confirm_global_route: bool,
+    ) -> ManagedProxySnapshot:
+        async with self._lock:
+            self._require_started()
+            try:
+                candidate = _public_candidate(candidate)
+                confirmed = (
+                    self.platform.name != "win32" or confirm_global_route is True
+                )
+                if candidate.enabled and not confirmed:
+                    raise ProxyError("proxy_configuration_error")
+            except ProxyError:
+                await self._record("enable", "proxy_configuration_error")
+                raise ProxyError("proxy_configuration_error") from None
+            return await self._change(
+                candidate, "set" if password is not None else "unchanged", password
+            )
+
+    async def _change(
+        self,
+        candidate: ManagedProxyConfig,
+        mutation: PasswordIntent,
+        password: str | None,
+        *,
+        abandon: bool = False,
+    ) -> ManagedProxySnapshot:
+        action: ProxyAuditAction = "enable" if candidate.enabled else "disable"
+        try:
+            if (
+                mutation == "unchanged"
+                and self._snapshot.phase in {"disabled", "ready"}
+                and candidate.model_dump(include=set(CONFIG_FIELDS))
+                == self._config.model_dump(include=set(CONFIG_FIELDS))
+                and await self._transitions.pending() is None
+                and await self.settings.get() == self._config
+            ):
+                if (
+                    candidate.enabled
+                    and await self._secret(self._config) != self._password
+                ):
+                    raise ProxyError("proxy_secret_unavailable")
+                return self._snapshot
+            intent = await self._transitions.stage(
+                candidate,
+                mutation,
+                restore_required=self._routes_owned,
+                abandon=abandon,
+            )
+            self._cancel_timer()
+            self._fence("stopping", None)
+            if not await self._restore_routes():
+                await self._record(action, self._snapshot.error_code)
+                return self._snapshot
+            await self._transitions.write_credential(intent, password)
+            self._config = await self._transitions.commit(intent)
+        except Exception as exc:
+            await self._fail(exc, "proxy_configuration_error")
+            await self._record(action, self._snapshot.error_code)
+            self._arm_timer()
+            return self._snapshot
+        if candidate.enabled:
+            await self._activate(action)
+        else:
+            self._generation += 1
+            self._snapshot = replace(
+                self._snapshot, phase="disabled", checks=ProbeSummary()
+            )
+            await self._record(action, None)
+        return self._snapshot
+
+    async def clear_password(self) -> ManagedProxySnapshot:
+        return await _finish(self._clear_password())
+
+    async def _clear_password(self) -> ManagedProxySnapshot:
+        async with self._lock:
+            self._require_started()
+            pending = await self._transitions.pending()
+            candidate = (
+                ManagedProxyConfig.model_validate(pending.candidate)
+                if pending
+                else self._config
+            )
+            return await self._change(candidate, "clear", None)
+
+    def _require_started(self) -> None:
+        if not self._started or self._closed:
+            raise ProxyError("proxy_lost")
+
+    async def disable(self) -> ManagedProxySnapshot:
+        if self._disabling is None or self._disabling.done():
+            self._disabling = asyncio.create_task(self._disable())
+        return await _join(self._disabling)
+
+    async def _disable(self) -> ManagedProxySnapshot:
+        async with self._lock:
+            self._require_started()
+            if (
+                self._snapshot.phase == "disabled"
+                and await self._transitions.pending() is None
+            ):
+                return self._snapshot
+            candidate = self._config.model_copy(update={"enabled": False})
+            return await self._change(candidate, "unchanged", None, abandon=True)
+
+    async def retry(self) -> ManagedProxySnapshot:
+        if self._retrying is None or self._retrying.done():
+            self._retrying = asyncio.create_task(self._retry(self._generation))
+        return await _join(self._retrying)
+
+    async def _retry(self, generation: int) -> ManagedProxySnapshot:
+        async with self._lock:
+            self._require_started()
+            if (
+                self._snapshot.phase not in {"ready", "disabled"}
+                and generation == self._generation
+            ):
+                await self._activate("retry")
+            return self._snapshot
