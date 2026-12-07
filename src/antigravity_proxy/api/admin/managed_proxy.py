@@ -196,9 +196,7 @@ async def clear_password(
 async def test_upstream(
     service: Manager, payload: ConfigPatch = ConfigPatch()
 ) -> UpstreamTestView:
-    current = await service.settings.get_nonsecret()
-    candidate = _validate(current, payload.model_dump(exclude_unset=True))
-    result = await service.test_upstream(candidate)
+    result = await service.test_upstream(payload.model_dump(exclude_unset=True))
     if result.error_code:
         raise ProxyError(result.error_code)
     view = await _view(service)

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pyotp
+import pytest
 from fastapi.testclient import TestClient
 from managed_proxy.fakes import Keyring, Network, Platform
 
@@ -167,3 +168,100 @@ def test_disabled_edits_preserve_existing_direct_work(tmp_path):
         finally:
             client.portal.call(finished.set)
         assert running.result(timeout=5) == "completed"
+
+
+@pytest.mark.parametrize(
+    "overrides, old_password, new_password",
+    [
+        ({}, "old-key", "new-key"),
+        ({"upstream_port": 2000}, None, "new-key"),
+        ({"upstream_port": 2000}, "old-key", None),
+    ],
+)
+def test_upstream_test_captures_one_revision_and_releases_writers(
+    tmp_path, monkeypatch, overrides, old_password, new_password
+):
+    import asyncio
+    from urllib.parse import urlsplit
+
+    platform, tokens = Platform(), []
+    network = Network(platform)
+    probing, finish_probe = asyncio.Event(), asyncio.Event()
+    send = network.request
+
+    async def request(url, *, target, proxy, timeout):
+        await send(url, target=target, proxy=proxy, timeout=timeout)
+        probing.set()
+        await asyncio.wait_for(finish_probe.wait(), 5)
+
+    network.request = request
+    app = proxy_app(tmp_path, platform, network, Keyring(), tokens)
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        old = {
+            "upstream_host": "old.example",
+            "username": "old-user",
+            "upstream_port": 1080,
+        }
+        new = {
+            "upstream_host": "new.example",
+            "username": "new-user",
+            "upstream_port": 1081,
+        }
+        assert client.patch(ROOT + "/config", json=old).is_success
+        if old_password is not None:
+            assert client.put(
+                ROOT + "/password", json={"password": old_password}
+            ).is_success
+        manager = app.state.managed_proxy
+        test_upstream = manager.test_upstream
+        at_boundary, finish_rotation = asyncio.Event(), asyncio.Event()
+
+        async def during_rotation(*args, **kwargs):
+            at_boundary.set()
+            await asyncio.wait_for(finish_rotation.wait(), 5)
+            return await test_upstream(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "test_upstream", during_rotation)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            testing = pool.submit(client.post, ROOT + "/test", json=overrides)
+            try:
+                client.portal.call(asyncio.wait_for, at_boundary.wait(), 5)
+                assert client.patch(ROOT + "/config", json=new).is_success
+                if new_password is None:
+                    assert client.delete(ROOT + "/password").is_success
+                else:
+                    assert client.put(
+                        ROOT + "/password", json={"password": new_password}
+                    ).is_success
+                client.portal.call(finish_rotation.set)
+                client.portal.call(asyncio.wait_for, probing.wait(), 5)
+                # The slow network peer must not retain the DB, manager or admin lock.
+                assert client.patch(
+                    ROOT + "/config", json={"upstream_host": "later.example"}
+                ).is_success
+                client.portal.call(asyncio.wait_for, manager.desired_config(), 5)
+            finally:
+                client.portal.call(finish_rotation.set)
+                client.portal.call(finish_probe.set)
+            assert testing.result(timeout=5).is_success
+        host = next(event[1] for event in platform.events if event[0] == "bootstrap")
+        proxy = urlsplit(
+            next(event[2] for event in platform.events if event[0] == "https")
+        )
+        assert (host, proxy.username, proxy.password, proxy.port) in {
+            (
+                "old.example",
+                "old-user",
+                old_password,
+                overrides.get("upstream_port", 1080),
+            ),
+            (
+                "new.example",
+                "new-user",
+                new_password,
+                overrides.get("upstream_port", 1081),
+            ),
+        }
+        assert client.get(ROOT).json()["config"]["upstream_port"] == 1081
+        assert not platform.preflight_started.is_set() and not platform.processes

@@ -36,6 +36,7 @@ from antigravity_proxy.managed_proxy.platforms.base import (
 from antigravity_proxy.managed_proxy.probes import TunnelProbes
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.security.secrets import new_token
 from antigravity_proxy.services.admin_auth import AdminAuthService, print_setup_token
@@ -46,6 +47,23 @@ from antigravity_proxy.settings import Settings, load_settings
 class _GuardedPlatform(Protocol):
     @property
     def guard(self) -> AgyProcessGuard: ...
+
+
+async def _close_tunnel(manager: ManagedTunnelManager) -> ProxyErrorCode | None:
+    # close() joins native cleanup even on cancellation. An error snapshot
+    # retains the same ownership for another pass while SQLite is still open.
+    cancelled = None
+    for _ in range(2):
+        try:
+            await manager.close()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        result = await manager.status()
+        if result.phase == "disabled":
+            if cancelled is not None:
+                raise cancelled
+            return None
+    return result.error_code or "proxy_lost"
 
 
 def _packaged_assets() -> Path:
@@ -98,6 +116,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(config)
+        shutdown_error: ProxyErrorCode | None = None
         try:
             run_migrations(config.database_url)
             factory = session_factory(engine)
@@ -141,11 +160,16 @@ def create_app(
                 yield
             finally:
                 try:
-                    await tunnel.close()
+                    shutdown_error = await _close_tunnel(tunnel)
                 finally:
                     await app.state.agy_login.shutdown()
         finally:
-            await engine.dispose()
+            try:
+                await engine.dispose()
+            finally:
+                # Report retained native ownership even if later cleanup was cancelled.
+                if shutdown_error is not None:
+                    raise ProxyError(shutdown_error) from None
 
     app = FastAPI(title="AntigravityProxy", lifespan=lifespan)
     register_error_handlers(app)

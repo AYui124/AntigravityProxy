@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -592,17 +592,31 @@ class ManagedTunnelManager:
                 self._snapshot = replace(self._snapshot, phase="disabled")
 
     async def test_upstream(
-        self, candidate: ManagedProxyConfig, password: str | None = None
+        self,
+        candidate: ManagedProxyConfig | Mapping[str, object],
+        password: str | None = None,
     ) -> ProbeSummary:
         try:
-            candidate = _public_candidate(candidate)
-            if password is None:
+            if isinstance(candidate, ManagedProxyConfig):
+                candidate = _public_candidate(candidate)
+            if password is None or not isinstance(candidate, ManagedProxyConfig):
                 async with self._lock:
                     pending = await self._transitions.pending()
                     if pending is not None:
                         raise ProxyError("proxy_secret_unavailable")
-                    password = await self._secret(await self.settings.get())
+                    async with self.settings.locked_config() as current:
+                        if not isinstance(candidate, ManagedProxyConfig):
+                            if candidate.keys() - CONFIG_FIELDS:
+                                raise ProxyError("proxy_configuration_error")
+                            candidate = ManagedProxyConfig.model_validate(
+                                current.model_dump(include=set(CONFIG_FIELDS))
+                                | dict(candidate)
+                            )
+                        if password is None:
+                            password = await self._secret(current)
             result = await self.probes.upstream(candidate, password)
+        except ValidationError:
+            result = ProbeSummary(error_code="proxy_configuration_error")
         except ProxyError as exc:
             result = ProbeSummary(error_code=exc.code)
         except Exception:

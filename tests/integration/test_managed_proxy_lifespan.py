@@ -141,3 +141,83 @@ async def test_shutdown_fences_work_and_waits_for_descendants_before_helper(tmp_
         await work
     assert provider.registry.descendants_reaped()
     assert platform.events[-4:] == ["agy reaped", "terminated", "restored", "remove"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_retries_transient_participant_reap_before_helper(tmp_path):
+    platform = Platform()
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), [])
+    context = app.router.lifespan_context(app)
+    await context.__aenter__()
+    manager = app.state.managed_proxy
+    assert (await manager.apply(config(), None, True)).phase == "ready"
+
+    class Descendant:
+        async def proxy_lost(self, code, generation):
+            if "reap deferred" not in platform.events:
+                platform.events.append("reap deferred")
+                raise OSError("private native reaper output")
+            # Even on retry the helper and its durable route ownership are intact.
+            assert not platform.processes[0].exit.is_set()
+            assert (await manager.settings.get_nonsecret()).enabled
+            assert await manager._transitions.routes_owned()
+            platform.events.append("reaped")
+
+    manager.register(Descendant())
+    await context.__aexit__(None, None, None)
+    assert platform.events[-4:] == ["reap deferred", "reaped", "terminated", "restored"]
+    assert (await manager.status()).phase == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", [None, "restore", "login_cleanup"])
+async def test_shutdown_surfaces_persistent_restoration_failure(tmp_path, cancel_at):
+    import sqlite3
+
+    from antigravity_proxy.managed_proxy.types import ProxyError
+
+    platform = Platform()
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), [])
+    context = app.router.lifespan_context(app)
+    await context.__aenter__()
+    manager = app.state.managed_proxy
+    assert (await manager.apply(config(), None, True)).phase == "ready"
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def cannot_restore():
+        platform.events.append("restore attempted")
+        started.set()
+        await release.wait()
+        raise OSError("private native restoration evidence")
+
+    platform.stop = cannot_restore
+    login_started, login_release = asyncio.Event(), asyncio.Event()
+    shutdown_login = app.state.agy_login.shutdown
+
+    async def finish_login():
+        await shutdown_login()
+        login_started.set()
+        await login_release.wait()
+
+    app.state.agy_login.shutdown = finish_login
+    close = asyncio.create_task(context.__aexit__(None, None, None))
+    await asyncio.wait_for(started.wait(), 5)
+    if cancel_at == "restore":
+        close.cancel()
+    release.set()
+    await asyncio.wait_for(login_started.wait(), 5)
+    if cancel_at == "login_cleanup":
+        close.cancel()
+    login_release.set()
+    with pytest.raises(ProxyError, match="^proxy_route_failed$") as failure:
+        await close
+    assert failure.value.__context__ is None or failure.value.__suppress_context__
+    assert platform.events.count("restore attempted") == 2
+    assert platform.events.count("terminated") == 1
+    assert (await manager.status()).phase == "error"
+    with sqlite3.connect(app.state.paths.database) as db:
+        marker = db.execute(
+            "select value from system_settings where key = ?",
+            ("managed_proxy.route_ownership",),
+        ).fetchone()
+        assert marker

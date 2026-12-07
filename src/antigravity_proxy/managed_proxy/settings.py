@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -86,10 +87,16 @@ class ManagedProxySettingsService(ResourceService):
             ).all()
             if len(rows) == 1 and rows[0].key == _CONFIG_KEY:
                 return _validate(rows[0].value)
+        async with self.locked_config() as config:
+            return config
+
+    @asynccontextmanager
+    async def locked_config(self) -> AsyncIterator[ManagedProxyConfig]:
+        """Hold the same SQLite writer used by configuration and keyring mutations."""
         async with self.writer() as db:
             row = await self._row(db)
             await self._recover(db, row)
-            return _validate(row.value)
+            yield _validate(row.value)
 
     async def update(self, patch: Mapping[str, object]) -> ManagedProxyConfig:
         try:
