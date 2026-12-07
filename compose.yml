@@ -1,0 +1,43 @@
+services:
+  proxy:
+    build: .
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 35s
+    secrets: [keyring_unlock]
+    environment:
+      ANTIGRAVITY_PROXY_TRUSTED_PROXIES: "${ANTIGRAVITY_PROXY_TRUSTED_PROXIES:-[]}"
+    ports:
+      - "127.0.0.1:${ANTIGRAVITY_PROXY_PORT:-8000}:8000"
+    volumes:
+      - proxy-data:/srv/antigravity-proxy/data
+      - cli-home:/srv/antigravity-proxy/data/cli-home
+      - managed-agy:/srv/antigravity-proxy/data/cli-home/.local/bin
+      - keyring:/srv/antigravity-proxy/data/cli-home/.local/share/keyrings
+      - type: bind
+        source: "${ANTIGRAVITY_WORKSPACE_DIR:?Set the absolute path of the workspace directory}"
+        target: /workspaces
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /srv/antigravity-proxy/data/cli-home/.run:uid=1000,gid=1000,mode=0700
+      - /tmp:mode=1777
+    healthcheck:
+      test: ["CMD", "python", "/opt/antigravity-proxy/deploy/docker/healthcheck.py"]
+      interval: 5s
+      timeout: 7s
+      retries: 12
+      start_period: 15s
+
+secrets:
+  keyring_unlock:
+    file: "${AGY_KEYRING_SECRET_FILE:?Set the absolute path of the private unlock file}"
+
+volumes:
+  proxy-data:
+  cli-home:
+  managed-agy:
+  keyring:

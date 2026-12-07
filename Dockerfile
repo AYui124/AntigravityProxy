@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/src/ ./src/
+RUN npm run build
+
+FROM python:3.12-slim-bookworm AS python-deps
+COPY --from=ghcr.io/astral-sh/uv:0.12.0 /uv /usr/local/bin/uv
+WORKDIR /opt/antigravity-proxy
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
+COPY README.md ./
+COPY packaging/managed-proxy-assets.lock.json ./packaging/
+COPY src/ ./src/
+RUN uv sync --locked --no-dev
+
+FROM python:3.12-slim-bookworm AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl dbus \
+       gnome-keyring gzip libglib2.0-bin tar unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 proxy \
+    && useradd --uid 1000 --gid proxy --home-dir /srv/antigravity-proxy/data/cli-home \
+       --no-create-home proxy \
+    && install -d -o proxy -g proxy -m 0700 /srv/antigravity-proxy/data \
+       /srv/antigravity-proxy/data/cli-home \
+       /srv/antigravity-proxy/data/cli-home/.run \
+       /srv/antigravity-proxy/data/cli-home/.local \
+       /srv/antigravity-proxy/data/cli-home/.local/bin \
+       /srv/antigravity-proxy/data/cli-home/.local/share \
+       /srv/antigravity-proxy/data/cli-home/.local/share/keyrings \
+    && mkdir -p /workspaces
+
+WORKDIR /opt/antigravity-proxy
+ENV PATH="/opt/antigravity-proxy/.venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    ANTIGRAVITY_PROXY_DATA_DIR=/srv/antigravity-proxy/data \
+    HOME=/srv/antigravity-proxy/data/cli-home \
+    XDG_DATA_HOME=/srv/antigravity-proxy/data/cli-home/.local/share \
+    XDG_CONFIG_HOME=/srv/antigravity-proxy/data/cli-home/.config \
+    XDG_STATE_HOME=/srv/antigravity-proxy/data/cli-home/.local/state \
+    XDG_CACHE_HOME=/srv/antigravity-proxy/data/cli-home/.cache \
+    XDG_RUNTIME_DIR=/srv/antigravity-proxy/data/cli-home/.run \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/srv/antigravity-proxy/data/cli-home/.run/bus
+
+COPY --from=python-deps /opt/antigravity-proxy/.venv ./.venv
+COPY src/ ./src/
+COPY packaging/managed-proxy-assets.lock.json ./packaging/
+COPY alembic.ini ./
+COPY migrations/ ./migrations/
+COPY --from=frontend /build/web/dist ./web/dist
+COPY deploy/docker/asgi.py deploy/docker/healthcheck.py ./deploy/docker/
+COPY --chmod=0555 deploy/docker/entrypoint.sh /usr/local/bin/proxy-entrypoint
+
+USER 1000:1000
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/proxy-entrypoint"]
+CMD ["uvicorn", "deploy.docker.asgi:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--ws-max-size", "8192", "--timeout-graceful-shutdown", "15"]
