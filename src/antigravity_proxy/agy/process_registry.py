@@ -59,7 +59,7 @@ def pin_cli_image(path: Path) -> Iterator[None]:
     try:
         if image is not None and image.identity.path != path:
             raise ProxyError("proxy_helper_invalid")
-        with image.identity.pin_for_spawn() if image else nullcontext():
+        with image.identity.pin_for_spawn(image.entrypoint) if image else nullcontext():
             if image is not None:
                 image.check_entrypoint()
             yield

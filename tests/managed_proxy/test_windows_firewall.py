@@ -277,6 +277,48 @@ def pinned():
     return PinnedUpstream((ip_address("192.0.2.7"),), 1080)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows directory sharing")
+@pytest.mark.parametrize("junctions", [False, True], ids=["directory", "junction"])
+def test_writable_entrypoint_component_rejects_spawn_and_releases_pins(
+    tmp_path, junctions, windows_junction_chain
+):
+    import _winapi
+
+    from antigravity_proxy.agy import process_registry
+
+    canonical = tmp_path / "original" / "agy.exe"
+    canonical.parent.mkdir()
+    canonical.touch()
+    intermediate = selected = canonical.parent
+    if junctions:
+        selected, intermediate = windows_junction_chain(canonical.parent)
+    image = process_registry.AgyLaunchImage(
+        selected / canonical.name, VerifiedAgy.capture(canonical)
+    )
+    # An existing FILE_WRITE_DATA handle may coexist with metadata-only checks.
+    token = process_registry._launch_image.set(image)
+    try:
+        writer = _winapi.CreateFile(str(intermediate), 2, 7, 0, 3, 0x02200000, 0)
+        try:
+            with pytest.raises(ProxyError, match="proxy_helper_invalid"):
+                with process_registry.pin_cli_image(canonical):
+                    pytest.fail(
+                        "native creation admitted a writable entrypoint component"
+                    )
+        finally:
+            _winapi.CloseHandle(writer)
+        with process_registry.pin_cli_image(canonical):
+            with pytest.raises(PermissionError), canonical.open("r+b"):
+                pass
+    finally:
+        process_registry._launch_image.reset(token)
+    if junctions:
+        selected.rmdir()
+        intermediate.rmdir()
+    canonical.rename(canonical.with_suffix(".released"))
+    canonical.parent.rename(tmp_path / "released")
+
+
 @pytest.fixture
 def rules(tmp_path):
     from antigravity_proxy.managed_proxy.windows_firewall import WindowsGuard

@@ -7,7 +7,13 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
 from pathlib import Path
 from typing import Any
 
@@ -47,19 +53,47 @@ def installer_argv(platform: str, script: Path, env: dict[str, str]) -> tuple[st
 if sys.platform == "win32":
     from antigravity_proxy.managed_proxy.windows_job import WindowsJob
 
-    async def spawn_windows_cli(
-        *argv: str, **options: Any
-    ) -> asyncio.subprocess.Process:
-        from antigravity_proxy.agy.process_registry import pin_cli_image
+    @asynccontextmanager
+    async def open_windows_child(
+        argv: tuple[str, ...],
+        *,
+        cwd: Path | Callable[[], AbstractContextManager[Path | int]],
+        cli: bool = True,
+        **options: Any,
+    ) -> AsyncIterator[asyncio.subprocess.Process]:
+        from antigravity_proxy.agy.process_registry import (
+            check_cli_launch,
+            pin_cli_image,
+        )
 
-        with pin_cli_image(Path(argv[0])):
-            return await asyncio.create_subprocess_exec(*argv, **options)
+        async def spawn() -> asyncio.subprocess.Process:
+            with nullcontext(cwd) if isinstance(cwd, Path) else cwd() as directory:
+                assert isinstance(directory, Path)
+                return await asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=directory,
+                    creationflags=0x00000004,  # CREATE_SUSPENDED
+                    **options,
+                )
 
-    def attach_cli(pid: int) -> WindowsJob:
-        from antigravity_proxy.agy.process_registry import check_cli_launch
-
-        check_cli_launch()
-        return WindowsJob.attach_suspended(pid)
+        with ExitStack() as pins:
+            if cli:
+                pins.enter_context(pin_cli_image(Path(argv[0])))
+            spawning = asyncio.create_task(spawn())
+            job = None
+            try:
+                child = await asyncio.shield(spawning)
+                if cli:
+                    check_cli_launch()
+                job = WindowsJob.attach_suspended(child.pid)
+                pins.close()  # The job now owns the resumed process.
+                yield child
+            finally:
+                # A cancelled or failed attachment still owns the suspended child.
+                # Retain its pins while creation and the native cleanup settle.
+                await wait_for_cleanup(
+                    asyncio.create_task(stop_windows_child(spawning, job))
+                )
 
     async def stop_windows_child(
         spawning: asyncio.Task[asyncio.subprocess.Process], job: WindowsJob | None
@@ -305,26 +339,15 @@ async def run_process(
     if sys.platform != "win32":
         return await _run_posix(argv, env, cwd, timeout)
     else:
-        spawning = asyncio.create_task(
-            spawn_windows_cli(
-                *argv,
-                cwd=cwd,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                creationflags=0x00000004,  # CREATE_SUSPENDED
-            )
-        )
-        job = None
-        try:
-            process = await asyncio.shield(spawning)
-            job = attach_cli(process.pid)
+        async with open_windows_child(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        ) as process:
             assert process.stdout is not None
             async with asyncio.timeout(timeout):
                 output = await _read_output(process.stdout)
                 return CommandResult(await process.wait(), output)
-        finally:
-            await wait_for_cleanup(
-                asyncio.create_task(stop_windows_child(spawning, job))
-            )

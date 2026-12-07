@@ -55,27 +55,16 @@ if sys.platform == "win32":
     ) -> AsyncIterator[Terminal]:
         if not Path(argv[0]).is_absolute():
             raise ValueError("absolute executable required")
-        spawning = asyncio.create_task(
-            commands.spawn_windows_cli(
-                *argv,
-                cwd=cwd,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                creationflags=0x00000004,  # CREATE_SUSPENDED
-                limit=8192,
-            )
-        )
-        job = None
-        try:
-            process = await asyncio.shield(spawning)
-            job = commands.attach_cli(process.pid)
+        async with commands.open_windows_child(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            limit=8192,
+        ) as process:
             yield _WindowsTerminal(process)
-        finally:
-            await commands.wait_for_cleanup(
-                asyncio.create_task(commands.stop_windows_child(spawning, job))
-            )
 
 else:
     import errno

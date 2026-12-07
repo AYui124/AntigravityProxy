@@ -1,6 +1,7 @@
 import asyncio
 import ctypes as c
 import json
+import os
 import re
 import stat
 import subprocess
@@ -221,6 +222,10 @@ def run_rules(operation: str, rules: list[dict[str, str]]) -> None:
     raise ProxyError("proxy_route_failed")
 
 
+class _FileAttributeTagInfo(c.Structure):
+    _fields_ = [("attributes", U32), ("tag", U32)]
+
+
 @dataclass(frozen=True)
 class VerifiedAgy:
     """Capture at the successful agy verification boundary, before a later launch."""
@@ -257,9 +262,8 @@ class VerifiedAgy:
         raise ProxyError("proxy_helper_invalid")
 
     @contextmanager
-    def pin_for_spawn(self) -> Iterator[None]:
-        # Freeze path components against rename/delete and the image against writes
-        # until CreateProcess has mapped the image into the suspended child.
+    def pin_for_spawn(self, entrypoint: Path) -> Iterator[None]:
+        """Hold the canonical file and every binding used by the selected name."""
         kernel = system_library("kernel32")
         open_path = function(
             kernel,
@@ -274,15 +278,61 @@ class VerifiedAgy:
             HANDLE,
         )
         close = function(kernel, "CloseHandle", c.c_int, HANDLE)
+        get_info = function(
+            kernel,
+            "GetFileInformationByHandleEx",
+            c.c_int,
+            HANDLE,
+            c.c_int,
+            HANDLE,
+            U32,
+        )
         with ExitStack() as pins:
-            for part in (*reversed(self.path.parents), self.path):
-                share = 1 if part == self.path else 3  # FILE_SHARE_READ / WRITE
-                handle = open_path(str(part), 1, share, None, 3, 0x02200000, None)
-                if handle == HANDLE(-1).value:
-                    raise ProxyError("proxy_helper_invalid")
-                pins.callback(close, handle)
-            if VerifiedAgy.capture(self.path) != self:
+            ordinary: set[str] = set()
+
+            def pin_chain(path: Path) -> Path:
+                # Win32 collapses dot components in DOS paths before it opens them.
+                path = Path(os.path.normpath(path))
+                # Windows permits up to 63 reparse substitutions per path.
+                for _ in range(64):
+                    for part in (*reversed(path.parents), path):
+                        name = str(part)
+                        if name in ordinary:
+                            continue
+                        # FILE_READ_DATA | READ_ATTRIBUTES participates in share
+                        # checks. Share only reads on the reparse object itself.
+                        # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+                        handle = open_path(name, 0x81, 1, None, 3, 0x02200000, None)
+                        if handle == HANDLE(-1).value:
+                            raise ProxyError("proxy_helper_invalid")
+                        pins.callback(close, handle)
+                        info = _FileAttributeTagInfo()
+                        if not get_info(handle, 9, c.byref(info), c.sizeof(info)):
+                            raise ProxyError("proxy_helper_invalid")
+                        if info.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            # Restart at the substitution target. Following the
+                            # next raw prefix directly could skip another junction.
+                            target = part.parent / part.readlink()
+                            path = Path(
+                                os.path.normpath(target / path.relative_to(part))
+                            )
+                            break
+                        ordinary.add(name)
+                    else:
+                        return path
                 raise ProxyError("proxy_helper_invalid")
+
+            try:
+                pin_chain(self.path)
+                target = pin_chain(entrypoint)
+                if (
+                    VerifiedAgy.capture(self.path) != self
+                    or not target.samefile(self.path)
+                    or not entrypoint.samefile(self.path)
+                ):
+                    raise ProxyError("proxy_helper_invalid")
+            except (OSError, RuntimeError, ValueError):
+                raise ProxyError("proxy_helper_invalid") from None
             yield
 
 

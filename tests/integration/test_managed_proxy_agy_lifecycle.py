@@ -410,6 +410,89 @@ async def test_native_spawn_pins_verified_image_until_create_returns(
     assert seen == [str(path)]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native Windows junction and job ownership")
+@pytest.mark.parametrize("boundary", ["create", "resume"])
+async def test_native_probe_holds_selected_junction_through_resume(
+    lifecycle, monkeypatch, tmp_path, windows_junction_chain, boundary
+):
+    import _winapi
+    import shutil
+    from pathlib import Path
+
+    import psutil
+
+    from antigravity_proxy.agy.commands import run_process
+
+    rig = lifecycle
+    original = rig.locator.managed_executable
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/whoami.exe", original)
+    replacement = tmp_path / "replacement" / original.name
+    replacement.parent.mkdir()
+    shutil.copyfile(original, replacement)
+    selected, intermediate = windows_junction_chain(original.parent)
+    entrypoint = selected / original.name
+    await rig.enable()
+
+    def open_for_reparse_write(junction):
+        # FILE_WRITE_DATA on the junction object, sharing read, write and delete.
+        handle = _winapi.CreateFile(str(junction), 2, 7, 0, 3, 0x02200000, 0)
+        _winapi.CloseHandle(handle)
+
+    def retarget(junction):
+        junction.rmdir()
+        _winapi.CreateJunction(str(replacement.parent), str(junction))
+
+    checked = []
+
+    def assert_locked():
+        for junction in (selected, intermediate):
+            with pytest.raises(PermissionError) as remove:
+                retarget(junction)
+            assert remove.value.winerror in {5, 32}  # ACCESS_DENIED / SHARING_VIOLATION
+            with pytest.raises(PermissionError) as write:
+                open_for_reparse_write(junction)
+            assert write.value.winerror in {5, 32}
+        with pytest.raises(PermissionError), original.open("r+b"):
+            pass
+        checked.append(boundary)
+
+    create = asyncio.create_subprocess_exec
+    resume = psutil.Process.resume
+    mapped = []
+
+    async def create_suspended(*argv, **options):
+        if boundary == "create":
+            await asyncio.to_thread(assert_locked)
+        child = await create(*argv, **options)
+        mapped.append(Path(psutil.Process(child.pid).exe()))
+        return child
+
+    def resume_suspended(child):
+        if boundary == "resume":
+            assert_locked()
+        resume(child)
+
+    runner = rig.locator.runner
+
+    async def probe(argv, **options):
+        if argv[1:] == ("--version",):
+            result = await run_process((argv[0],), **options)
+            assert result.returncode == 0
+        return await runner(argv, **options)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_suspended)
+    monkeypatch.setattr(psutil.Process, "resume", resume_suspended)
+    monkeypatch.setattr(rig.locator, "runner", probe)
+    assert (await rig.locator.probe(entrypoint)).executable == original
+    assert checked == [boundary]
+    assert mapped == [original]
+
+    for junction in (intermediate, selected):
+        open_for_reparse_write(junction)
+        retarget(junction)
+        assert entrypoint.resolve(strict=True) == replacement
+
+
 async def test_download_failure_removes_proxy_from_public_exception_chain(lifecycle):
     rig = lifecycle
     await rig.manager.apply(config(username="user/name"), "p@ss/word", True)
@@ -661,7 +744,7 @@ async def test_native_pin_failure_fences_before_new_install(lifecycle, monkeypat
         return await previous(argv, **kwargs)
 
     @contextmanager
-    def failed_pin(self):
+    def failed_pin(self, entrypoint):
         raise ProxyError("proxy_helper_invalid")
         yield
 

@@ -202,40 +202,17 @@ async def _open_child(
     agy_service: bool = False,
 ) -> AsyncIterator[_Stdio]:
     if sys.platform == "win32":
-
-        async def spawn() -> asyncio.subprocess.Process:
-            with cwd() as directory:
-                assert isinstance(directory, Path)
-                create = (
-                    commands.spawn_windows_cli
-                    if agy_service
-                    else asyncio.create_subprocess_exec
-                )
-                return await create(
-                    *argv,
-                    cwd=directory,
-                    env=env,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=stderr,
-                    creationflags=0x00000004,  # CREATE_SUSPENDED
-                )
-
-        spawning = asyncio.create_task(spawn())
-        job = None
-        try:
-            child = await asyncio.shield(spawning)
-            job = (
-                commands.attach_cli(child.pid)
-                if agy_service
-                else commands.WindowsJob.attach_suspended(child.pid)
-            )
+        async with commands.open_windows_child(
+            argv,
+            cwd=cwd,
+            cli=agy_service,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+        ) as child:
             assert child.stdin is not None and child.stdout is not None
             yield _Stdio(child.stdout, child.stdin, lambda: child.returncode)
-        finally:
-            await commands.wait_for_cleanup(
-                asyncio.create_task(commands.stop_windows_child(spawning, job))
-            )
         return
 
     with ExitStack() as launch:
