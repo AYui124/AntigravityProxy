@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Link, Navigate, Route, Routes } from 'react-router';
 import { AdminShell } from '../layout/AdminShell';
 import { adminHome, navigation, type AdminDestination } from '../layout/navigation';
-import { schemeManager, theme } from './theme';
+import { cssVariablesResolver, schemeManager, theme } from './theme';
 
 const queryClient = new QueryClient();
 
@@ -60,7 +60,10 @@ function DestinationPage({ destination }: { destination: AdminDestination }) {
 
 export function App() {
   return (
-    <MantineProvider theme={theme} colorSchemeManager={schemeManager} defaultColorScheme="auto">
+    <MantineProvider
+      theme={theme} cssVariablesResolver={cssVariablesResolver}
+      colorSchemeManager={schemeManager} defaultColorScheme="auto"
+    >
       <QueryClientProvider client={queryClient}>
         <Routes>
           <Route element={<AdminShell />}>

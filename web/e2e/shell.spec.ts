@@ -17,6 +17,43 @@ async function expectNoOverflow(page: Page) {
   expect(dimensions.content).toBeLessThanOrEqual(dimensions.viewport);
 }
 
+function relativeLuminance(rgb: string) {
+  const channels = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(rgb);
+  if (!channels) throw new Error(`Expected opaque sRGB color, received ${rgb}`);
+  const [red, green, blue] = channels.slice(1).map(value => {
+    const s = Number(value) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+async function expectReadableText(text: Locator) {
+  await expect(text).toBeVisible();
+  const { foreground, background } = await text.evaluate(element => {
+    for (let surface: Element | null = element; surface; surface = surface.parentElement) {
+      const background = getComputedStyle(surface).backgroundColor;
+      if (background !== 'rgba(0, 0, 0, 0)') {
+        return { foreground: getComputedStyle(element).color, background };
+      }
+    }
+    throw new Error('Text has no painted background');
+  });
+  const ink = relativeLuminance(foreground);
+  const surface = relativeLuminance(background);
+  const contrast = (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05);
+  expect.soft(contrast, `${foreground} on ${background}`).toBeGreaterThanOrEqual(4.5);
+}
+
+test('light theme provides AA text contrast on sidebar, main and card surfaces', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.goto('/admin');
+  const nav = page.getByRole('navigation', { name: '主导航' });
+  await expectReadableText(nav.getByText('运行', { exact: true }));
+  await expectReadableText(page.getByText('查看代理运行记录，管理资源与系统配置。'));
+  await nav.getByRole('link', { name: '请求记录' }).click();
+  await expectReadableText(page.getByText('此页面尚未接入管理功能。'));
+});
+
 for (const width of [390, 768, 1440]) {
   test(`navigation and actions remain reachable at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 860 });
