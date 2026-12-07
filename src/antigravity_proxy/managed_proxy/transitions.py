@@ -4,6 +4,7 @@ from typing import Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.db.models import SystemSetting
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
@@ -12,6 +13,7 @@ from antigravity_proxy.managed_proxy.types import (
     PASSWORD_REF,
     ManagedProxyConfig,
     ProxyError,
+    SupersededTransition,
 )
 
 _KEY = "managed_proxy.transition"
@@ -105,45 +107,59 @@ class ConfigTransitions:
                 row.value = intent.model_dump()
         return intent
 
-    async def _checkpoint(self, intent: Transition, *, finished: bool = False) -> None:
-        async with self.settings.writer() as db:
-            row = await db.get(SystemSetting, _KEY)
-            if row is None or self._parse(row).operation_id != intent.operation_id:
-                raise ProxyError("proxy_configuration_error")
-            if finished:
-                await db.delete(row)
-            else:
-                row.value = intent.model_dump()
+    async def _owned(
+        self, db: AsyncSession, operation_id: str
+    ) -> tuple[SystemSetting, Transition]:
+        row = await db.get(SystemSetting, _KEY)
+        if row is not None:
+            current = self._parse(row)
+            if current.operation_id == operation_id:
+                return row, current
+        raise SupersededTransition()
 
     async def write_credential(self, intent: Transition, password: str | None) -> None:
         if intent.password_action == "unchanged":
             return
+
+        async def guard(db: AsyncSession) -> None:
+            await self._owned(db, intent.operation_id)
+
         if intent.password_action == "set":
-            if password is None:
-                raise ProxyError("proxy_secret_unavailable")
             # Record conclusive absence before a first write. Replacing a
             # present secret cannot be proven from presence after a crash.
-            if await self.settings.credentials.get(PASSWORD_REF) is None:
-                intent.was_absent = True
-                await self._checkpoint(intent)
-            await self.settings.set_password(password)
+            async with self.settings.writer() as db:
+                row, current = await self._owned(db, intent.operation_id)
+                if password is None:
+                    raise ProxyError("proxy_secret_unavailable")
+                if await self.settings.credentials.get(PASSWORD_REF) is None:
+                    current.was_absent = True
+                    row.value = current.model_dump()
+            await self.settings.set_password(password, guard=guard)
         else:
-            await self.settings.clear_password()
-        intent.credential_committed = True
-        await self._checkpoint(intent)
+            await self.settings.clear_password(guard=guard)
+        async with self.settings.writer() as db:
+            row, current = await self._owned(db, intent.operation_id)
+            current.credential_committed = True
+            row.value = current.model_dump()
 
     async def commit(self, intent: Transition) -> ManagedProxyConfig:
-        if intent.password_action != "unchanged":
-            current = await self.settings.get()
-            present = await self.settings.credentials.get(PASSWORD_REF) is not None
-            required = intent.password_action == "set"
-            proved = not required or intent.credential_committed or intent.was_absent
-            if (
-                not proved
-                or current.password_configured != required
-                or present != required
-            ):
-                raise ProxyError("proxy_secret_unavailable")
-        config = await self.settings.update(intent.candidate)
-        await self._checkpoint(intent, finished=True)
-        return config
+        async with self.settings.writer() as db:
+            row, current = await self._owned(db, intent.operation_id)
+            check_password = current.password_action != "unchanged"
+            config = await self.settings.update_in_transaction(
+                db, current.candidate, require_password_recovery=check_password
+            )
+            if check_password:
+                present = await self.settings.credentials.get(PASSWORD_REF) is not None
+                required = current.password_action == "set"
+                proved = (
+                    not required or current.credential_committed or current.was_absent
+                )
+                if (
+                    not proved
+                    or config.password_configured != required
+                    or present != required
+                ):
+                    raise ProxyError("proxy_secret_unavailable")
+            await db.delete(row)
+            return config

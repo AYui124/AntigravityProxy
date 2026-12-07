@@ -325,7 +325,7 @@ async def test_interrupted_password_intent_cannot_restore_guest_or_stale_passwor
     if previous:
         await rig.manager.apply(config(), previous, True)
 
-    async def crash_before_native_write(password):
+    async def crash_before_native_write(password, *, guard):
         raise Interrupted()
 
     monkeypatch.setattr(rig.settings, "set_password", crash_before_native_write)
@@ -363,7 +363,7 @@ async def test_explicit_disable_abandons_pending_candidate_but_preserves_secret(
     await rig.manager.start()
     await rig.manager.apply(config(), "keep", True)
 
-    async def crash(password):
+    async def crash(password, *, guard):
         raise Interrupted()
 
     monkeypatch.setattr(rig.settings, "set_password", crash)
@@ -453,8 +453,8 @@ async def test_native_commit_crash_distinguishes_first_set_from_replacement(
     await rig.manager.start()
     native_set = rig.settings.set_password
 
-    async def crash_after_write(password):
-        await native_set(password)
+    async def crash_after_write(password, *, guard):
+        await native_set(password, guard=guard)
         raise Interrupted()
 
     monkeypatch.setattr(rig.settings, "set_password", crash_after_write)
@@ -677,6 +677,65 @@ async def test_staged_disable_checks_durable_intent_after_provisioning(
         assert rig.manager.network_admission()[1] == "proxy_lost"
         assert (await rig.manager.retry()).phase == "ready"
     finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enable", "disable"])
+async def test_startup_preserves_newer_commit_during_route_restoration(
+    database, tmp_path, monkeypatch, enabled
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    restored, resume = asyncio.Event(), asyncio.Event()
+    stop = rig.platform.stop
+    checks = []
+
+    async def pause_after_restore():
+        await stop()
+        restored.set()
+        await resume.wait()
+
+    async def provision():
+        await transitions.require_disabled()
+        checks.append(rig.manager.network_admission()[1])
+
+    monkeypatch.setattr(rig.platform, "stop", pause_after_restore)
+    startup = asyncio.create_task(rig.manager.start(disabled_check=provision))
+    try:
+        async with asyncio.timeout(5):
+            await restored.wait()
+            assert rig.manager.network_admission()[1] is not None
+            newer = config(
+                enabled=enabled, upstream_host="newer.example", upstream_port=9999
+            )
+            intent = await transitions.stage(newer, "unchanged", restore_required=False)
+            assert await transitions.commit(intent) == newer
+            resume.set()
+            await startup
+
+        assert rig.manager.network_admission()[1] == "proxy_configuration_error"
+        assert not checks
+        saved = await rig.settings.get_nonsecret()
+        assert (saved.enabled, saved.upstream_host, saved.upstream_port) == (
+            enabled,
+            "newer.example",
+            9999,
+        )
+        assert await transitions.pending() is None
+        assert not await transitions.routes_owned()
+
+        recovered = await rig.manager.retry()
+        if enabled:
+            assert recovered.phase == "ready" and not checks
+            assert ("bootstrap", "newer.example") in rig.platform.events
+            assert await transitions.routes_owned()
+        else:
+            assert recovered.phase == "disabled" and not rig.platform.processes
+            assert len(checks) == 1 and checks[0] is not None
+            assert not await transitions.routes_owned()
+    finally:
+        resume.set()
+        await startup
         await rig.manager.close()
 
 

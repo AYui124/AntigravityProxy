@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -18,11 +18,13 @@ from antigravity_proxy.managed_proxy.types import (
     PasswordAction,
     ProxyCredentialRetryRequired,
     ProxyError,
+    SupersededTransition,
 )
 from antigravity_proxy.services.resources import ResourceError, ResourceService
 
 _CONFIG_KEY = "managed_proxy.config"
 _PENDING_KEY = "managed_proxy.pending_password"
+PasswordGuard = Callable[[AsyncSession], Awaitable[None]]
 
 
 class _PendingPassword(BaseModel):
@@ -100,24 +102,34 @@ class ManagedProxySettingsService(ResourceService):
 
     async def update(self, patch: Mapping[str, object]) -> ManagedProxyConfig:
         try:
-            if patch.keys() - CONFIG_FIELDS:
-                raise ProxyError("proxy_configuration_error")
             async with self.writer() as db:
-                row = await self._row(db)
-                # Disabling must remain available while a credential needs recovery.
-                if patch.get("enabled") is not False:
-                    await self._recover(db, row)
-                before = _validate(row.value).stored_values()
-                config = _validate(before | dict(patch))
-                row.value = config.stored_values()
-                changed = tuple(key for key in patch if before[key] != row.value[key])
-                add_event(db, "config_update", "success", changed)
-                return config
+                return await self.update_in_transaction(db, patch)
         except ProxyCredentialRetryRequired:
             raise
         except ProxyError as exc:
             await self.audit.record("config_update", "failure", error_code=exc.code)
             raise
+
+    async def update_in_transaction(
+        self,
+        db: AsyncSession,
+        patch: Mapping[str, object],
+        *,
+        require_password_recovery: bool = False,
+    ) -> ManagedProxyConfig:
+        """Apply the patch and its audit using the caller's SQLite writer."""
+        if patch.keys() - CONFIG_FIELDS:
+            raise ProxyError("proxy_configuration_error")
+        row = await self._row(db)
+        # A disable without a password action can leave an unrelated marker pending.
+        if require_password_recovery or patch.get("enabled") is not False:
+            await self._recover(db, row)
+        before = _validate(row.value).stored_values()
+        config = _validate(before | dict(patch))
+        row.value = config.stored_values()
+        changed = tuple(key for key in patch if before[key] != row.value[key])
+        add_event(db, "config_update", "success", changed)
+        return config
 
     @staticmethod
     def _complete(db: AsyncSession, row: SystemSetting, action: PasswordAction) -> None:
@@ -153,9 +165,13 @@ class ManagedProxySettingsService(ResourceService):
         await db.delete(marker)
         await db.flush()
 
-    async def _password(self, action: PasswordAction, password: str | None) -> None:
+    async def _password(
+        self, action: PasswordAction, password: str | None, guard: PasswordGuard | None
+    ) -> None:
         try:
             async with self.writer() as db:
+                if guard is not None:
+                    await guard(db)
                 row = await self._row(db)
                 _validate(row.value)
                 if action == "password_set" and not isinstance(password, str):
@@ -172,6 +188,8 @@ class ManagedProxySettingsService(ResourceService):
                     was_present=was_present,
                 )
                 db.add(SystemSetting(key=_PENDING_KEY, value=pending.model_dump()))
+        except SupersededTransition:
+            raise
         except ProxyError as exc:
             await self.audit.record(action, "failure", error_code=exc.code)
             raise
@@ -180,6 +198,8 @@ class ManagedProxySettingsService(ResourceService):
         # against recovery and other writers, including those in other processes.
         try:
             async with self.writer() as db:
+                if guard is not None:
+                    await guard(db)
                 marker = await db.get(SystemSetting, _PENDING_KEY)
                 if marker is None or marker.value != pending.model_dump():
                     # An explicit retry or conclusive recovery already consumed it.
@@ -192,25 +212,29 @@ class ManagedProxySettingsService(ResourceService):
                 self._complete(db, row, action)
                 await db.delete(marker)
             return
+        except SupersededTransition:
+            raise
         except (SQLAlchemyError, ResourceError, ProxyError):
             pass
         # Keep the intent available after an ambiguous commit or native outcome.
         raise ProxyCredentialRetryRequired(action)
 
     async def _finish_password_change(
-        self, action: PasswordAction, password: str | None
+        self, action: PasswordAction, password: str | None, guard: PasswordGuard | None
     ) -> None:
         # Native keyring I/O keeps running after cancellation of its awaiting task.
         # Keep its SQLite writer until the reference and audit are committed.
-        operation = asyncio.create_task(self._password(action, password))
+        operation = asyncio.create_task(self._password(action, password, guard))
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
             await asyncio.shield(operation)
             raise
 
-    async def set_password(self, password: str) -> None:
-        await self._finish_password_change("password_set", password)
+    async def set_password(
+        self, password: str, *, guard: PasswordGuard | None = None
+    ) -> None:
+        await self._finish_password_change("password_set", password, guard)
 
-    async def clear_password(self) -> None:
-        await self._finish_password_change("password_cleared", None)
+    async def clear_password(self, *, guard: PasswordGuard | None = None) -> None:
+        await self._finish_password_change("password_cleared", None, guard)

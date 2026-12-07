@@ -51,6 +51,11 @@ class ProxyError(Exception):
         super().__init__(code)
 
 
+class SupersededTransition(ProxyError):
+    def __init__(self) -> None:
+        super().__init__("proxy_configuration_error")
+
+
 class ProxyCredentialRetryRequired(ProxyError):
     def __init__(self, retry_action: PasswordAction):
         self.retry_action = retry_action
