@@ -29,6 +29,7 @@ ProxyAuditAction = Literal[
     "fail_closed",
 ]
 ProxyAuditOutcome = Literal["success", "failure"]
+PasswordAction = Literal["password_set", "password_cleared"]
 ProxyErrorCode = Literal[
     "proxy_disabled",
     "proxy_configuration_error",
@@ -50,6 +51,12 @@ class ProxyError(Exception):
         super().__init__(code)
 
 
+class ProxyCredentialRetryRequired(ProxyError):
+    def __init__(self, retry_action: PasswordAction):
+        self.retry_action = retry_action
+        super().__init__("proxy_secret_unavailable")
+
+
 def _host(value: str, *, upstream: bool) -> str:
     if "%" in value:
         raise ValueError("Invalid host")
@@ -60,7 +67,7 @@ def _host(value: str, *, upstream: bool) -> str:
         labels = name.split(".")
         if (
             len(name) > 253
-            or re.fullmatch(r"[0-9.]+", name)
+            or all(re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", label) for label in labels)
             or not all(
                 re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                 for label in labels

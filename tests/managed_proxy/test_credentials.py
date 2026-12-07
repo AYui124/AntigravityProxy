@@ -3,7 +3,7 @@ import json
 from threading import Event
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
@@ -123,3 +123,78 @@ async def test_cancel_during_credential_write_preserves_reference_and_audit(data
     async with database() as db:
         event = (await db.scalars(select(ProxyAuditEvent))).one()
         assert (event.action, event.outcome) == ("password_set", "success")
+
+
+@pytest.mark.parametrize("kind", ["initial", "clear", "replacement"])
+@pytest.mark.asyncio
+async def test_recover_interrupted_keyring_commit(database, kind):
+    backend = MemoryBackend()
+    store = CredentialStore(backend)
+    ref = "managed-proxy-upstream"
+    service = ManagedProxySettingsService(database, store)
+    if kind != "initial":
+        await service.set_password("original password")
+    expected = None if kind == "clear" else "changed password"
+    # The audit INSERT succeeds. SQLite checks this intentional FK violation
+    # during COMMIT, after the real service has completed its native mutation.
+    async with database.begin() as db:
+        await db.execute(text("CREATE TABLE commit_parent(id INTEGER PRIMARY KEY)"))
+        await db.execute(
+            text(
+                "CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"
+            )
+        )
+        await db.execute(
+            text(
+                "CREATE TRIGGER fail_password_commit AFTER INSERT "
+                "ON proxy_audit_events BEGIN INSERT INTO commit_child VALUES (1); END"
+            )
+        )
+    try:
+        with pytest.raises(
+            ProxyError, match="^proxy_secret_unavailable$"
+        ) as interrupted:
+            if kind == "clear":
+                await service.clear_password()
+            else:
+                await service.set_password(expected)
+        action = "password_cleared" if kind == "clear" else "password_set"
+        assert interrupted.value.retry_action == action
+        assert interrupted.value.__context__ is None
+    finally:
+        async with database.begin() as db:
+            await db.execute(text("DROP TRIGGER fail_password_commit"))
+    assert await store.get(ref) == expected
+    async with database() as db:
+        values = (await db.scalars(select(SystemSetting.value))).all()
+        assert "original password" not in json.dumps(values)
+        assert "changed password" not in json.dumps(values)
+
+    reopened = ManagedProxySettingsService(database, store)
+    if kind == "replacement":
+        for operation in (
+            reopened.get,
+            lambda: reopened.update({"probe_timeout_seconds": 5}),
+        ):
+            with pytest.raises(ProxyError, match="^proxy_secret_unavailable$") as retry:
+                await operation()
+            assert retry.value.retry_action == "password_set"
+            assert retry.value.__context__ is None
+        await reopened.set_password("explicit retry")
+        assert await store.get(ref) == "explicit retry"
+    for _ in range(2):
+        assert (await reopened.get()).password_configured == (kind != "clear")
+    async with database() as db:
+        events = (await db.scalars(select(ProxyAuditEvent))).all()
+        changes = [(e.action, e.outcome, e.error_code) for e in events]
+        originals = [] if kind == "initial" else [("password_set", "success", None)]
+        recovered = {
+            "initial": [("password_set", "success", None)],
+            "clear": [("password_cleared", "success", None)],
+            "replacement": [
+                ("password_set", "failure", "proxy_secret_unavailable"),
+                ("password_set", "success", None),
+            ],
+        }
+        assert changes == originals + recovered[kind]

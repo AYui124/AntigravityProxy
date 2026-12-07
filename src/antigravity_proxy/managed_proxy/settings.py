@@ -1,7 +1,10 @@
 import asyncio
 from collections.abc import Mapping
+from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from antigravity_proxy.db.models import SystemSetting
@@ -11,12 +14,22 @@ from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
     PASSWORD_REF,
     ManagedProxyConfig,
-    ProxyAuditAction,
+    PasswordAction,
+    ProxyCredentialRetryRequired,
     ProxyError,
 )
-from antigravity_proxy.services.resources import ResourceService
+from antigravity_proxy.services.resources import ResourceError, ResourceService
 
 _CONFIG_KEY = "managed_proxy.config"
+_PENDING_KEY = "managed_proxy.pending_password"
+
+
+class _PendingPassword(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    operation_id: str
+    action: PasswordAction
+    was_present: bool
 
 
 def _validate(values: object) -> ManagedProxyConfig:
@@ -48,11 +61,19 @@ class ManagedProxySettingsService(ResourceService):
 
     async def get(self) -> ManagedProxyConfig:
         async with self.factory() as db:
-            row = await db.get(SystemSetting, _CONFIG_KEY)
-            if row is not None:
-                return _validate(row.value)
+            rows = (
+                await db.scalars(
+                    select(SystemSetting).where(
+                        SystemSetting.key.in_((_CONFIG_KEY, _PENDING_KEY))
+                    )
+                )
+            ).all()
+            if len(rows) == 1 and rows[0].key == _CONFIG_KEY:
+                return _validate(rows[0].value)
         async with self.writer() as db:
-            return _validate((await self._row(db)).value)
+            row = await self._row(db)
+            await self._recover(db, row)
+            return _validate(row.value)
 
     async def update(self, patch: Mapping[str, object]) -> ManagedProxyConfig:
         try:
@@ -60,40 +81,94 @@ class ManagedProxySettingsService(ResourceService):
                 raise ProxyError("proxy_configuration_error")
             async with self.writer() as db:
                 row = await self._row(db)
+                await self._recover(db, row)
                 before = _validate(row.value).stored_values()
                 config = _validate(before | dict(patch))
                 row.value = config.stored_values()
                 changed = tuple(key for key in patch if before[key] != row.value[key])
                 add_event(db, "config_update", "success", changed)
                 return config
+        except ProxyCredentialRetryRequired:
+            raise
         except ProxyError as exc:
             await self.audit.record("config_update", "failure", error_code=exc.code)
             raise
 
-    async def _password(self, action: ProxyAuditAction, password: str | None) -> None:
+    @staticmethod
+    def _complete(db: AsyncSession, row: SystemSetting, action: PasswordAction) -> None:
+        values = _validate(row.value).stored_values()
+        values["password_secret_ref"] = (
+            PASSWORD_REF if action == "password_set" else None
+        )
+        row.value = values
+        add_event(db, action, "success")
+
+    async def _recover(
+        self, db: AsyncSession, row: SystemSetting, *, explicit_retry: bool = False
+    ) -> None:
+        marker = await db.get(SystemSetting, _PENDING_KEY)
+        if marker is None:
+            return
+        try:
+            pending = _PendingPassword.model_validate(marker.value)
+        except ValidationError:
+            raise ProxyError("proxy_configuration_error") from None
+        present = await self.credentials.get(PASSWORD_REF) is not None
+        if (pending.action == "password_cleared" and not present) or (
+            pending.action == "password_set" and not pending.was_present and present
+        ):
+            self._complete(db, row, pending.action)
+        elif explicit_retry:
+            add_event(
+                db, pending.action, "failure", error_code="proxy_secret_unavailable"
+            )
+        else:
+            # Presence alone cannot distinguish an old credential from its replacement.
+            raise ProxyCredentialRetryRequired(pending.action)
+        await db.delete(marker)
+        await db.flush()
+
+    async def _password(self, action: PasswordAction, password: str | None) -> None:
         try:
             async with self.writer() as db:
                 row = await self._row(db)
-                values = _validate(row.value).stored_values()
+                _validate(row.value)
                 if action == "password_set" and not isinstance(password, str):
                     raise ProxyError("proxy_configuration_error")
-                values["password_secret_ref"] = (
-                    PASSWORD_REF if password is not None else None
+                await self._recover(db, row, explicit_retry=True)
+                pending = _PendingPassword(
+                    operation_id=uuid4().hex,
+                    action=action,
+                    was_present=await self.credentials.get(PASSWORD_REF) is not None,
                 )
-                row.value = values
-                add_event(db, action, "success")
-                # Check database constraints before touching the external store.
-                await db.flush()
-                if password is None:
-                    await self.credentials.delete(PASSWORD_REF)
-                else:
-                    await self.credentials.set(PASSWORD_REF, password)
+                db.add(SystemSetting(key=_PENDING_KEY, value=pending.model_dump()))
         except ProxyError as exc:
             await self.audit.record(action, "failure", error_code=exc.code)
             raise
 
+        # The intent is durable. Serialize the native mutation and its finalization
+        # against recovery and other writers, including those in other processes.
+        try:
+            async with self.writer() as db:
+                marker = await db.get(SystemSetting, _PENDING_KEY)
+                if marker is None or marker.value != pending.model_dump():
+                    # An explicit retry or conclusive recovery already consumed it.
+                    raise ProxyCredentialRetryRequired(action)
+                row = await self._row(db)
+                if password is None:
+                    await self.credentials.delete(PASSWORD_REF)
+                else:
+                    await self.credentials.set(PASSWORD_REF, password)
+                self._complete(db, row, action)
+                await db.delete(marker)
+            return
+        except (SQLAlchemyError, ResourceError, ProxyError):
+            pass
+        # Keep the intent available after an ambiguous commit or native outcome.
+        raise ProxyCredentialRetryRequired(action)
+
     async def _finish_password_change(
-        self, action: ProxyAuditAction, password: str | None
+        self, action: PasswordAction, password: str | None
     ) -> None:
         # Native keyring I/O keeps running after cancellation of its awaiting task.
         # Keep its SQLite writer until the reference and audit are committed.

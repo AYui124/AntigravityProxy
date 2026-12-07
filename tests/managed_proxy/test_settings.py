@@ -1,12 +1,22 @@
 import asyncio
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
 from antigravity_proxy.managed_proxy.audit import ProxyAudit
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import ManagedProxyConfig, ProxyError
+
+
+@pytest.mark.parametrize("host", ["0xAC130001", "0xac.0x13.0.1", "172.0x13.1"])
+def test_legacy_ipv4_spelling_cannot_reach_managed_tun(host):
+    with pytest.raises(ValidationError):
+        ManagedProxyConfig(upstream_host=host)
+    assert (
+        ManagedProxyConfig(upstream_host="0xac.example").upstream_host == "0xac.example"
+    )
 
 
 @pytest.mark.asyncio
