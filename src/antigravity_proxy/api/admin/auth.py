@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, SecretStr
 
 from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.db import models
-from antigravity_proxy.security.secrets import valid_csrf
+from antigravity_proxy.security.secrets import csrf_token, valid_csrf
 from antigravity_proxy.services.admin_auth import (
     SESSION_SECONDS,
     AdminAuthService,
@@ -124,6 +124,11 @@ async def recovery(
         supplied_csrf=request.headers.get("X-CSRF-Token", ""),
     )
     return _set_session(response, session)
+
+
+@router.get("/auth/session", dependencies=[Depends(require_admin)])
+async def session(request: Request) -> dict[str, str]:
+    return {"csrf_token": csrf_token(request.cookies[COOKIE])}
 
 
 @router.post("/auth/logout", status_code=204, dependencies=[Depends(require_admin)])

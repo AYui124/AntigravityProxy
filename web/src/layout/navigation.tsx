@@ -6,6 +6,7 @@ import {
 import type { ComponentType } from 'react';
 
 export const adminHome = '/admin';
+export const authRoutes = { login: '/admin/login', setup: '/admin/setup' } as const;
 
 export interface AdminDestination {
   path: string;

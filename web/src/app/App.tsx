@@ -1,12 +1,14 @@
 import { Button, Grid, Group, MantineProvider, NavLink, Paper, Stack, Text, ThemeIcon, Title } from '@mantine/core';
 import { IconChevronRight } from '@tabler/icons-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Link, Navigate, Route, Routes } from 'react-router';
+import { useState } from 'react';
+import { Link, Navigate, Route, Routes, useLocation } from 'react-router';
 import { AdminShell } from '../layout/AdminShell';
-import { adminHome, navigation, type AdminDestination } from '../layout/navigation';
+import { AuthProvider, GuestOnly, RequireAdmin } from '../auth/AuthProvider';
+import { LoginPage } from '../pages/LoginPage';
+import { SetupPage } from '../pages/SetupPage';
+import { adminHome, authRoutes, navigation, type AdminDestination } from '../layout/navigation';
 import { cssVariablesResolver, schemeManager, theme } from './theme';
-
-const queryClient = new QueryClient();
 
 function Overview() {
   return (
@@ -59,23 +61,33 @@ function DestinationPage({ destination }: { destination: AdminDestination }) {
 }
 
 export function App() {
+  const [queryClient] = useState(() => new QueryClient());
+  const location = useLocation();
   return (
     <MantineProvider
       theme={theme} cssVariablesResolver={cssVariablesResolver}
       colorSchemeManager={schemeManager} defaultColorScheme="auto"
     >
       <QueryClientProvider client={queryClient}>
-        <Routes>
-          <Route element={<AdminShell />}>
-            {navigation.flatMap(group => group.destinations.map(destination => (
-              <Route
-                key={destination.path} path={destination.path}
-                element={<DestinationPage destination={destination} />}
-              />
-            )))}
-          </Route>
-          <Route path="*" element={<Navigate to={adminHome} replace />} />
-        </Routes>
+        <AuthProvider>
+          <Routes>
+            <Route element={<GuestOnly />}>
+              <Route path={authRoutes.setup} element={<SetupPage key={location.key} />} />
+              <Route path={authRoutes.login} element={<LoginPage key={location.key} />} />
+            </Route>
+            <Route element={<RequireAdmin />}>
+              <Route element={<AdminShell />}>
+                {navigation.flatMap(group => group.destinations.map(destination => (
+                  <Route
+                    key={destination.path} path={destination.path}
+                    element={<DestinationPage destination={destination} />}
+                  />
+                )))}
+              </Route>
+            </Route>
+            <Route path="*" element={<Navigate to={adminHome} replace />} />
+          </Routes>
+        </AuthProvider>
       </QueryClientProvider>
     </MantineProvider>
   );

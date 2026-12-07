@@ -1,5 +1,9 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
+test.beforeEach(async ({ page }) => {
+  await page.route('**/admin/api/auth/session', route => route.fulfill({ json: { csrf_token: 'shell-fixture' } }));
+});
+
 async function expectReachable(control: Locator, width: number) {
   await control.scrollIntoViewIfNeeded();
   const box = await control.boundingBox();
