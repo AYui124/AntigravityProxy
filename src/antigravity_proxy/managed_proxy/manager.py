@@ -229,6 +229,14 @@ class ManagedTunnelManager:
     async def status(self) -> ManagedProxySnapshot:
         return self._snapshot
 
+    async def desired_config(self) -> ManagedProxyConfig:
+        """Preserve a staged enable/credential intent during administrator repairs."""
+        async with self._lock:
+            pending = await self._transitions.pending()
+            if pending is not None:
+                return ManagedProxyConfig.model_validate(pending.candidate)
+            return await self.settings.get_nonsecret()
+
     @asynccontextmanager
     async def acquire(self, purpose: AgyPurpose) -> AsyncIterator[AgyExecutionLease]:
         if purpose not in get_args(AgyPurpose):

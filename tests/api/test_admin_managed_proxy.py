@@ -1,0 +1,169 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import pyotp
+from fastapi.testclient import TestClient
+from managed_proxy.fakes import Keyring, Network, Platform
+
+from antigravity_proxy.main import create_app
+from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.probes import TunnelProbes
+from antigravity_proxy.settings import Settings
+
+ROOT = "/admin/api/managed-proxy"
+MUTATIONS = (
+    ("PATCH", "/config", {"upstream_port": 1080}),
+    ("PUT", "/password", {"password": "private"}),
+    ("DELETE", "/password", {}),
+    ("POST", "/test", {}),
+    ("POST", "/enable", {"confirm_global_route": True}),
+    ("POST", "/disable", {}),
+    ("POST", "/retry", {}),
+)
+
+
+def sign_in(client, token):
+    root = "/admin/api"
+    secret = client.post(root + "/setup/totp", json={"token": token}).json()["secret"]
+    credentials = {"username": "admin", "password": "test-password"}
+    code = client.post(
+        root + "/setup/complete",
+        json={**credentials, "token": token, "totp_code": pyotp.TOTP(secret).now()},
+    ).json()["recovery_codes"][0]
+    pending = client.post(root + "/auth/login", json=credentials).json()["pending_id"]
+    return client.post(
+        root + "/auth/recovery", json={"pending_id": pending, "code": code}
+    ).json()["csrf_token"]
+
+
+def proxy_app(tmp_path, platform, network, keyring, tokens):
+    return create_app(
+        Settings(data_dir=tmp_path),
+        output_sink=tokens.append,
+        platform_factory=lambda paths, registry, assets: platform,
+        store_factory=lambda: CredentialStore(keyring),
+        probe_factory=lambda: TunnelProbes(
+            resolve=network.resolve, request=network.request
+        ),
+    )
+
+
+def test_routes_require_admin_factor_session_csrf_and_strict_bodies(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path), output_sink=(tokens := []).append)
+    assert ROOT in app.openapi()["paths"]
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get(ROOT).status_code == 401
+        for method, path, body in MUTATIONS:
+            assert client.request(method, ROOT + path, json=body).status_code == 401
+        csrf = sign_in(client, tokens[0])
+        assert client.get(ROOT).json()["snapshot"]["phase"] == "disabled"
+        for method, path, body in MUTATIONS:
+            assert client.request(method, ROOT + path, json=body).status_code == 403
+        client.headers["X-CSRF-Token"] = csrf
+        for method, path, body in MUTATIONS:
+            response = client.request(
+                method, ROOT + path, json=body | {"unknown": "private-canary"}
+            )
+            assert response.status_code == 422
+            assert "private-canary" not in response.text
+        for patch in (
+            {"enabled": True},
+            {"upstream_port": "1080"},
+            {"password_secret_ref": None},
+        ):
+            assert client.patch(ROOT + "/config", json=patch).status_code == 422
+
+
+def test_upstream_only_and_windows_mutations(tmp_path):
+    platform = Platform()
+    platform.name = "win32"
+    network, keyring, tokens = Network(platform), Keyring(), []
+    app = proxy_app(tmp_path, platform, network, keyring, tokens)
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        for path in ("/disable", "/retry"):
+            assert client.post(ROOT + path).status_code == 409
+        saved = client.patch(
+            ROOT + "/config",
+            json={"upstream_host": "mixed.example", "upstream_port": 1080},
+        )
+        assert saved.json()["config"]["enabled"] is False
+        for password in ("first-private", "second-private"):
+            response = client.put(ROOT + "/password", json={"password": password})
+            assert response.json()["config"]["password_configured"] is True
+            assert password not in response.text
+            assert keyring.value == password
+        tested = client.post(ROOT + "/test", json={"upstream_host": "unsaved.example"})
+        assert tested.json()["test"]["upstream"] is True
+        assert client.get(ROOT).json()["config"]["upstream_host"] == "mixed.example"
+        assert platform.events[0] == ("bootstrap", "unsaved.example")
+        assert not platform.processes and not platform.preflight_started.is_set()
+        assert "restored" not in platform.events
+        rejected = client.post(ROOT + "/enable")
+        assert rejected.status_code == 422
+        assert rejected.json()["error"]["code"] == "proxy_configuration_error"
+        assert not platform.preflight_started.is_set()
+        platform.preflight_release.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                client.post, ROOT + "/enable", json={"confirm_global_route": True}
+            )
+            try:
+                client.portal.call(platform.preflight_started.wait)
+                assert client.post(ROOT + "/disable").status_code == 409
+            finally:
+                client.portal.call(platform.preflight_release.set)
+            enabled = future.result(timeout=10)
+        assert enabled.json()["snapshot"]["phase"] == "ready"
+        assert (
+            client.post(
+                ROOT + "/enable", json={"confirm_global_route": True}
+            ).status_code
+            == 409
+        )
+        platform.faults["route"] = "proxy_route_failed"
+        changed = client.patch(ROOT + "/config", json={"upstream_port": 1081})
+        assert (
+            changed.status_code == 503
+            and changed.json()["error"]["code"] == "proxy_route_failed"
+        )
+        status = client.get(ROOT).json()
+        assert status["config"]["enabled"] and status["config"]["upstream_port"] == 1081
+        assert status["snapshot"]["phase"] == "suspended"
+        platform.faults.clear()
+        assert client.post(ROOT + "/retry").json()["snapshot"]["phase"] == "ready"
+        assert client.post(ROOT + "/disable").json()["snapshot"]["phase"] == "disabled"
+        assert not client.delete(ROOT + "/password").json()["config"][
+            "password_configured"
+        ]
+        assert keyring.value is None
+
+
+def test_disabled_edits_preserve_existing_direct_work(tmp_path):
+    import asyncio
+
+    platform, tokens = Platform(), []
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), tokens)
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        provider = app.state.agy_manager.locator.provider
+        entered, finished = asyncio.Event(), asyncio.Event()
+
+        async def child(lease):
+            entered.set()
+            await finished.wait()
+            return "completed"
+
+        running = client.portal.start_task_soon(provider.run, "models", child)
+        try:
+            client.portal.call(entered.wait)
+            assert client.patch(
+                ROOT + "/config", json={"upstream_port": 1081}
+            ).is_success
+            assert client.put(
+                ROOT + "/password", json={"password": "one-use"}
+            ).is_success
+            assert client.delete(ROOT + "/password").is_success
+            assert not running.done()
+        finally:
+            client.portal.call(finished.set)
+        assert running.result(timeout=5) == "completed"
