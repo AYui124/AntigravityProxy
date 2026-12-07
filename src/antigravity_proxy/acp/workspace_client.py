@@ -61,6 +61,9 @@ MAX_ARGUMENT_BYTES = 32 * 1024
 MAX_ARGV_BYTES = 1024 * 1024
 MAX_ENV_VARIABLES = 128
 MAX_ENV_BYTES = 64 * 1024
+MAX_ENV_SCAN_BYTES = 2 * MAX_ENV_BYTES
+MAX_ENV_DECODE_LAYERS = 4
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 MAX_PERMISSION_LOCATIONS = 128
 MAX_PERMISSION_OPTIONS = 16
 MAX_IDENTIFIER_BYTES = 1024
@@ -130,9 +133,9 @@ def _terminal_arguments(command: str, args: list[str] | None) -> tuple[str, ...]
     return argv
 
 
-def _private_terminal_value(value: str, lease: AgyExecutionLease | None) -> bool:
+def _private_terminal_values(lease: AgyExecutionLease | None) -> tuple[str, ...]:
     if lease is None or lease.http_proxy_url is None:
-        return False
+        return ()
     auth = urlsplit(lease.http_proxy_url)
     pieces = (
         lease.http_proxy_url,
@@ -142,21 +145,22 @@ def _private_terminal_value(value: str, lease: AgyExecutionLease | None) -> bool
     )
     # Each component in the trusted URL is quoted exactly once. A literal "%2F"
     # in the stored password is distinct from a slash in an ordinary override.
-    needles = [unquote(piece).casefold() for piece in pieces if piece]
-    literal_percent = any("%" in needle for needle in needles)
-    while True:
+    return tuple(unquote(piece).casefold() for piece in pieces if piece)
+
+
+def _check_terminal_value(value: str, needles: tuple[str, ...], remaining: int) -> int:
+    for depth in range(MAX_ENV_DECODE_LAYERS + 1):
+        remaining -= len(value.encode())
+        if remaining < 0:
+            break
         folded = value.casefold()
         if any(needle in folded for needle in needles):
-            return True
-        if "%" not in value:
-            return False
-        if not literal_percent:
-            # Skip repeated escape-of-percent prefixes in deeply nested URL fields.
-            value = re.sub(r"%25(?:25)+(?=[0-9a-fA-F]{2})", "%", value)
-        decoded = unquote(value)
-        if decoded == value:
-            return False
-        value = decoded
+            break
+        if not _PERCENT_ESCAPE.search(value):
+            return remaining
+        if depth < MAX_ENV_DECODE_LAYERS:
+            value = unquote(value)
+    raise RequestError.invalid_params()
 
 
 def _terminal_environment(
@@ -174,6 +178,8 @@ def _terminal_environment(
     }
     seen: set[str] = set()
     total = 0
+    needles = _private_terminal_values(lease)
+    remaining = MAX_ENV_SCAN_BYTES
     for variable in variables or []:
         name, value = variable.name, variable.value
         if (
@@ -182,13 +188,14 @@ def _terminal_environment(
             or "=" in name
             or not _fits(name, 256)
             or not _fits(value, MAX_ARGUMENT_BYTES)
-            or _private_terminal_value(value, lease)
         ):
             raise RequestError.invalid_params()
         key = name.upper() if sys.platform == "win32" else name
         total += len(key.encode()) + len(value.encode()) + 2
         if key in seen or total > MAX_ENV_BYTES:
             raise RequestError.invalid_params()
+        if needles:
+            remaining = _check_terminal_value(value, needles, remaining)
         seen.add(key)
         environment[key] = value
     return environment

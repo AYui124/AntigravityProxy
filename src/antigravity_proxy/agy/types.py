@@ -10,11 +10,18 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class AgyProbeProof:
+    generation: int
+    identity: VerifiedAgy
+
+
+@dataclass(frozen=True)
 class AgyInstallation:
     executable: Path
     version: str
     entrypoint: Path | None = field(default=None, repr=False, compare=False)
     identity: VerifiedAgy | None = field(default=None, repr=False, compare=False)
+    proof: AgyProbeProof | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

@@ -827,3 +827,44 @@ async def test_service_supplies_live_credentials_to_actual_workspace_client(
     finally:
         await manager.stop()
         await rig.manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["layers", "total_bytes"])
+async def test_terminal_decode_work_has_fixed_request_bounds(
+    workspace, monkeypatch, shape
+):
+    from acp.schema import EnvVariable
+
+    from antigravity_proxy.acp import workspace_client
+    from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+
+    proxy = "http://example:literal%252Fsecret@192.0.2.44:1080"
+    lease = AgyExecutionLease(1, {"HTTP_PROXY": proxy}, proxy)
+    client = workspace_client.WorkspaceAcpClient(
+        AcpClientContext(lambda _: workspace, lambda *_: False, lease=lease)
+    )
+    sizes = []
+    unquote = workspace_client.unquote
+
+    def measure(value):
+        if value.startswith("sample"):
+            sizes.append(len(value.encode("utf-8")))
+        return unquote(value)
+
+    monkeypatch.setattr(workspace_client, "unquote", measure)
+    values = (
+        ["sample%" + "25" * 20 + "41"]
+        if shape == "layers"
+        else ["sample" + "é" * 7800 + "%25252541"] * 4
+    )
+    env = [
+        EnvVariable(name="E" + str(i), value=value) for i, value in enumerate(values)
+    ]
+    try:
+        with pytest.raises(RequestError):
+            await client.create_terminal("test", sys.executable, ["-V"], env=env)
+        assert len(sizes) <= 4 * len(values)
+        assert sum(sizes) <= 128 * 1024
+    finally:
+        await client.close()

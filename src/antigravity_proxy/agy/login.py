@@ -217,6 +217,7 @@ class AgyLoginSession:
                 lease,
                 installation.executable,
                 installation.identity,
+                proof=installation.proof,
                 windows=manager.locator.windows,
             )
             async with self._slot.opener(

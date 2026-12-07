@@ -16,6 +16,7 @@ from antigravity_proxy.agy.environment import (
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.types import AgyInstallation, ProcessRunner
 from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+from antigravity_proxy.managed_proxy.types import ProxyError
 from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
 from antigravity_proxy.paths import AppPaths, ensure_private_data_dir
 
@@ -137,8 +138,20 @@ class AgyLocator:
     async def _probe_path(
         self, path: Path, lease: AgyExecutionLease
     ) -> AgyInstallation | None:
-        candidate = self._resolve(path)
+        candidate = self._resolve_for_lease(path, lease)
         return await self._probe(candidate[0], path, lease) if candidate else None
+
+    def _resolve_for_lease(
+        self, path: Path, lease: AgyExecutionLease
+    ) -> tuple[Path, tuple[int, int] | str] | None:
+        candidate = self._resolve(path)
+        if (
+            self.windows
+            and lease.http_proxy_url
+            and (candidate is None or candidate[0] != path)
+        ):
+            self.provider.registry.fence_bound_path(lease, path, "proxy_helper_invalid")
+        return candidate
 
     async def _probe(
         self, executable: Path, entrypoint: Path, lease: AgyExecutionLease
@@ -149,7 +162,11 @@ class AgyLocator:
         if self.windows and lease.http_proxy_url:
             if executable.name.casefold() != "agy.exe":
                 return None
-            identity = VerifiedAgy.capture(executable)
+            try:
+                identity = VerifiedAgy.capture(executable)
+            except ProxyError as exc:
+                self.provider.registry.fence_bound_path(lease, executable, exc.code)
+                raise
         try:
             installation = await self._check_candidate(
                 executable, entrypoint, lease, identity
@@ -166,10 +183,8 @@ class AgyLocator:
                 # for the next caller. Genuine integrity failures keep their own code.
                 lease.guard_failed(lease.loss_code or "proxy_lost")
             raise
-        if identity is not None:
-            if installation is None:
-                raise IdentityRotation(rejected=executable)
-            self.provider.registry.accept_candidate(lease, identity)
+        if identity is not None and installation is None:
+            raise IdentityRotation(rejected=executable)
         return installation
 
     async def _check_candidate(
@@ -199,8 +214,13 @@ class AgyLocator:
             timeout=5,
         )
         if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
+            proof = (
+                self.provider.registry.accept_candidate(lease, identity)
+                if identity
+                else None
+            )
             return AgyInstallation(
-                executable, match[1], entrypoint.absolute(), identity
+                executable, match[1], entrypoint.absolute(), identity, proof
             )
         return None
 
@@ -220,7 +240,7 @@ class AgyLocator:
         system = ((path, None) for path in self._system_candidates())
         seen: set[tuple[int, int] | str] = set()
         for candidate, expected in chain(explicit, saved, system):
-            resolved = self._resolve(candidate)
+            resolved = self._resolve_for_lease(candidate, lease)
             if resolved is None:
                 continue
             executable, key = resolved

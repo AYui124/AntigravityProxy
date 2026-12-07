@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from antigravity_proxy.agy.types import AgyProbeProof
 from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
 from antigravity_proxy.managed_proxy.platforms.base import AgyProcessGuard
 from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
@@ -62,19 +63,45 @@ async def reap_owned(reap: Reaper) -> None:
 class AgyProcessRegistry:
     def __init__(self) -> None:
         self._active: set[AgyExecutionLease] = set()
-        self._identity: VerifiedAgy | None = None
+        self._proof: AgyProbeProof | None = None
         self._candidate: VerifiedAgy | None = None
         self._generation: int | None = None
         self._guard_lock = asyncio.Lock()
 
     def verified_executable(self) -> VerifiedAgy | None:
-        return self._identity
+        return self._proof.identity if self._proof else None
 
     def guard_identity(self) -> VerifiedAgy | None:
         """The native guard protects a provisional image even during its probes."""
-        return self._identity or self._candidate
+        return self.verified_executable() or self._candidate
 
-    def accept_candidate(self, lease: AgyExecutionLease, identity: VerifiedAgy) -> None:
+    def check_proof(
+        self,
+        lease: AgyExecutionLease,
+        path: Path,
+        identity: VerifiedAgy | None,
+        proof: AgyProbeProof | None,
+    ) -> None:
+        if (
+            proof is None
+            or proof is not self._proof
+            or proof.generation != lease.generation
+            or proof.identity != identity
+            or proof.identity.path != path
+        ):
+            raise ProxyError("proxy_helper_invalid")
+
+    def fence_bound_path(
+        self, lease: AgyExecutionLease, path: Path, code: ProxyErrorCode
+    ) -> None:
+        bound = self.guard_identity()
+        if self._generation == lease.generation and bound and bound.path == path:
+            lease.guard_failed(code)
+            raise ProxyError(code)
+
+    def accept_candidate(
+        self, lease: AgyExecutionLease, identity: VerifiedAgy
+    ) -> AgyProbeProof:
         lease.check()
         if self._generation != lease.generation or self.guard_identity() != identity:
             raise ProxyError("proxy_lost")
@@ -84,7 +111,10 @@ class AgyProcessRegistry:
         except ProxyError as exc:
             lease.guard_failed(exc.code)
             raise
-        self._identity, self._candidate = identity, None
+        if self._proof is None:
+            self._proof = AgyProbeProof(lease.generation, identity)
+            self._candidate = None
+        return self._proof
 
     def descendants_reaped(self) -> bool:
         return not self._active
@@ -105,7 +135,7 @@ class AgyProcessRegistry:
                 or self._generation != lease.generation
             ):
                 raise ProxyError("proxy_lost")
-            if self._identity is None:
+            if self._proof is None:
                 self._candidate = identity
             self._generation = lease.generation
             await guard().install(path)
@@ -162,4 +192,4 @@ class AgyProcessRegistry:
         if any(isinstance(result, BaseException) for result in results):
             raise ProxyError("proxy_lost")
         if self._generation == generation:
-            self._candidate = self._identity = self._generation = None
+            self._candidate = self._proof = self._generation = None

@@ -9,6 +9,7 @@ from typing import Any, Protocol, runtime_checkable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from antigravity_proxy.agy.process_registry import AgyProcessRegistry
+from antigravity_proxy.agy.types import AgyProbeProof
 from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.managed_proxy.manager import (
     AgyExecutionLease,
@@ -157,15 +158,16 @@ class AgyEnvironmentProvider:
         *,
         windows: bool,
         candidate: bool = False,
+        proof: AgyProbeProof | None = None,
     ) -> None:
         lease.check()
         if windows and lease.http_proxy_url is not None:
+            if not candidate:
+                self.registry.check_proof(lease, path, identity, proof)
             try:
                 if identity is None or self._guard is None:
                     raise ProxyError("proxy_helper_invalid")
                 await self.registry.guard_launch(lease, path, identity, self._guard)
-                if not candidate:
-                    self.registry.accept_candidate(lease, identity)
             except ProxyError as exc:
                 lease.guard_failed(exc.code)
                 raise

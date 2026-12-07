@@ -330,3 +330,63 @@ async def test_pending_rpc_preserves_originating_loss(runtime, tmp_path, method)
     finally:
         await manager.stop()
         await rig.manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["new_session", "load_session", "resume_session"])
+async def test_loss_hides_pending_rpc_exception_chain(
+    runtime, tmp_path, monkeypatch, method
+):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.acp.session import AcpRuntimeError
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+
+    manager = runtime.manager()
+    locator = manager._locator
+    locator.windows = False
+    rig = Rig(locator.repository.sessions, tmp_path)
+    locator.provider = AgyEnvironmentProvider(rig.manager)
+    rig.manager.register(locator.provider.registry)
+    await rig.manager.start()
+    await rig.enable()
+    runtime.home.mkdir(parents=True, exist_ok=True)
+    if method == "load_session":
+        (runtime.home / "load-only").touch()
+    entered, finish = asyncio.Event(), asyncio.Event()
+    marker = "private-pending-rpc-output"
+
+    async def failure(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        raise OSError(marker)
+
+    try:
+        async with asyncio.timeout(7):
+            await manager.start()
+            monkeypatch.setattr(manager._service.agent, method, failure)
+            call = asyncio.create_task(
+                manager.create_session(runtime.workspace)
+                if method == "new_session"
+                else manager.resume_session("existing", cwd=runtime.workspace)
+            )
+            await entered.wait()
+            rig.platform.faults["dns"] = "proxy_dns_failed"
+            await rig.clock.tick()
+            await rig.phase("suspended")
+            finish.set()
+            with pytest.raises(AcpRuntimeError) as caught:
+                await call
+            assert caught.value.code == "proxy_dns_failed"
+            chain = []
+            exc = caught.value
+            while exc:
+                chain.append(str(exc))
+                exc = exc.__context__ or exc.__cause__
+            assert marker not in str(chain)
+            assert caught.value.__context__ is None
+            assert caught.value.__cause__ is None
+    finally:
+        finish.set()
+        await manager.stop()
+        await rig.manager.close()

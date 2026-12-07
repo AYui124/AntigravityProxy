@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 from weakref import WeakValueDictionary
@@ -42,8 +43,35 @@ _READONLY: dict[tuple[str, ...], AgyPurpose] = {
     ("models",): "models",
     ("-p", "/usage", "--output-format", "json"): "usage",
 }
+
+
+class _InstallationLock(asyncio.Lock):
+    latest_mutation: object | None = None
+
+
+@dataclass
+class _Mutation:
+    lock: _InstallationLock
+    token: object = field(default_factory=object)
+    path: Path | None = None
+    image: VerifiedAgy | None = None
+    next_generation: int | None = None
+
+
+def _installed_image(path: Path) -> VerifiedAgy | None:
+    try:
+        target = path.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        pass
+    else:
+        return VerifiedAgy.capture(target)
+    raise ProxyError("proxy_helper_invalid")
+
+
 _operation_locks: WeakValueDictionary[
-    tuple[asyncio.AbstractEventLoop, Path], asyncio.Lock
+    tuple[asyncio.AbstractEventLoop, Path], _InstallationLock
 ] = WeakValueDictionary()
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9./:_-]{0,127}")
 
@@ -112,11 +140,11 @@ class AgyManager:
         self.explicit_path = explicit_path
         self.downloader = downloader
 
-    def _operation_lock(self) -> asyncio.Lock:
+    def _operation_lock(self) -> _InstallationLock:
         # Request-scoped manager instances in the single ASGI runtime still
         # share the same installation and home. The lock lives through waiters.
         key = (asyncio.get_running_loop(), self.locator.paths.cli_home)
-        return _operation_locks.setdefault(key, asyncio.Lock())
+        return _operation_locks.setdefault(key, _InstallationLock())
 
     @classmethod
     def from_settings(
@@ -160,6 +188,7 @@ class AgyManager:
                     lease,
                     installation.executable,
                     installation.identity,
+                    proof=installation.proof,
                     windows=self.locator.windows,
                 )
             return await self.locator.runner(
@@ -173,10 +202,12 @@ class AgyManager:
         raise DomainError("request_failed", 502)
 
     async def _publish(
-        self, path: Path, lease: AgyExecutionLease
+        self, path: Path, lease: AgyExecutionLease, mutation: _Mutation | None
     ) -> AgyInstallation | None:
         async with asyncio.timeout(30):
+            self._check_mutation_image(mutation, path, lease)
             installation = await self.locator._probe_path(path, lease)
+            self._check_mutation_image(mutation, path, lease)
             if installation is None:
                 # Publish known loss before probing fallbacks that can time out.
                 await self.locator.repository.save(None)
@@ -185,10 +216,28 @@ class AgyManager:
                 await self.locator.repository.save(installation)
             return installation
 
+    def _check_mutation_image(
+        self, mutation: _Mutation | None, path: Path, lease: AgyExecutionLease
+    ) -> None:
+        if mutation is None or mutation.path is None:
+            return
+        registry = self.locator.provider.registry
+        try:
+            image = _installed_image(path)
+        except ProxyError as exc:
+            registry.fence_bound_path(lease, path, exc.code)
+            raise
+        if image != mutation.image:
+            if registry.guard_identity() != image:
+                registry.fence_bound_path(lease, path, "proxy_helper_invalid")
+            raise DomainError("resource_conflict", 409)
+
     async def _finish_change(
-        self, path: Path, lease: AgyExecutionLease
+        self, path: Path, lease: AgyExecutionLease, mutation: _Mutation | None = None
     ) -> AgyInstallation | None:
-        return await wait_for_cleanup(asyncio.create_task(self._publish(path, lease)))
+        return await wait_for_cleanup(
+            asyncio.create_task(self._publish(path, lease, mutation))
+        )
 
     async def _change(
         self,
@@ -196,9 +245,11 @@ class AgyManager:
         path: Path,
         progress: Progress | None,
         lease: AgyExecutionLease,
+        mutation: _Mutation,
         existing: AgyInstallation | None = None,
     ) -> AgyStatus:
         try:
+            mutation.lock.latest_mutation = mutation.token
             if (await self._run(command, 300, lease, existing)).returncode:
                 raise DomainError("request_failed", 502)
             _progress(progress, "verifying")
@@ -211,25 +262,51 @@ class AgyManager:
                 lease.guard_failed("proxy_helper_invalid")
             raise
 
-        bound = self.locator.provider.registry.guard_identity()
-        if bound is not None and lease.http_proxy_url is not None:
+        if self.locator.windows and lease.http_proxy_url is not None:
+            mutation.path = path
+            bound = self.locator.provider.registry.guard_identity()
             try:
-                replaced = VerifiedAgy.capture(path.resolve(strict=True)) != bound
-            except (OSError, RuntimeError, ProxyError):
-                replaced = True
-            if replaced:
+                mutation.image = _installed_image(path)
+            except ProxyError as exc:
+                lease.guard_failed(exc.code)
+                raise
+            if bound is not None and mutation.image != bound:
+                mutation.next_generation = lease.generation + 1
                 raise IdentityRotation(verify=path)
-        return await self._verify_change(path, lease, progress)
+        return await self._verify_change(path, lease, progress, mutation)
+
+    async def _resume_change(
+        self,
+        path: Path,
+        lease: AgyExecutionLease,
+        progress: Progress | None,
+        mutation: _Mutation,
+    ) -> AgyStatus:
+        async with mutation.lock:
+            lease.check()
+            if (
+                mutation.lock.latest_mutation is not mutation.token
+                or mutation.next_generation != lease.generation
+                or mutation.path != path
+            ):
+                raise DomainError("resource_conflict", 409)
+            mutation.next_generation = None
+            return await self._verify_change(path, lease, progress, mutation)
 
     async def _verify_change(
-        self, path: Path, lease: AgyExecutionLease, progress: Progress | None
+        self,
+        path: Path,
+        lease: AgyExecutionLease,
+        progress: Progress | None,
+        mutation: _Mutation,
     ) -> AgyStatus:
         try:
-            installation = await self._finish_change(path, lease)
+            installation = await self._finish_change(path, lease, mutation)
         except IdentityRotation as change:
             # Only verification can continue across this boundary. Neither the
             # downloaded script nor the update command is replayed.
             change.verify = path
+            mutation.next_generation = lease.generation + 1
             raise
         if installation is None:
             raise DomainError("request_failed", 502)
@@ -237,16 +314,19 @@ class AgyManager:
         return AgyStatus("ready", installation)
 
     async def install(self, progress: Progress | None = None) -> AgyStatus:
+        mutation = _Mutation(self._operation_lock())
         return await self.locator.provider.run(
             "install",
-            lambda lease: self._install(progress, lease),
-            verification=lambda path, lease: self._verify_change(path, lease, progress),
+            lambda lease: self._install(progress, lease, mutation),
+            verification=lambda path, lease: self._resume_change(
+                path, lease, progress, mutation
+            ),
         )
 
     async def _install(
-        self, progress: Progress | None, lease: AgyExecutionLease
+        self, progress: Progress | None, lease: AgyExecutionLease, mutation: _Mutation
     ) -> AgyStatus:
-        async with self._operation_lock():
+        async with mutation.lock:
             env = self.locator.environment()
             ensure_private_data_dir(self.locator.managed_executable.parent)
             windows = self.locator.windows
@@ -258,7 +338,7 @@ class AgyManager:
                 _progress(progress, "installing")
                 command = installer_argv(self.locator.platform, script, env)
                 return await self._change(
-                    command, self.locator.managed_executable, progress, lease
+                    command, self.locator.managed_executable, progress, lease, mutation
                 )
 
     async def _download(self, url: str, script: Path, lease: AgyExecutionLease) -> None:
@@ -271,16 +351,19 @@ class AgyManager:
         raise DomainError("request_failed", 502)
 
     async def update(self, progress: Progress | None = None) -> AgyStatus:
+        mutation = _Mutation(self._operation_lock())
         return await self.locator.provider.run(
             "update",
-            lambda lease: self._update(progress, lease),
-            verification=lambda path, lease: self._verify_change(path, lease, progress),
+            lambda lease: self._update(progress, lease, mutation),
+            verification=lambda path, lease: self._resume_change(
+                path, lease, progress, mutation
+            ),
         )
 
     async def _update(
-        self, progress: Progress | None, lease: AgyExecutionLease
+        self, progress: Progress | None, lease: AgyExecutionLease, mutation: _Mutation
     ) -> AgyStatus:
-        async with self._operation_lock():
+        async with mutation.lock:
             installation = await self._require_installation(lease)
             _progress(progress, "updating")
             return await self._change(
@@ -288,6 +371,7 @@ class AgyManager:
                 installation.entrypoint or installation.executable,
                 progress,
                 lease,
+                mutation,
                 installation,
             )
 

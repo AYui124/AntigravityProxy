@@ -355,6 +355,18 @@ class _Service:
         if self.lease.loss_code:
             raise AcpRuntimeError(self.lease.loss_code)
 
+    async def complete[T](self, operation: Awaitable[T]) -> T:
+        try:
+            result = await operation
+        except (Exception, asyncio.CancelledError):
+            if (loss := self.lease.loss_code) is None:
+                raise
+        else:
+            if (loss := self.lease.loss_code) is None:
+                return result
+        # Leave the RPC exception handler before publishing a lease loss.
+        raise AcpRuntimeError(loss)
+
     @property
     def supports_close(self) -> bool:
         capabilities = self.capabilities.session_capabilities
@@ -483,6 +495,7 @@ class AcpProcessManager:
                 lease,
                 self._installation.executable,
                 self._installation.identity,
+                proof=self._installation.proof,
                 windows=self._locator.windows,
             )
             env = self._locator.environment() | lease.environment
@@ -594,10 +607,7 @@ class AcpProcessManager:
         effort: str | None = None,
     ) -> AcpSession:
         service = await self._ready_service()
-        try:
-            return await self._create_session(service, cwd, model, effort)
-        finally:
-            service.check_lease()
+        return await service.complete(self._create_session(service, cwd, model, effort))
 
     async def _create_session(
         self,
@@ -651,10 +661,7 @@ class AcpProcessManager:
         if workspace is None or (cwd is not None and workspace != cwd):
             raise AcpRuntimeError("session_workspace_required")
         service = await self._ready_service()
-        try:
-            return await self._resume_session(service, id, workspace)
-        finally:
-            service.check_lease()
+        return await service.complete(self._resume_session(service, id, workspace))
 
     async def _resume_session(
         self, service: _Service, id: str, workspace: ResolvedWorkspace
@@ -767,6 +774,7 @@ class AcpProcessManager:
             async with asyncio.timeout(RPC_TIMEOUT):
                 return await result
         except (RequestError, TimeoutError, ValidationError):
-            raise AcpRuntimeError(code) from None
+            pass
         except OSError:
-            raise AcpRuntimeError("service_lost") from None
+            code = "service_lost"
+        raise AcpRuntimeError(code)

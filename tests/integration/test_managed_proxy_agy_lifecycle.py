@@ -722,3 +722,213 @@ async def test_cancelled_provisional_discovery_retires_its_guard(lifecycle):
         await rig.phase("suspended")
         assert rig.registry.guard_identity() is None
         assert [action for action, rows in rig.rules][-1] == "remove"
+
+
+async def test_initial_capture_failure_on_bound_image_fences_all(
+    lifecycle, monkeypatch
+):
+    from antigravity_proxy.managed_proxy.types import ProxyError
+    from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
+
+    rig = lifecycle
+    await rig.enable()
+    await rig.agy.status()
+    rig.block = ("acp", "--login")
+    sibling = asyncio.create_task(invoke(rig, rig.block))
+    rig.reaped.set()
+    async with asyncio.timeout(8):
+        try:
+            await rig.entered.wait()
+
+            def failed(cls, path):
+                raise ProxyError("proxy_helper_invalid")
+
+            monkeypatch.setattr(VerifiedAgy, "capture", classmethod(failed))
+            with pytest.raises(DomainError, match="proxy_helper_invalid"):
+                await rig.locator.probe(rig.locator.managed_executable)
+            with pytest.raises(DomainError, match="proxy_helper_invalid"):
+                await rig.agy.install()
+            assert all(kind != "http" for kind, value in rig.calls)
+            await rig.draining.wait()
+        finally:
+            rig.reaped.set()
+            await rig.manager.close()
+            result = await sibling
+        assert result == "proxy_helper_invalid"
+        assert rig.registry.descendants_reaped()
+
+
+@pytest.mark.parametrize("state", ["unprobed", "provisional", "old_generation"])
+async def test_supplied_image_cannot_promote_without_semantic_proof(lifecycle, state):
+    from antigravity_proxy.agy.types import AgyInstallation
+    from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
+
+    rig = lifecycle
+    await rig.enable()
+    path = rig.locator.managed_executable
+    installation = AgyInstallation(path, "1.2.3", path, VerifiedAgy.capture(path))
+    discovery = None
+    try:
+        if state == "provisional":
+            rig.block = ("acp", "--help")
+            discovery = asyncio.create_task(rig.agy.status())
+            await asyncio.wait_for(rig.entered.wait(), 4)
+        elif state == "old_generation":
+            installation = (await rig.agy.status()).installation
+            await rig.manager.disable()
+            await rig.enable()
+        service = process.AcpProcessManager(installation, rig.locator)
+        try:
+            with pytest.raises(AcpRuntimeError) as caught:
+                await service.start()
+            assert caught.value.code == "proxy_helper_invalid"
+            assert rig.registry.verified_executable() is None
+            assert not any(
+                kind == ("acp", "--process-per-session", "--sandbox")
+                for kind, _ in rig.calls
+            )
+        finally:
+            await service.stop()
+    finally:
+        if discovery is not None:
+            discovery.cancel()
+            rig.reaped.set()
+            await asyncio.gather(discovery, return_exceptions=True)
+
+
+@pytest.mark.parametrize("operation", ["install", "update"])
+async def test_post_rotation_mutation_holds_shared_lock_through_publication(
+    lifecycle, operation, monkeypatch
+):
+    rig = lifecycle
+    await rig.enable()
+    await rig.agy.status()  # bind the old image before either mutation
+    path = rig.locator.managed_executable
+    original_run = rig.locator.runner
+    mutated, publishing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def mutate(argv, **kwargs):
+        if (argv[1:] == ("update",)) or argv[-2] == "-File":
+            path.write_bytes(b"replacement")
+            mutated.set()
+        return await original_run(argv, **kwargs)
+
+    rig.locator.runner = mutate
+    save = rig.locator.repository.save
+
+    async def pause_save(installation):
+        if mutated.is_set():
+            publishing.set()
+            await release.wait()
+        await save(installation)
+
+    monkeypatch.setattr(rig.locator.repository, "save", pause_save)
+    other = AgyManager(rig.locator, downloader=rig.agy.downloader)
+    async with asyncio.timeout(7):
+        work = asyncio.create_task(getattr(rig.agy, operation)())
+        try:
+            await publishing.wait()
+            lock = other._operation_lock()
+            assert lock.locked()
+            waiting = asyncio.Event()
+            acquire = lock.acquire
+
+            async def wait_for_lock():
+                waiting.set()
+                return await acquire()
+
+            monkeypatch.setattr(lock, "acquire", wait_for_lock)
+            competitor = asyncio.create_task(other.install())
+            try:
+                await waiting.wait()
+                work.cancel()
+                assert not competitor.done()
+                assert lock.locked()
+                assert [k for k, value in rig.calls].count("http") == (
+                    operation == "install"
+                )
+            finally:
+                competitor.cancel()
+                release.set()
+                await asyncio.gather(competitor, return_exceptions=True)
+        finally:
+            release.set()
+            await asyncio.gather(work, return_exceptions=True)
+        assert work.cancelled()
+
+
+@pytest.mark.parametrize(
+    "interloper", ["other_mutation", "different_image", "at_publication"]
+)
+async def test_handoff_declines_superseded_mutation_or_image(
+    lifecycle, monkeypatch, interloper
+):
+    rig = lifecycle
+    await rig.enable()
+    previous = rig.locator.runner
+    path = rig.locator.managed_executable
+
+    async def run(argv, **kwargs):
+        if argv[1:] == ("update",):
+            path.write_bytes(b"expected update")
+        return await previous(argv, **kwargs)
+
+    rig.locator.runner = run
+    rotate = rig.manager.rotate_generation
+    fresh, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold(generation):
+        new = await rotate(generation)
+        fresh.set()
+        await resume.wait()
+        return new
+
+    monkeypatch.setattr(rig.manager, "rotate_generation", hold)
+    async with asyncio.timeout(7):
+        old = asyncio.create_task(rig.agy.update())
+        await fresh.wait()
+        if interloper == "other_mutation":
+            # This intentional no-op script preserves *all* file identity fields.
+            other = AgyManager(rig.locator, downloader=rig.agy.downloader)
+            assert (await other.install()).state == "ready"
+        elif interloper == "different_image":
+            path.write_bytes(b"different on-disk replacement")
+        else:
+            publish = rig.agy._publish
+
+            async def replace_before_publication(*args, **kwargs):
+                path.write_bytes(b"different before publication worker starts")
+                return await publish(*args, **kwargs)
+
+            monkeypatch.setattr(rig.agy, "_publish", replace_before_publication)
+        count = len(rig.calls)
+        resume.set()
+        with pytest.raises(DomainError):
+            await old
+        assert len(rig.calls) == count
+
+
+async def test_repeated_discovery_preserves_only_registry_issued_proof(lifecycle):
+    from dataclasses import replace
+
+    rig = lifecycle
+    await rig.enable()
+    first = (await rig.agy.status()).installation
+    second = (await rig.agy.status()).installation
+    assert first.proof is not None and first.proof is second.proof
+    forged = replace(first, proof=replace(first.proof))
+    acp = process.AcpProcessManager(forged, rig.locator)
+    try:
+        with pytest.raises(AcpRuntimeError, match="proxy_helper_invalid"):
+            await acp.start()
+        assert not any(
+            kind == ("acp", "--process-per-session", "--sandbox")
+            for kind, _ in rig.calls
+        )
+    finally:
+        await acp.stop()
+    await rig.provider.run(
+        "models",
+        lambda lease: rig.agy._run((str(first.executable), "models"), 5, lease, first),
+    )
+    assert rig.calls[-1][0] == ("models",)
