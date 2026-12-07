@@ -1,4 +1,5 @@
 from pathlib import Path
+from zipfile import ZipFile
 
 root = Path(SPECPATH).parent
 managed = root / "src/antigravity_proxy/managed_proxy"
@@ -22,6 +23,16 @@ analysis = Analysis(
     hiddenimports=["sqlalchemy.dialects.sqlite.aiosqlite", "aiosqlite"],
     excludes=["pytest", "_pytest", "mypy", "ruff", "tkinter"],
 )
+
+# PyInstaller emits these bootstrap modules in discovery order. Keep their
+# original bytecode and ZIP metadata but make the one-file payload reproducible.
+library = Path(workpath) / "base_library.zip"
+ordered_library = library.with_suffix(".ordered.zip")
+with ZipFile(library) as original, ZipFile(ordered_library, "w") as ordered:
+    for name in sorted(original.namelist()):
+        ordered.writestr(original.getinfo(name), original.read(name))
+ordered_library.replace(library)
+
 exe = EXE(
     PYZ(analysis.pure),
     analysis.scripts,

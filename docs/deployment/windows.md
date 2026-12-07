@@ -1,6 +1,6 @@
 # Windows single executable
 
-Run one AntigravityProxy instance per deployment. The executable contains Python, the admin frontend and the database migrations. Supply a private, absolute data directory on a local volume and grant the runtime account Modify access. The installation directory can grant the account only Read & execute. PyInstaller extracts its runtime into a temporary directory for each process. The account needs a writable Windows temp directory.
+Run one AntigravityProxy instance per deployment. The executable contains Python, the admin frontend and the database migrations. Supply a private, absolute data directory on a local volume and grant the runtime account Modify access. The installation directory can grant the account only Read & execute. PyInstaller extracts its runtime into a temporary directory for each process. The account needs a writable Windows temp directory. Choose a data directory outside the extracted runtime since the bootloader removes that tree at exit.
 
 ## Console and HTTPS
 
@@ -36,12 +36,14 @@ Enter the printed application path, startup directory and arguments in the Appli
 
 From the repository root on Windows x64, use CPython 3.12, uv and Node.js 24 with npm. The build uses the Windows build group in `uv.lock` and npm's lockfile, runs backend and frontend tests, builds the SPA and writes `dist\AntigravityProxy.exe`. After the initial build has populated the worktree's uv and npm caches, repeat it offline with the same toolchain.
 
+To use a custom Python environment, set `UV_PROJECT_ENVIRONMENT` before building and keep it set for the smoke test.
+
 ```powershell
 .\packaging\windows\build.ps1
 .\packaging\windows\build.ps1 -Offline
 $env:ANTIGRAVITY_TEST_EXE = (Resolve-Path '.\dist\AntigravityProxy.exe').Path
 try {
-    .\.venv\Scripts\python.exe -m pytest tests/packaging/test_windows_executable.py -q
+    uv --cache-dir .uv-cache run --no-sync --offline python -m pytest tests/packaging/test_windows_executable.py -q
 } finally {
     Remove-Item Env:ANTIGRAVITY_TEST_EXE
 }

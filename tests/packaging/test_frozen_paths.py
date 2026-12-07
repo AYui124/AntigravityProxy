@@ -87,3 +87,42 @@ def test_frozen_cli_requires_an_explicit_absolute_data_directory(
         cli.main()
     assert exc.value.code == 2
     assert "absolute" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "command,descendant", [("serve", False), ("admin-reset", True)]
+)
+def test_frozen_cli_rejects_bundle_as_data_before_startup(
+    frozen, monkeypatch, capsys, command, descendant
+):
+    bundle = Path(sys._MEIPASS)
+    target = bundle.parent / "unused" / ".." / bundle.name
+    if sys.platform == "win32":
+        target = target.with_name(target.name.swapcase())
+    if descendant:
+        target /= "new/data"
+    monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(target))
+    monkeypatch.setattr(sys, "argv", [sys.executable, command])
+    # Fail immediately if serve reaches the server instead of rejecting the path.
+    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: pytest.fail("server started"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "outside" in capsys.readouterr().err
+    assert not (bundle / "new").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction and device paths")
+def test_frozen_cli_rejects_nonexistent_child_through_junction(
+    frozen, windows_junction_chain, monkeypatch
+):
+    bundle = Path(sys._MEIPASS)
+    alias, _ = windows_junction_chain(bundle)
+    target = "\\\\?\\" + str(alias / "missing")
+    monkeypatch.setattr(
+        sys, "argv", [sys.executable, "admin-reset", "--data-dir", target]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert not (bundle / "missing").exists()

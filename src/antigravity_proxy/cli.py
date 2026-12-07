@@ -15,6 +15,18 @@ from antigravity_proxy.services.admin_auth import AdminAuthService
 from antigravity_proxy.settings import Settings, load_settings
 
 
+def _inside_bundle(directory: Path, bundle: Path) -> bool:
+    # File identity also recognizes Windows device paths and alternative drive names.
+    bundle_stat = bundle.stat()
+    for ancestor in (directory, *directory.parents):
+        try:
+            if os.path.samestat(ancestor.stat(), bundle_stat):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 async def _reset(settings: Settings) -> None:
     paths = AppPaths.from_settings(settings)
     if not paths.database.is_file():
@@ -41,10 +53,16 @@ def main() -> int:
     reset = commands.add_parser("admin-reset", help="Revoke sessions and restart setup")
     reset.add_argument("--data-dir", type=Path, help="Existing proxy data directory")
     args = parser.parse_args()
-    if frozen_root() is not None:
+    if bundle := frozen_root():
         directory = args.data_dir or os.environ.get("ANTIGRAVITY_PROXY_DATA_DIR")
         if not directory or not Path(directory).is_absolute():
             parser.error("Set an absolute --data-dir or ANTIGRAVITY_PROXY_DATA_DIR")
+        try:
+            args.data_dir = Path(directory).resolve()
+            if _inside_bundle(args.data_dir, bundle):
+                parser.error("Choose a data directory outside the extracted bundle")
+        except (OSError, RuntimeError, ValueError):
+            parser.error("Cannot resolve the selected data directory")
     settings = Settings(data_dir=args.data_dir) if args.data_dir else load_settings()
     if args.command == "serve":
         import uvicorn

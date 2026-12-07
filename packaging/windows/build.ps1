@@ -18,8 +18,8 @@ try {
     $cacheMode = @()
     if ($Offline) { $cacheMode = @('--offline') }
     Invoke-Checked uv (@('--cache-dir', '.uv-cache', 'sync', '--locked', '--group', 'windows-build') + $cacheMode)
-    $python = Join-Path $root '.venv/Scripts/python.exe'
-    Invoke-Checked $python @('-m', 'pytest', '-q')
+    $runPython = @('--cache-dir', '.uv-cache', 'run', '--no-sync', '--offline', 'python', '-m')
+    Invoke-Checked uv ($runPython + @('pytest', '-q'))
 
     Push-Location (Join-Path $root 'web')
     try {
@@ -34,7 +34,7 @@ try {
     $env:PYTHONHASHSEED = '0'
     $env:SOURCE_DATE_EPOCH = '946684800'
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $root 'build/pyinstaller-cache'
-    Invoke-Checked $python @('-m', 'PyInstaller', '--clean', '--noconfirm', 'packaging/antigravity-proxy.spec')
+    Invoke-Checked uv ($runPython + @('PyInstaller', '--clean', '--noconfirm', 'packaging/antigravity-proxy.spec'))
 } finally {
     $env:PYTHONHASHSEED = $oldSeed
     $env:SOURCE_DATE_EPOCH = $oldEpoch

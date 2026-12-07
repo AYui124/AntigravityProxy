@@ -116,6 +116,20 @@ def test_executable_initializes_serves_and_discovers_external_agy(tmp_path):
                 assert row == (str(fake), "1.2.3", "ready")
             assert (data / "cli-home/tmp").is_dir()
             assert list(install.iterdir()) == [exe]
+            # A worker launched with the frozen server's environment reuses its
+            # extracted runtime. Check this exact bundle path with a second CLI.
+            (server,) = psutil.Process(process.pid).children()
+            (bundle,) = runtime_temp.glob("_MEI*")
+            rejected = subprocess.run(
+                [exe, "admin-reset", "--data-dir", bundle / "accidental state"],
+                cwd=install,
+                env=server.environ(),
+                capture_output=True,
+                timeout=30,
+            )
+            assert rejected.returncode == 2
+            assert b"outside" in rejected.stderr
+            assert not (bundle / "accidental state").exists()
         finally:
             if process.poll() is None:
                 # Stop the embedded server, leaving the bootloader to clean its files.
