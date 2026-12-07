@@ -88,6 +88,7 @@ def test_admin_read_refresh_csrf_and_alias_status(runtime_app):
         csrf = sign_in(client, tokens[0])
         assert client.post(refresh).status_code == 403
         client.headers["X-CSRF-Token"] = csrf
+        assert client.get(health).json()["model_count"] == 2
         assert client.get(health).json()["usage"]["weekly"]["remaining"] == 310
         alias = client.post(
             "/admin/api/models", json={"alias": "external", "target_model": "gemini"}
@@ -384,6 +385,22 @@ def test_cached_admin_checks_follow_failed_route_and_verified_recovery(runtime_a
             ).status_code
             == 503
         )
+        assert client.get("/admin/api/agy/status").status_code == 503
+        downloads = []
+
+        async def forbidden_download(*args, **kwargs):
+            downloads.append(True)
+            raise AssertionError("installer reached in suspended network")
+
+        app.state.agy_manager.downloader = forbidden_download
+        with client.websocket_connect(
+            "wss://testserver/admin/api/agy/lifecycle",
+            headers={"origin": "https://testserver"},
+        ) as ws:
+            ws.send_json({"type": "csrf", "token": client.headers["X-CSRF-Token"]})
+            ws.send_json({"type": "install", "confirm": "true"})
+            assert ws.receive_json() == {"type": "status", "value": "failed"}
+        assert not downloads
         response = client.get("/admin/api/agy/health")
         response.raise_for_status()
         view = response.json()["readiness"]

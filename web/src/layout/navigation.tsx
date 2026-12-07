@@ -3,7 +3,10 @@ import {
   IconHistory, IconKey, IconLayoutDashboard, IconTerminal2,
   type TablerIcon,
 } from '@tabler/icons-react';
-import type { ComponentType } from 'react';
+import { lazy, type ComponentType } from 'react';
+
+const AgyPage = lazy(() => import('../pages/AgyPage').then(module => ({ default: module.AgyPage })));
+const SettingsPage = lazy(() => import('../pages/SettingsPage').then(module => ({ default: module.SettingsPage })));
 
 export const adminHome = '/admin';
 export const authRoutes = { login: '/admin/login', setup: '/admin/setup' } as const;
@@ -28,7 +31,7 @@ export const navigation: { label: string; destinations: AdminDestination[] }[] =
     { path: '/admin/files', label: '文件', icon: IconFile },
   ] },
   { label: '系统', destinations: [
-    { path: '/admin/agy', label: 'agy 管理', icon: IconTerminal2 },
-    { path: '/admin/settings', label: '系统设置', icon: IconAdjustments },
+    { path: '/admin/agy', label: 'agy 管理', icon: IconTerminal2, page: AgyPage },
+    { path: '/admin/settings', label: '系统设置', icon: IconAdjustments, page: SettingsPage },
   ] },
 ];

@@ -120,23 +120,26 @@ async def test_restart_with_inconclusive_probe_retains_quota_and_alias_catalog(r
         await monitor.stop()
 
 
-async def test_background_probe_repeats_after_fifteen_minutes_and_stops(runtime):
+@pytest.mark.parametrize("interval", [None, 45])
+async def test_background_probe_uses_startup_interval_and_stops(runtime, interval):
     waits, tick = asyncio.Queue(), asyncio.Queue()
 
     async def sleep(seconds):
         waits.put_nowait(seconds)
         await tick.get()
 
-    monitor, scheduler = monitor_for(runtime, sleep=sleep)
+    monitor, scheduler = monitor_for(
+        runtime, sleep=sleep, **({"interval": interval} if interval else {})
+    )
     runtime.replies[USAGE] = (0, output("exhausted.json"))
     await monitor.start()
     try:
         async with asyncio.timeout(4):
-            assert await waits.get() == 900
+            assert await waits.get() == (interval or 900)
             assert scheduler.snapshot().suspended_reason == "insufficient_quota"
             runtime.replies[USAGE] = (0, output("restored.json"))
             tick.put_nowait(None)
-            assert await waits.get() == 900
+            assert await waits.get() == (interval or 900)
             assert scheduler.snapshot().suspended_reason is None
     finally:
         await monitor.stop()

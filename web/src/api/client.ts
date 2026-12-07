@@ -36,6 +36,27 @@ export class AdminApi {
     return refresh;
   }
 
+  openAgySocket(kind: 'login' | 'lifecycle', onReady: (socket: WebSocket) => void) {
+    if (!this.csrf) throw new ApiError(401);
+    const generation = this.generation;
+    const url = new URL('/admin/api/agy/' + kind, window.location.origin);
+    if (url.protocol !== 'https:') throw new ApiError(403);
+    url.protocol = 'wss:';
+    const socket = new WebSocket(url);
+    socket.onopen = () => {
+      if (!this.csrf || this.generation !== generation) return socket.close();
+      socket.send(JSON.stringify({ type: 'csrf', token: this.csrf }));
+      onReady(socket);
+    };
+    socket.addEventListener('close', event => {
+      if (generation !== this.generation || ![1006, 4401, 4403].includes(event.code)) return;
+      // Browsers conceal pre-accept denials as 1006. Recheck the cookie
+      // through the shared 401 path without replaying an operation.
+      void this.refreshCsrf().catch(() => {});
+    });
+    return socket;
+  }
+
   async request<T>(path: string, { method = 'GET', body, signal }: Options = {}): Promise<T> {
     const generation = this.generation;
     const headers = new Headers();

@@ -20,6 +20,7 @@ from antigravity_proxy.agy.process_registry import AgyProcessRegistry
 from antigravity_proxy.agy.types import AgyInstallation
 from antigravity_proxy.api.admin import (
     agy,
+    agy_lifecycle,
     agy_login,
     api_keys,
     managed_proxy_router,
@@ -202,6 +203,7 @@ def create_app(
             app.state.managed_proxy = tunnel
             app.state.managed_proxy_mutation = asyncio.Lock()
             app.state.agy_manager = manager
+            app.state.agy_mutation = asyncio.Lock()
             app.state.agy_login = LoginSlot(manager)
             app.state.create_acp_manager = partial(
                 AcpProcessManager,
@@ -216,7 +218,13 @@ def create_app(
                 queue_timeout_seconds=public.queue_timeout_seconds,
                 network_admission=tunnel.network_admission,
             )
-            monitor = AgyMonitor(manager, scheduler, factory, tunnel=tunnel)
+            monitor = AgyMonitor(
+                manager,
+                scheduler,
+                factory,
+                tunnel=tunnel,
+                interval=public.probe_interval_seconds,
+            )
             tunnel.register(monitor)
             app.state.agy_monitor = monitor
             app.state.scheduler = scheduler
@@ -251,6 +259,7 @@ def create_app(
     app.state.settings = config
     app.state.paths = paths
     app.include_router(auth_router)
+    app.include_router(agy_lifecycle.router)
     app.include_router(agy_login.router)
     app.include_router(agy.router)
     app.include_router(api_keys.router)

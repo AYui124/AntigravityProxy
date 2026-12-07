@@ -85,11 +85,14 @@ def web(tmp_path, monkeypatch):
         (TOKEN, "https://testserver", "?sample=fixture", 4403),
     ],
 )
-def test_preaccept_denial(web, token, origin, suffix, code):
+@pytest.mark.parametrize(
+    "endpoint", [ENDPOINT, ENDPOINT.replace("/login", "/lifecycle")]
+)
+def test_preaccept_denial(web, token, origin, suffix, code, endpoint):
     client, calls = web
     client.cookies.set(COOKIE, token)
     with pytest.raises(WebSocketDisconnect) as denied:
-        with client.websocket_connect(ENDPOINT + suffix, headers={"origin": origin}):
+        with client.websocket_connect(endpoint + suffix, headers={"origin": origin}):
             pytest.fail("handshake unexpectedly accepted")
     assert denied.value.code == code
     assert not calls
@@ -98,10 +101,13 @@ def test_preaccept_denial(web, token, origin, suffix, code):
 @pytest.mark.parametrize(
     "frame", ["bad", "binary", "oversize", "wrong", "timeout", "revoked"]
 )
-def test_first_frame_proof_blocks_process(web, frame):
+@pytest.mark.parametrize(
+    "endpoint", [ENDPOINT, ENDPOINT.replace("/login", "/lifecycle")]
+)
+def test_first_frame_proof_blocks_process(web, frame, endpoint):
     client, calls = web
     client.cookies.set(COOKIE, TOKEN)
-    with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as ws:
+    with client.websocket_connect(endpoint, headers=ORIGIN.copy()) as ws:
         if frame == "binary":
             ws.send_bytes(b"{}")
         elif frame == "oversize":
@@ -290,3 +296,119 @@ def test_protocol_trace_cannot_log_private_handshake_or_frames(
     assert not asgi.isEnabledFor(5)
     server.debug("< GET %s HTTP/1.1", "/admin/api/agy/login?" + PRIVATE)
     assert PRIVATE not in capsys.readouterr().err
+
+
+LIFECYCLE = ENDPOINT.replace("/login", "/lifecycle")
+
+
+def test_status_reports_verified_installation_only(web, monkeypatch):
+    client, _ = web
+    assert client.get("/admin/api/agy/status").status_code == 401
+    client.cookies.set(COOKIE, TOKEN)
+    assert client.get("/admin/api/agy/status").json() == {
+        "state": "missing",
+        "path": None,
+        "version": None,
+        "acp": False,
+    }
+
+    async def status():
+        return AgyStatus(
+            "ready", AgyInstallation(Path(sys.executable), "1.2.3-private")
+        )
+
+    monkeypatch.setattr(client.app.state.agy_manager, "status", status)
+    assert client.get("/admin/api/agy/status").json() == {
+        "state": "ready",
+        "path": sys.executable,
+        "version": "1.2.3",
+        "acp": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"type": "update"},
+        {"type": "install", "confirm": "false"},
+        {"type": "install", "confirm": "true", "path": "other"},
+        {"type": "command", "confirm": "true"},
+    ],
+)
+def test_lifecycle_requires_exact_confirmed_operation(web, monkeypatch, frame):
+    client, _ = web
+
+    async def forbidden(*args):
+        pytest.fail("unconfirmed mutation")
+
+    monkeypatch.setattr(client.app.state.agy_manager, "install", forbidden)
+    monkeypatch.setattr(client.app.state.agy_manager, "update", forbidden)
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        ws.send_json(frame)
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == 4400
+
+
+@pytest.mark.parametrize(
+    "action", ["disconnect", "cancel", "bad", "failure", "success"]
+)
+def test_lifecycle_one_owner_typed_progress_and_cleanup(web, monkeypatch, action):
+    client, _ = web
+    stopped = asyncio.Event()
+
+    async def update(progress):
+        try:
+            progress("native-private")
+            progress("updating")
+            if action == "failure":
+                raise OSError("native-private")
+            if action == "success":
+                return AgyStatus("ready", None)
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(client.app.state.agy_manager, "update", update)
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        ws.send_json({"type": "update", "confirm": "true"})
+        assert ws.receive_json() == {"type": "progress", "value": "updating"}
+        if action in {"success", "failure"}:
+            assert ws.receive_json() == {
+                "type": "status",
+                "value": "completed" if action == "success" else "failed",
+            }
+        else:
+            with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as other:
+                other.send_json({"type": "csrf", "token": CSRF})
+                other.send_json({"type": "install", "confirm": "true"})
+                assert other.receive_json() == {"type": "status", "value": "busy"}
+            if action == "cancel":
+                ws.send_json({"type": "cancel"})
+                assert ws.receive_json() == {"type": "status", "value": "cancelled"}
+            elif action == "bad":
+                ws.send_json({"type": "cancel", "extra": "bad"})
+                with pytest.raises(WebSocketDisconnect) as denied:
+                    ws.receive_json()
+                assert denied.value.code == 4400
+    client.portal.call(asyncio.wait_for, stopped.wait(), 3)
+
+
+def test_ambiguous_confirmation_rejected_before_manager_call(web, monkeypatch):
+    client, _ = web
+
+    async def update(progress):
+        return AgyStatus("ready", None)
+
+    monkeypatch.setattr(client.app.state.agy_manager, "update", update)
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        ws.send_text('{"type":"update","confirm":"false","confirm":"true"}')
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == 4400

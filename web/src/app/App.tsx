@@ -1,7 +1,7 @@
 import { Button, Grid, Group, MantineProvider, NavLink, Paper, Stack, Text, ThemeIcon, Title } from '@mantine/core';
 import { IconChevronRight } from '@tabler/icons-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router';
 import { AdminShell } from '../layout/AdminShell';
 import { AuthProvider, GuestOnly, RequireAdmin } from '../auth/AuthProvider';
@@ -45,7 +45,7 @@ function Overview() {
 }
 
 function DestinationPage({ destination }: { destination: AdminDestination }) {
-  if (destination.page) return <destination.page />;
+  if (destination.page) return <Suspense fallback={<Text role="status">正在载入页面…</Text>}><destination.page /></Suspense>;
   if (destination.path === adminHome) return <Overview />;
   return (
     <Stack>

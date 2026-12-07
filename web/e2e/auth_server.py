@@ -33,6 +33,12 @@ def serve():
             token_generator=lambda: token,
             output_sink=lambda _: None,
         )
+        ssl_options = {}
+        if "--agy-fixture" in sys.argv:
+            from agy_fixture import configure, https_config
+
+            configure(app, token)
+            ssl_options = https_config(Path(directory))
         app.mount("/assets", StaticFiles(directory=dist / "assets"))
 
         @app.get("/admin")
@@ -42,7 +48,7 @@ def serve():
 
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(
-            uvicorn.Config(app, access_log=False, log_level="error")
+            uvicorn.Config(app, access_log=False, log_level="error", **ssl_options)
         )
 
         def supervise():

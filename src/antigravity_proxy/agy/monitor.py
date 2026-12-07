@@ -92,6 +92,7 @@ class AgyMonitor:
         sessions: async_sessionmaker[AsyncSession],
         *,
         tunnel: ManagedTunnelManager | None = None,
+        interval: int = PROBE_INTERVAL_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.tunnel = tunnel
@@ -102,6 +103,7 @@ class AgyMonitor:
         self._account_evidence = self.snapshot
         self._lock = asyncio.Lock()
         self._sleep = sleep
+        self._interval = interval
         self._periodic: asyncio.Task[None] | None = None
 
     async def proxy_lost(self, code: ProxyErrorCode, generation: int) -> None:
@@ -170,7 +172,7 @@ class AgyMonitor:
 
     async def _run(self) -> None:
         while True:
-            await self._sleep(PROBE_INTERVAL_SECONDS)
+            await self._sleep(self._interval)
             try:
                 await self.probe()
             except SQLAlchemyError:
