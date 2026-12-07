@@ -26,7 +26,10 @@ from antigravity_proxy.managed_proxy.platforms.base import (
     TunnelProcess,
     canonical_ip,
 )
-from antigravity_proxy.managed_proxy.probes import private_transport_logs
+from antigravity_proxy.managed_proxy.probes import (
+    lookup_managed_dns,
+    private_transport_logs,
+)
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.types import (
     TUN_IPV4,
@@ -269,33 +272,6 @@ class LinuxKernel:
         return hashlib.sha256(json.dumps(records).encode()).hexdigest()
 
 
-async def _lookup(hostname: str) -> tuple[IPAddress, ...]:
-    import dns.asyncresolver  # type: ignore[import-not-found]
-    import dns.exception  # type: ignore[import-not-found]
-    import dns.resolver  # type: ignore[import-not-found]
-
-    resolver = dns.asyncresolver.Resolver(configure=False)
-    resolver.nameservers = [str(_DNS)]
-    addresses: list[IPAddress] = []
-    try:
-        for kind in ("A", "AAAA"):
-            result = await resolver.resolve(
-                hostname,
-                kind,
-                tcp=True,
-                search=False,
-                raise_on_no_answer=False,
-            )
-            addresses.extend(ip_address(record.to_text()) for record in result)
-    except dns.exception.Timeout:
-        raise TimeoutError from None
-    except (dns.exception.DNSException, ValueError, OSError):
-        raise ProxyError("proxy_dns_failed") from None
-    if not addresses:
-        raise ProxyError("proxy_dns_failed")
-    return tuple(addresses)
-
-
 class ChildGroup(Protocol):
     def status(self) -> int | None: ...
     def group_alive(self) -> bool: ...
@@ -484,7 +460,7 @@ class LinuxTunnelPlatform:
         *,
         kernel: LinuxKernel | None = None,
         spawn: Callable[[Path, Path], Awaitable[ChildGroup]] = _spawn,
-        lookup: Callable[[str], Awaitable[tuple[IPAddress, ...]]] = _lookup,
+        lookup: Callable[[str], Awaitable[tuple[IPAddress, ...]]] = lookup_managed_dns,
     ):
         self._helper = helper
         self._kernel = kernel or LinuxKernel()

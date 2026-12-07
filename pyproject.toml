@@ -14,7 +14,7 @@ dependencies = [
     "alembic",
     "argon2-cffi",
     "cryptography",
-    "dnspython>=2.7,<3; sys_platform == 'linux'",
+    "dnspython>=2.7,<3",
     "fastapi",
     "httpx",
     "keyring>=25.7.0",
@@ -57,4 +57,4 @@ check_untyped_defs = true
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["managed_tun_linux: opt-in isolated Linux TUN and SOCKS5 integration"]
+markers = ["managed_tun_linux: opt-in isolated Linux TUN and SOCKS5 integration", "managed_tun_windows: opt-in elevated disposable Windows VM integration"]

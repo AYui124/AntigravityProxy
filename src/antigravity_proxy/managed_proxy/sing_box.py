@@ -101,6 +101,8 @@ class SingBoxCompiler:
             "dns_mode": "hijack",
             "route_exclude_address": [*_management_bypass(), *pins],
         }
+        if platform == "win32":
+            tun["interface_name"] = "AntigravityProxy"
         # Linux auto_redirect uses nftables marks. Ordinary unmarked route
         # lookups must expose the actual TUN path to the unprivileged supervisor.
         url = urlsplit(config.remote_dns_url)

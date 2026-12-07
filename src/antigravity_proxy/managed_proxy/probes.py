@@ -93,6 +93,35 @@ async def _resolve(host: str, port: int) -> tuple[IPAddress, ...]:
     return tuple(dict.fromkeys(ip_address(row[4][0]) for row in answers))
 
 
+async def lookup_managed_dns(
+    hostname: str, server: IPAddress = ip_address("8.8.8.8")
+) -> tuple[IPAddress, ...]:
+    import dns.asyncresolver  # type: ignore[import-not-found]
+    import dns.exception  # type: ignore[import-not-found]
+    import dns.resolver  # type: ignore[import-not-found]
+
+    resolver = dns.asyncresolver.Resolver(configure=False)
+    resolver.nameservers = [str(server)]
+    addresses: list[IPAddress] = []
+    try:
+        for kind in ("A", "AAAA"):
+            result = await resolver.resolve(
+                hostname,
+                kind,
+                tcp=True,
+                search=False,
+                raise_on_no_answer=False,
+            )
+            addresses.extend(ip_address(record.to_text()) for record in result)
+    except dns.exception.Timeout:
+        raise TimeoutError from None
+    except (dns.exception.DNSException, ValueError, OSError):
+        raise ProxyError("proxy_dns_failed") from None
+    if not addresses:
+        raise ProxyError("proxy_dns_failed")
+    return tuple(addresses)
+
+
 class HttpsProbe(Protocol):
     async def __call__(
         self, url: str, *, target: IPAddress | None, proxy: str | None, timeout: int
