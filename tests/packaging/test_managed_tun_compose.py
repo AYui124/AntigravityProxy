@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import io
+import socket
 import tarfile
 from ipaddress import ip_address
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from antigravity_proxy.managed_proxy.assets import Asset, AssetManifest
-from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
+from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel, check_resolvers
 from antigravity_proxy.managed_proxy.types import ProxyError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -131,16 +132,15 @@ def test_install_verifies_archive_and_regular_member_before_publishing(
 )
 def test_precheck_rejects_one_uncaptured_resolver_among_valid_entries(address):
     with pytest.raises(ProxyError, match="proxy_dns_failed"):
-        checker().check_resolvers((ip_address("8.8.8.8"), ip_address(address)))
+        check_resolvers((ip_address("8.8.8.8"), ip_address(address)))
 
 
 def test_precheck_requires_routable_resolvers():
-    check = checker()
-    check.check_resolvers((ip_address("8.8.8.8"), ip_address("2606:4700:4700::1111")))
+    check_resolvers((ip_address("8.8.8.8"), ip_address("2606:4700:4700::1111")))
     with pytest.raises(ProxyError, match="proxy_dns_failed"):
-        check.check_resolvers(())
+        check_resolvers(())
     # A deployer's reachable carrier-grade NAT resolver is outside management bypass.
-    check.check_resolvers((ip_address("100.64.0.53"),))
+    check_resolvers((ip_address("100.64.0.53"),))
 
 
 def test_startup_check_rejects_retained_app_capability_and_unrouted_dns(monkeypatch):
@@ -168,7 +168,7 @@ def test_startup_check_rejects_retained_app_capability_and_unrouted_dns(monkeypa
         "run",
         lambda *args, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n"),
     )
-    monkeypatch.setattr(check.socket, "if_nametoindex", lambda name: 1)
+    monkeypatch.setattr(socket, "if_nametoindex", lambda name: 1)
     monkeypatch.setattr(os, "ST_NOSUID", 2, raising=False)
     monkeypatch.setattr(os, "ST_RDONLY", 1, raising=False)
     monkeypatch.setattr(
@@ -210,35 +210,51 @@ def test_native_gate_requires_explicit_upstream_without_credentials():
     assert module.endpoint("[2001:db8::1]:8080") == (ip_address("2001:db8::1"), 8080)
 
 
-def test_routed_resolver_must_answer_its_own_bounded_query(monkeypatch, capsys):
+def fake_profile_preflight(check, monkeypatch):
     import os
     from types import SimpleNamespace
 
-    import dns.exception
-    import dns.resolver
-
-    check = checker()
     kernel = SimpleNamespace(
         verify=lambda path: "1.14.8",
         nameservers=lambda: (ip_address("1.1.1.1"), ip_address("9.9.9.9")),
         route=lambda *args, **kw: 2,
     )
     monkeypatch.setattr(check, "LinuxKernel", lambda: kernel)
-    monkeypatch.setattr(check.sys, "platform", "linux")
+    monkeypatch.setattr(check, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(os, "ST_RDONLY", 1, raising=False)
     monkeypatch.setattr(os, "ST_NOSUID", 2, raising=False)
     monkeypatch.setattr(
         os, "statvfs", lambda _: SimpleNamespace(f_flag=1), raising=False
     )
-    monkeypatch.setattr(check.socket, "if_nametoindex", lambda _: 1)
+    monkeypatch.setattr(socket, "if_nametoindex", lambda _: 1)
     monkeypatch.setattr(
-        check.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n"),
+        check,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda *a, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n")
+        ),
     )
+    return kernel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_disabled", [False, True])
+async def test_routed_resolver_must_answer_its_own_bounded_query(
+    monkeypatch, capsys, tmp_path, existing_disabled
+):
+    from functools import partial
+
+    import dns.asyncresolver
+    import dns.exception
+    import dns.resolver
+
+    from deploy.docker import asgi
+
+    check = checker()
+    kernel = fake_profile_preflight(check, monkeypatch)
     seen = []
 
-    def resolve(resolver, qname, rdtype, *, lifetime, search):
+    def answer(resolver, qname, rdtype, *, lifetime, search):
         assert qname == "www.google.com." and rdtype == "A"
         assert search is False and 0 < lifetime <= 5
         seen.append(list(resolver.nameservers))
@@ -246,8 +262,129 @@ def test_routed_resolver_must_answer_its_own_bounded_query(monkeypatch, capsys):
             raise dns.exception.Timeout("private diagnostic")
         return [ip_address("192.0.2.1")]
 
-    monkeypatch.setattr(dns.resolver.Resolver, "resolve", resolve)
+    async def async_answer(*args, **kwargs):
+        return answer(*args, **kwargs)
+
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", answer)
+    monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", async_answer)
+    monkeypatch.setenv("ANTIGRAVITY_DOCKER_MANAGED_TUN", "1")
+    monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        asgi,
+        "create_proxy_app",
+        partial(asgi.create_proxy_app, output_sink=lambda _: None),
+    )
+    monkeypatch.setattr(asgi, "DIST", tmp_path)
+    (tmp_path / "assets").mkdir()
+    monkeypatch.setattr(LinuxKernel, "nameservers", lambda self: kernel.nameservers())
+    monkeypatch.setattr(LinuxKernel, "route", lambda self, *a, **kw: 2)
+    if existing_disabled:
+        base = asgi.create_proxy_app()
+        async with base.router.lifespan_context(base):
+            assert (await base.state.managed_proxy.status()).phase == "disabled"
+    check.preflight()
+    assert seen == []
+    app = asgi.create_app()
     with pytest.raises(ProxyError, match="^proxy_dns_failed$"):
-        check.preflight()
+        async with app.router.lifespan_context(app):
+            pytest.fail(
+                "An unanswered configured resolver passed disabled provisioning"
+            )
     assert seen == [["1.1.1.1"], ["9.9.9.9"]]
-    assert capsys.readouterr() == ("", "")
+    assert "private diagnostic" not in str(capsys.readouterr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved", ["enabled", "outage", "ambiguous", "incomplete", "ownership"]
+)
+async def test_profile_restart_defers_resolver_packets_until_restored(
+    tmp_path, monkeypatch, saved
+):
+    import dns.asyncresolver
+    import dns.resolver
+    from managed_proxy.fakes import Keyring, Network, Platform
+
+    from antigravity_proxy.db.models import SystemSetting
+    from antigravity_proxy.main import create_app
+    from antigravity_proxy.managed_proxy.credentials import CredentialStore
+    from antigravity_proxy.managed_proxy.probes import TunnelProbes
+    from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
+    from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
+    from antigravity_proxy.settings import Settings
+    from deploy.docker import asgi
+
+    platform = Platform()
+    network = Network(platform)
+
+    def factory(**options):
+        return create_app(
+            Settings(data_dir=tmp_path / "data"),
+            output_sink=lambda _: None,
+            platform_factory=lambda *_: platform,
+            store_factory=lambda: CredentialStore(Keyring()),
+            probe_factory=lambda: TunnelProbes(
+                resolve=network.resolve, request=network.request
+            ),
+            **options,
+        )
+
+    monkeypatch.setenv("ANTIGRAVITY_DOCKER_MANAGED_TUN", "1")
+    monkeypatch.setattr(asgi, "create_proxy_app", factory)
+    monkeypatch.setattr(asgi, "DIST", tmp_path)
+    (tmp_path / "assets").mkdir()
+    # Persist real SQLite state in one lifespan and restart the Docker application.
+    config = ManagedProxyConfig(
+        enabled=True, upstream_host="192.0.2.44", upstream_port=1080
+    )
+    seed = factory()
+    async with seed.router.lifespan_context(seed):
+        manager = seed.state.managed_proxy
+        if saved == "ambiguous":
+            async with seed.state.session_factory.begin() as db:
+                db.add(
+                    SystemSetting(
+                        key="managed_proxy.transition", value={"invalid": True}
+                    )
+                )
+        elif saved == "incomplete":
+            await ConfigTransitions(manager.settings).stage(
+                config, "set", restore_required=False
+            )
+        elif saved == "ownership":
+            await ConfigTransitions(manager.settings).set_routes_owned(True)
+        else:
+            if saved == "outage":
+                network.failures.append(ProxyError("proxy_upstream_unreachable"))
+            result = await manager.apply(config, None, False)
+            assert result.phase == ("ready" if saved == "enabled" else "suspended")
+    if saved == "outage":
+        network.failures.append(ProxyError("proxy_upstream_unreachable"))
+    if saved == "ownership":
+        platform.faults["stop"] = "proxy_route_failed"
+    platform.events.clear()
+    check = checker()
+    fake_profile_preflight(check, monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(
+            "Persisted or unresolved managed intent sent a direct resolver packet"
+        )
+
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", forbidden)
+    monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", forbidden)
+    check.preflight()
+    app = asgi.create_app()
+    async with app.router.lifespan_context(app):
+        snapshot = await app.state.managed_proxy.status()
+        expected = {"enabled": "ready", "ownership": "error"}.get(saved, "suspended")
+        assert snapshot.phase == expected
+        assert any(isinstance(e, tuple) and e[0] == "dns" for e in platform.events) == (
+            saved in ("enabled", "outage")
+        )
+        if saved == "ownership":
+            assert (
+                "restored" in platform.events
+                and snapshot.error_code == "proxy_route_failed"
+            )
+            del platform.faults["stop"]  # Release the fixture for orderly shutdown.

@@ -94,7 +94,7 @@ class Rig:
         self.children.append(child)
         return child
 
-    async def lookup(self, hostname):
+    async def lookup(self, hostname, server):
         self.queries.append(hostname)
         return (TARGET,)
 
@@ -345,6 +345,25 @@ async def test_system_resolver_bypass_fails_before_any_dns_packet(tmp_path, reso
     with pytest.raises(ProxyError, match="proxy_dns_failed"):
         await rig.adapter.dns_probe("example.org")
     assert rig.queries == []
+
+
+async def test_verified_tun_queries_each_mounted_resolver_before_readiness(tmp_path):
+    rig = Rig(tmp_path)
+    mounted = ip_address("9.9.9.9")
+    rig.kernel.nameservers = lambda: (mounted, mounted)
+    rig.kernel.interfaces[mounted] = 7
+    destinations = []
+
+    async def lookup(host, server=DNS):
+        assert rig.kernel.tun == 7 and rig.kernel.interfaces[server] == 7
+        destinations.append(server)
+        return (TARGET,)
+
+    rig.adapter._lookup = lookup
+    process = await rig.launch()
+    await process.wait_ready()
+    assert await rig.adapter.dns_probe("example.org") == (TARGET,)
+    assert set(destinations) == {DNS, mounted} and len(destinations) == 2
 
 
 async def test_reads_all_resolver_candidates_without_system_resolution(

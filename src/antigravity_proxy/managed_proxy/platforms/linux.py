@@ -15,7 +15,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal, Protocol
@@ -31,6 +31,7 @@ from antigravity_proxy.managed_proxy.probes import (
     private_transport_logs,
 )
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
+from antigravity_proxy.managed_proxy.sing_box import MANAGEMENT_NETWORKS
 from antigravity_proxy.managed_proxy.types import (
     TUN_IPV4,
     TUN_IPV6,
@@ -43,6 +44,29 @@ _RESOLV_CONF = Path("/etc/resolv.conf")
 _TERM_SECONDS = 3.0
 _POLL = 0.05
 _NET_ADMIN = 1 << 12
+
+
+def check_resolvers(addresses: tuple[IPAddress, ...]) -> None:
+    bypass = tuple(map(ip_network, MANAGEMENT_NETWORKS))
+    if not addresses or any(
+        address.is_unspecified
+        or address.is_multicast
+        or address.is_reserved
+        or any(address in net for net in bypass)
+        for address in map(canonical_ip, addresses)
+    ):
+        raise ProxyError("proxy_dns_failed")
+
+
+def routable_nameservers(kernel: "LinuxKernel") -> tuple[IPAddress, ...]:
+    addresses = tuple(dict.fromkeys(kernel.nameservers()))
+    check_resolvers(addresses)
+    loopback = socket.if_nametoindex("lo")
+    for address in addresses:
+        for protocol in (socket.IPPROTO_UDP, socket.IPPROTO_TCP):
+            if kernel.route(address, protocol=protocol, port=53) in (None, loopback):
+                raise ProxyError("proxy_dns_failed")
+    return addresses
 
 
 @contextmanager
@@ -460,7 +484,9 @@ class LinuxTunnelPlatform:
         *,
         kernel: LinuxKernel | None = None,
         spawn: Callable[[Path, Path], Awaitable[ChildGroup]] = _spawn,
-        lookup: Callable[[str], Awaitable[tuple[IPAddress, ...]]] = lookup_managed_dns,
+        lookup: Callable[
+            [str, IPAddress], Awaitable[tuple[IPAddress, ...]]
+        ] = lookup_managed_dns,
     ):
         self._helper = helper
         self._kernel = kernel or LinuxKernel()
@@ -559,21 +585,33 @@ class LinuxTunnelPlatform:
     async def dns_probe(self, hostname: str) -> tuple[IPAddress, ...]:
         try:
 
-            async def check_resolvers() -> None:
+            async def checked_servers() -> tuple[IPAddress, ...]:
                 if self._process is None or self._process.interface is None:
                     raise ProxyError("proxy_dns_failed")
-                for dest in dict.fromkeys((*self._kernel.nameservers(), _DNS)):
+                servers = tuple(dict.fromkeys((*self._kernel.nameservers(), _DNS)))
+                for dest in servers:
                     await self.route_probe(dest, 53)
                     index = await asyncio.to_thread(
                         self._kernel.route, dest, protocol=socket.IPPROTO_UDP, port=53
                     )
                     if index != self._process.interface:
                         raise ProxyError("proxy_dns_failed")
+                return servers
 
-            await check_resolvers()
-            answers = await self._lookup(hostname)
-            await check_resolvers()
-            return answers
+            servers = await checked_servers()
+            # Query each mounted resolver only after proving its DNS route. Keep
+            # the fixed managed resolver's answers for the subsequent HTTPS probe.
+            managed_answers: tuple[IPAddress, ...] = ()
+            for server in servers:
+                await self.route_probe(server, 53)
+                answers = await self._lookup(hostname, server)
+                if not answers:
+                    raise ProxyError("proxy_dns_failed")
+                if server == _DNS:
+                    managed_answers = answers
+            if await checked_servers() != servers:
+                raise ProxyError("proxy_dns_failed")
+            return managed_answers
         except TimeoutError:
             raise
         except Exception:

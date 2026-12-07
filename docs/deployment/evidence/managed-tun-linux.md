@@ -18,7 +18,8 @@ prompts, command output, application logs and traffic payloads private.
 | --- | --- |
 | Default image built; Proxy healthy and disabled; enable reported `proxy_privilege_required`; namespace routes unchanged | PENDING |
 | Opt-in Compose merged successfully; UID 1000, read-only root, original four named volumes, workspace and unlock file retained | PENDING |
-| Managed profile refused Docker's loopback DNS; each supplied resolver answered the pre-enable query; TCP and UDP routes passed after enabling | PENDING |
+| Managed profile refused Docker's loopback DNS; each supplied resolver answered during confirmed disabled provisioning; TCP and UDP routes passed after enabling | PENDING |
+| Restart during a sustained upstream outage with persisted managed enable and a literal upstream: zero direct resolver packets from process startup through suspension; on restoration each supplied resolver answered through the verified TUN | PENDING |
 | Only sing-box held NET_ADMIN; Proxy had none in effective, permitted, inheritable or ambient sets | PENDING |
 | TUN present inside container; host route/rule fingerprint unchanged at ready, suspended, recovery, recreate and restart | PENDING |
 | Explicit upstream direct; measured managed DNS and Google HTTPS passed; TUN packets to the selected resolver:53 and pinned Google address:443 (counts only) | PENDING |

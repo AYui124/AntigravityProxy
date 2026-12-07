@@ -4,23 +4,18 @@ import hashlib
 import os
 import platform
 import shutil
-import socket
 import subprocess
 import sys
 import tarfile
-from ipaddress import ip_network
 from pathlib import Path
 from tempfile import TemporaryFile
-from time import monotonic
 from urllib.request import urlopen
 
-import dns.exception
-import dns.resolver
-
 from antigravity_proxy.managed_proxy.assets import Asset, AssetManifest
-from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
-from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
-from antigravity_proxy.managed_proxy.sing_box import MANAGEMENT_NETWORKS
+from antigravity_proxy.managed_proxy.platforms.linux import (
+    LinuxKernel,
+    routable_nameservers,
+)
 from antigravity_proxy.managed_proxy.types import ProxyError
 
 HELPER = Path("/opt/antigravity-proxy/managed-proxy-assets/sing-box")
@@ -48,18 +43,6 @@ def install(asset: Asset, destination: Path) -> None:
                     shutil.copyfileobj(binary, target)
 
 
-def check_resolvers(addresses) -> None:
-    bypass = tuple(map(ip_network, MANAGEMENT_NETWORKS))
-    if not addresses or any(
-        address.is_unspecified
-        or address.is_multicast
-        or address.is_reserved
-        or any(address in net for net in bypass)
-        for address in map(canonical_ip, addresses)
-    ):
-        raise ProxyError("proxy_dns_failed")
-
-
 def preflight() -> None:
     kernel = LinuxKernel()
     version = kernel.verify(HELPER)
@@ -74,27 +57,9 @@ def preflight() -> None:
     )
     if f"sing-box version {version}".encode() not in result.stdout.splitlines():
         raise ProxyError("proxy_helper_invalid")
-    resolvers = kernel.nameservers()
-    check_resolvers(resolvers)
-    loopback = socket.if_nametoindex("lo")
-    deadline = monotonic() + 5
-    for address in dict.fromkeys(resolvers):
-        for protocol in (socket.IPPROTO_UDP, socket.IPPROTO_TCP):
-            if kernel.route(address, protocol=protocol, port=53) in (None, loopback):
-                raise ProxyError("proxy_dns_failed")
-        # Exercise the file's individual resolver before any TUN or account exists.
-        resolver = dns.resolver.Resolver(configure=False)
-        resolver.nameservers = [str(address)]
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise ProxyError("proxy_dns_failed")
-        try:
-            if not resolver.resolve(
-                "www.google.com.", "A", lifetime=remaining, search=False
-            ):
-                raise ProxyError("proxy_dns_failed")
-        except (dns.exception.DNSException, OSError):
-            raise ProxyError("proxy_dns_failed") from None
+    # Durable network intent has not been loaded yet. Inspect routes without I/O
+    # to a resolver. The app's manager authorizes active DNS after restoration.
+    routable_nameservers(kernel)
 
 
 if __name__ == "__main__":

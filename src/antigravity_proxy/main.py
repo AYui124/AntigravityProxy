@@ -1,6 +1,6 @@
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -159,6 +159,7 @@ def create_app(
     ] = _tunnel_platform,
     store_factory: Callable[[], CredentialStore] = CredentialStore,
     probe_factory: Callable[[], TunnelProbes] = TunnelProbes,
+    disabled_startup_check: Callable[[], Awaitable[None]] | None = None,
     asset_factory: Callable[[], Path] = _packaged_assets,
 ) -> FastAPI:
     config = settings if settings is not None else load_settings()
@@ -232,7 +233,7 @@ def create_app(
                 lambda: monitor.snapshot.catalog
             )
             try:
-                await tunnel.start()
+                await tunnel.start(disabled_check=disabled_startup_check)
                 async with AsyncExitStack() as runtime:
                     runtime.push_async_callback(sessions.stop)
                     runtime.push_async_callback(scheduler.close)

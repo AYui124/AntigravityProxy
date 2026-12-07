@@ -554,10 +554,14 @@ class ManagedTunnelManager:
         )
         self._arm_timer()
 
-    async def start(self) -> None:
-        await _finish(self._start())
+    async def start(
+        self, *, disabled_check: Callable[[], Awaitable[None]] | None = None
+    ) -> None:
+        await _finish(self._start(disabled_check))
 
-    async def _start(self) -> None:
+    async def _start(
+        self, disabled_check: Callable[[], Awaitable[None]] | None
+    ) -> None:
         async with self._lock:
             if self._started or self._closed:
                 return
@@ -575,6 +579,10 @@ class ManagedTunnelManager:
                     await self._activate("auto_restore")
                     return
                 self._config = await self.settings.get_nonsecret()
+                if not self._config.enabled and disabled_check is not None:
+                    # One durable snapshot must permit direct traffic after native
+                    # ownership restoration and before the provisioning check.
+                    await self._transitions.require_disabled()
             except Exception as exc:
                 await self._fail(exc, "proxy_configuration_error")
                 await self._record("auto_restore", self._snapshot.error_code)
@@ -583,6 +591,8 @@ class ManagedTunnelManager:
             if self._config.enabled:
                 await self._activate("auto_restore")
             else:
+                if disabled_check is not None:
+                    await disabled_check()
                 self._snapshot = ManagedProxySnapshot("disabled")
 
     async def close(self) -> None:
