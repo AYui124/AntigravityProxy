@@ -6,7 +6,9 @@ from contextlib import aclosing, closing
 
 import pytest
 import pytest_asyncio
+from acp.schema import PromptResponse
 from sqlalchemy import text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from antigravity_proxy.acp.events import (
     TaskCancelled,
@@ -16,6 +18,7 @@ from antigravity_proxy.acp.events import (
     UsageEvent,
     WaitingForInput,
 )
+from antigravity_proxy.acp.session import AcpSession
 from antigravity_proxy.db.models import ApiKey, Request, Task, TokenUsage, Workspace
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
 from antigravity_proxy.paths import AppPaths
@@ -70,7 +73,10 @@ class Agent:
         agent = self
 
         class Session:
-            async def prompt(self, content):
+            async def prompt(self, content, *, before_send=None):
+                if before_send is not None and (denial := before_send()) is not None:
+                    yield denial
+                    return
                 self.events = agent.turns[content]
                 agent.prompted.put_nowait((content, cwd.id, model, effort))
                 yield TaskStarted("session-" + content)
@@ -417,3 +423,150 @@ async def test_submitter_disconnect_during_admission_does_not_launch_ordinary_pr
                 "cancelled",
                 "client_disconnected",
             )
+
+
+@pytest.mark.parametrize("already_sent", [False, True])
+async def test_quota_at_acp_send_boundary(runtime, monkeypatch, already_sent):
+    make, spec, manager, _, _, _ = runtime
+    scheduler = make()
+    ready_to_send, allow_send = asyncio.Event(), asyncio.Event()
+    sent, complete = asyncio.Event(), asyncio.Event()
+    observed = []
+
+    class Client:
+        async def prompt(self, **params):
+            observed.append(("prompt", scheduler.snapshot().suspended_reason))
+            sent.set()
+            await complete.wait()
+            return PromptResponse(stopReason="end_turn")
+
+        async def cancel(self, **params):
+            observed.append(("cancel", scheduler.snapshot().suspended_reason))
+            complete.set()
+
+    class PausedSession(AcpSession):
+        async def _send_prompt(self, *args):
+            ready_to_send.set()
+            await allow_send.wait()
+            return await super()._send_prompt(*args)
+
+    async def create(cwd, model, effort):
+        return PausedSession("real-session", cwd, Client())
+
+    monkeypatch.setattr(manager, "create_session", create)
+    handle = await scheduler.submit(spec("turn"))
+    async with asyncio.timeout(3):
+        await ready_to_send.wait()
+        if already_sent:
+            allow_send.set()
+            await sent.wait()
+        suspension = asyncio.create_task(scheduler.set_suspended("insufficient_quota"))
+        while scheduler.snapshot().suspended_reason is None:
+            await asyncio.sleep(0)
+        allow_send.set()
+        complete.set()
+        await suspension
+        outcome = await handle.wait()
+    if already_sent:
+        assert observed == [("prompt", None)]
+        assert outcome == TaskCompleted("end_turn")
+    else:
+        assert observed == []
+        assert outcome == TaskError("insufficient_quota")
+
+
+@pytest.mark.parametrize("transition", ["enqueue", "start", "finish"])
+@pytest.mark.parametrize("committed", [False, True])
+async def test_transient_write_failure_reconciles_without_replaying(
+    runtime, monkeypatch, transition, committed
+):
+    make, spec, agent, _, factory, repository = runtime
+    scheduler = make(concurrency=1)
+    original = getattr(repository, transition)
+    fail_once = True
+
+    async def interrupted(*args):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            if committed:
+                await original(*args)
+            raise sqlite3.OperationalError("database is locked")
+        return await original(*args)
+
+    monkeypatch.setattr(repository, transition, interrupted)
+    async with asyncio.timeout(2):
+        handle = await scheduler.submit(spec("interrupted"))
+        assert (await agent.prompted.get())[0] == "interrupted"
+        following = await scheduler.submit(spec("following"))
+        agent.turns["interrupted"].put_nowait(TaskCompleted("max_tokens"))
+        assert await handle.wait() == TaskCompleted("max_tokens")
+        assert (await agent.prompted.get())[0] == "following"
+        agent.turns["following"].put_nowait(TaskCompleted("end_turn"))
+        assert await following.wait() == TaskCompleted("end_turn")
+        await scheduler.close()
+    assert agent.prompted.empty()
+    async with factory() as db:
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == [
+            "interrupted",
+            "following",
+        ]
+
+
+@pytest.mark.parametrize("transition", ["start", "finish"])
+async def test_unrecoverable_write_settles_and_releases_capacity(
+    runtime, monkeypatch, transition
+):
+    make, spec, agent, _, factory, repository = runtime
+    scheduler = make(concurrency=1)
+    first = await scheduler.submit(spec("first"))
+    await agent.prompted.get()
+    failed = await scheduler.submit(spec("failed"))
+    following = await scheduler.submit(spec("following"))
+    original = getattr(repository, transition)
+
+    async def unavailable(task_id, *args):
+        if task_id == failed.id:
+            raise sqlite3.OperationalError("disk unavailable")
+        return await original(task_id, *args)
+
+    monkeypatch.setattr(repository, transition, unavailable)
+    async with asyncio.timeout(2):
+        agent.turns["first"].put_nowait(TaskCompleted("end_turn"))
+        await first.wait()
+        if transition == "finish":
+            assert (await agent.prompted.get())[0] == "failed"
+            agent.turns["failed"].put_nowait(TaskCompleted("end_turn"))
+        assert await failed.wait() == TaskError("task_persistence_failed")
+        assert [e async for e in failed.events()][-1] == TaskError(
+            "task_persistence_failed"
+        )
+        assert (await agent.prompted.get())[0] == "following"
+        agent.turns["following"].put_nowait(TaskCompleted("end_turn"))
+        await following.wait()
+        await scheduler.close()
+    await repository.interrupt_unfinished()
+    async with factory() as db:
+        failed_row = await db.get(Task, failed.id)
+        assert failed_row.status == (
+            "failed" if transition == "start" else "interrupted"
+        )
+
+
+async def test_unavailable_storage_rejects_admission_and_accepts_later_work(
+    runtime, monkeypatch
+):
+    make, spec, agent, _, _, repository = runtime
+    scheduler = make()
+
+    async def exhausted_pool(*args):
+        raise PoolTimeout("connections unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "enqueue", exhausted_pool)
+        patch.setattr(repository, "state", exhausted_pool)
+        with pytest.raises(SchedulerError, match="task_persistence_failed"):
+            await scheduler.submit(spec("rejected"))
+    assert scheduler.snapshot().running == scheduler.snapshot().queued == ()
+    await scheduler.submit(spec("later"))
+    assert (await agent.prompted.get())[0] == "later"

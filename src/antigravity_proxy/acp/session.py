@@ -1,7 +1,7 @@
 """A single ACP session and its serialized, cancellable prompt stream."""
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 
 from acp import RequestError
@@ -42,6 +42,7 @@ from antigravity_proxy.services.workspaces import ResolvedWorkspace
 CANCEL_TIMEOUT = 1.0
 TERMINAL_KINDS = {"waiting", "error", "cancelled", "completed"}
 TOOL_RESULTS = {"completed", "failed"}
+type PromptAdmission = Callable[[], TerminalEvent | None]
 type ContentBlock = (
     TextContentBlock
     | ImageContentBlock
@@ -58,7 +59,8 @@ class AcpRuntimeError(RuntimeError):
 
 
 class _Turn:
-    def __init__(self):
+    def __init__(self, before_send: PromptAdmission | None):
+        self.before_send = before_send
         self.events: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
         self.interrupt = asyncio.Event()
         self.terminal = False
@@ -109,7 +111,10 @@ class AcpSession:
         )
 
     async def prompt(
-        self, content: str | Sequence[ContentBlock]
+        self,
+        content: str | Sequence[ContentBlock],
+        *,
+        before_send: PromptAdmission | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         if self._failure is not None:
             raise AcpRuntimeError(self._failure)
@@ -120,7 +125,7 @@ class AcpSession:
             if isinstance(content, str)
             else list(content)
         )
-        turn = self._turn = _Turn()
+        turn = self._turn = _Turn(before_send)
         turn.events.put_nowait(TaskStarted(self.id))
         turn.runner = asyncio.create_task(self._run(turn, blocks))
         try:
@@ -229,7 +234,7 @@ class AcpSession:
                 if self._failure not in (None, "invalid_update"):
                     return
                 async with asyncio.timeout(CANCEL_TIMEOUT):
-                    if turn.question is None:
+                    if turn.dispatched and turn.question is None:
                         await self._agent.cancel(session_id=self.id)
                     await asyncio.shield(request)
             if (response := request.result()) is None:
@@ -271,6 +276,9 @@ class AcpSession:
         self, turn: _Turn, blocks: list[ContentBlock]
     ) -> PromptResponse | None:
         if turn.cancel_requested or turn.terminal:
+            return None
+        if turn.before_send is not None and (denial := turn.before_send()) is not None:
+            turn.finish(denial)
             return None
         turn.dispatched = True
         return await self._agent.prompt(session_id=self.id, prompt=blocks)

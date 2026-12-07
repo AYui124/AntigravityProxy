@@ -22,8 +22,7 @@ ACTIVE = ("queued", "running")
 _TERMINAL_EVENT: TypeAdapter[TerminalEvent] = TypeAdapter(TerminalEvent)
 
 
-async def _winner(db: AsyncSession, task_id: str) -> TerminalEvent:
-    task = (await db.scalars(select(Task).where(Task.id == task_id))).one()
+def _terminal_event(task: Task) -> TerminalEvent:
     if task.terminal_event is not None:
         return _TERMINAL_EVENT.validate_python(task.terminal_event)
     if task.status == "completed":
@@ -36,6 +35,14 @@ async def _winner(db: AsyncSession, task_id: str) -> TerminalEvent:
 class TaskRepository:
     def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = factory
+
+    async def state(self, task_id: str) -> tuple[str, TerminalEvent | None] | None:
+        """Read a fresh transaction when a writer's commit outcome is uncertain."""
+        async with self._factory() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                return None
+            return task.status, None if task.status in ACTIVE else _terminal_event(task)
 
     async def enqueue(self, task_id: str, spec: TaskSpec) -> None:
         async with self._factory.begin() as db:
@@ -68,7 +75,8 @@ class TaskRepository:
                 .returning(Task.request_id)
             )
             if request_id is None:
-                return await _winner(db, task_id)
+                task = (await db.scalars(select(Task).where(Task.id == task_id))).one()
+                return _terminal_event(task)
             await db.execute(
                 update(Request).where(Request.id == request_id).values(status="running")
             )
@@ -98,7 +106,8 @@ class TaskRepository:
                 .returning(Task.request_id)
             )
             if request_id is None:
-                return await _winner(db, task_id)
+                task = (await db.scalars(select(Task).where(Task.id == task_id))).one()
+                return _terminal_event(task)
             await db.execute(
                 update(Request).where(Request.id == request_id).values(**fields)
             )

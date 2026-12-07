@@ -252,3 +252,23 @@ async def test_cancel_before_dispatch_sends_no_prompt(runtime):
         "initialize",
         "session/new",
     ]
+
+
+@pytest.mark.asyncio
+async def test_admission_change_after_session_start_reaches_wire_send_boundary(runtime):
+    from antigravity_proxy.acp.events import TaskError
+
+    manager = runtime.manager()
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    denial = None
+    stream = session.prompt("never send", before_send=lambda: denial)
+    async with asyncio.timeout(5):
+        assert (await anext(stream)).kind == "started"
+        denial = TaskError("insufficient_quota")
+        assert [e async for e in stream] == [denial]
+    assert [entry["method"] for entry in requests(runtime.home)] == [
+        "spawn",
+        "initialize",
+        "session/new",
+    ]

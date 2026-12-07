@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+import sqlite3
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict
+from functools import partial
 from typing import Protocol
 from uuid import uuid4
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from antigravity_proxy.acp.events import (
     RuntimeEvent,
@@ -18,7 +22,7 @@ from antigravity_proxy.acp.events import (
     UsageEvent,
     WaitingForInput,
 )
-from antigravity_proxy.acp.session import AcpRuntimeError, ContentBlock
+from antigravity_proxy.acp.session import AcpRuntimeError, ContentBlock, PromptAdmission
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.scheduler.fair_queue import FairQueue
 from antigravity_proxy.scheduler.models import (
@@ -29,10 +33,15 @@ from antigravity_proxy.scheduler.models import (
 from antigravity_proxy.scheduler.repository import TaskRepository, Usage
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 
+DATABASE_FAILURES = (SQLAlchemyError, sqlite3.DatabaseError)
+
 
 class Session(Protocol):
     def prompt(
-        self, content: str | Sequence[ContentBlock]
+        self,
+        content: str | Sequence[ContentBlock],
+        *,
+        before_send: PromptAdmission | None = None,
     ) -> AsyncIterator[RuntimeEvent]: ...
     async def cancel(self) -> None: ...
 
@@ -69,6 +78,7 @@ class TaskHandle:
         self._turn: asyncio.Task[TerminalEvent] | None = None
         self._worker: asyncio.Task[None] | None = None
         self._session: Session | None = None
+        self._sent = False
         self._stop: TerminalEvent | None = None
         self._reason: str | None = None
         self._usage: Usage = {}
@@ -181,7 +191,12 @@ class Scheduler:
                 and len(self._queue) >= self._limit
             ):
                 raise SchedulerError("queue_full")
-            await self._repository.enqueue(handle.id, spec)
+            winner = await self._write(
+                handle, "queued", partial(self._repository.enqueue, handle.id, spec)
+            )
+            if winner is not None:
+                handle._publish(winner)
+                return handle
             if (stop := handle._admission_stop()) is not None:
                 await self._finish(handle, stop)
                 return handle
@@ -206,10 +221,19 @@ class Scheduler:
             if self._clock.time() >= handle._deadline:
                 await self._finish(handle, TaskError("queue_timeout"))
                 continue
-            if (winner := await self._repository.start(handle.id)) is not None:
-                handle._publish(winner)
-                continue
             self._running[handle.id] = handle
+            try:
+                winner = await self._write(
+                    handle, "running", partial(self._repository.start, handle.id)
+                )
+            except SchedulerError as exc:
+                await self._finish(handle, TaskError(exc.code))
+                del self._running[handle.id]
+                continue
+            if winner is not None:
+                handle._publish(winner)
+                del self._running[handle.id]
+                continue
             handle._turn = asyncio.create_task(self._prompt(handle))
             handle._worker = asyncio.create_task(self._drive(handle, handle._turn))
 
@@ -220,13 +244,19 @@ class Scheduler:
         session = await self._manager.create_session(
             spec.workspace, spec.model, spec.effort
         )
-        if self._suspended is not None:
-            return TaskError(self._suspended)
-        if (stop := handle._admission_stop()) is not None:
-            return stop
-        # Assignment and entry into the prompt run in one event-loop turn.
         handle._session = session
-        async for event in session.prompt(spec.content):
+
+        def before_send() -> TerminalEvent | None:
+            if handle._stop is not None:
+                return handle._stop
+            if self._suspended is not None:
+                return TaskError(self._suspended)
+            if (stop := handle._admission_stop()) is not None:
+                return stop
+            handle._sent = True
+            return None
+
+        async for event in session.prompt(spec.content, before_send=before_send):
             if isinstance(
                 event, (TaskCompleted, TaskError, TaskCancelled, WaitingForInput)
             ):
@@ -262,10 +292,43 @@ class Scheduler:
             await self._dispatch()
 
     async def _finish(self, handle: TaskHandle, event: TerminalEvent) -> None:
-        event = await self._repository.finish(
-            handle.id, event, handle._reason, handle._usage
-        )
-        handle._publish(event)
+        try:
+            winner = await self._write(
+                handle,
+                None,
+                partial(
+                    self._repository.finish,
+                    handle.id,
+                    event,
+                    handle._reason,
+                    handle._usage,
+                ),
+            )
+        except SchedulerError as exc:
+            # Startup recovery will interrupt any remaining active row.
+            winner = TaskError(exc.code)
+        handle._publish(winner or event)
+
+    async def _write(
+        self,
+        handle: TaskHandle,
+        target: str | None,
+        write: Callable[[], Awaitable[TerminalEvent | None]],
+    ) -> TerminalEvent | None:
+        """Retry once only after checking what the failed transaction committed."""
+        for _ in range(2):
+            try:
+                return await write()
+            except DATABASE_FAILURES:
+                try:
+                    state = await self._repository.state(handle.id)
+                except DATABASE_FAILURES:
+                    break
+                if state is not None:
+                    status, winner = state
+                    if winner is not None or status == target:
+                        return winner
+        raise SchedulerError("task_persistence_failed")
 
     async def _stop_task(
         self, handle: TaskHandle, event: TerminalEvent, reason: str
@@ -307,9 +370,7 @@ class Scheduler:
             self._closed = close
             if reason is None:
                 return
-            stopping = [
-                h for h in self._running.values() if close or h._session is None
-            ]
+            stopping = [h for h in self._running.values() if close or not h._sent]
             sessions = []
             for handle in [*stopping, *self._queue]:
                 if (
