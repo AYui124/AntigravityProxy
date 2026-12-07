@@ -3,6 +3,8 @@ import json
 import os
 import stat
 import sys
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +56,22 @@ class AssetManifest:
         raise ProxyError("proxy_helper_invalid")
 
 
+@contextmanager
+def _protected_asset_directory(directory: Path) -> Iterator[None]:
+    with ExitStack() as stack:
+        if sys.platform == "win32":
+            from antigravity_proxy.agy import staging
+
+            staging._pin(stack, directory, staging._current_sid(), directory=True)
+        else:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ProxyError("proxy_helper_invalid")
+        yield
+
+
 class AssetVerifier:
     @staticmethod
     def verify(path: Path, asset: Asset) -> Path:
@@ -74,7 +92,10 @@ class AssetVerifier:
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             if sys.platform != "win32":
                 flags |= os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(path, flags), "rb") as reader:
+            with (
+                _protected_asset_directory(path.parent),
+                os.fdopen(os.open(path, flags), "rb") as reader,
+            ):
                 info = os.fstat(reader.fileno())
                 if not os.path.samestat(before, info):
                     raise ProxyError("proxy_helper_invalid")

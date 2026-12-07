@@ -105,6 +105,30 @@ def test_verifies_actual_installed_bytes_and_rejects_tampering(tmp_path):
         AssetVerifier.verify(tmp_path, asset)
 
 
+def test_rejects_valid_helper_in_replaceable_asset_directory(tmp_path):
+    from antigravity_proxy.managed_proxy.assets import AssetManifest, AssetVerifier
+
+    asset = AssetManifest.load().select("sing-box", sys.platform, "amd64")
+    asset = replace(asset, sha256=hashlib.sha256(b"installed").hexdigest())
+    with installer_staging(tmp_path, ".exe") as path:
+        path.write_bytes(b"installed")
+        path.chmod(0o700)
+        assert AssetVerifier.verify(path, asset) == path
+        if sys.platform == "win32":
+            import subprocess
+
+            # Directory-only DELETE_CHILD lets Everyone replace a protected helper.
+            subprocess.run(
+                ["icacls", str(path.parent), "/grant", "*S-1-1-0:(DC)"],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            path.parent.chmod(0o770)
+        with pytest.raises(ProxyError, match="proxy_helper_invalid"):
+            AssetVerifier.verify(path, asset)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership and mode")
 def test_rejects_unsafe_permissions_owner_and_symlink(tmp_path, monkeypatch):
     from antigravity_proxy.managed_proxy.assets import AssetManifest, AssetVerifier

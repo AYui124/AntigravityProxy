@@ -27,10 +27,25 @@ def test_public_routes_dns_and_pinned_upstream(platform, caplog):
     assert inbound["address"] == ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
     assert inbound["strict_route"] is True and inbound["auto_route"] is True
     assert inbound.get("auto_redirect", False) == (platform == "linux")
-    assert set(inbound["route_exclude_address"]) == {
-        "2001:db8::4/128",
-        "203.0.113.8/32",
-    }
+    bypass = [ip_network(cidr) for cidr in inbound["route_exclude_address"]]
+    for address in (
+        "127.0.0.1",
+        "::1",
+        "10.10.0.2",
+        "172.19.0.4",
+        "192.168.1.1",
+        "169.254.2.3",
+        "fdfe:dcba:9876::4",
+        "fe80::3",
+        "2001:db8::4",
+        "203.0.113.8",
+    ):
+        assert any(ip_address(address) in network for network in bypass), address
+    for reserved in ("172.19.0.0/30", "fdfe:dcba:9876::/126"):
+        assert not any(network.overlaps(ip_network(reserved)) for network in bypass)
+    for public in ("1.1.1.1", "203.0.113.9", "2001:db8::5"):
+        assert not any(ip_address(public) in network for network in bypass)
+    assert inbound["dns_mode"] == "hijack"
     outbounds = {out["type"]: out for out in data["outbounds"]}
     assert len(data["outbounds"]) == 3 and outbounds.keys() == {
         "socks",

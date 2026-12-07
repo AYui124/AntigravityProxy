@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -21,6 +21,21 @@ _LOCAL_NETWORKS = (
     "fc00::/7",
     "fe80::/10",
 )
+
+
+def _management_bypass() -> list[str]:
+    bypass: list[str] = []
+    for cidr in _LOCAL_NETWORKS:
+        network = ip_network(cidr)
+        reserved = TUN_IPV4 if network.version == 4 else TUN_IPV6
+        # Native bypass routes must leave the TUN gateway and DNS endpoints captured.
+        if reserved.ip in network:
+            # The version selection above supplies the same family for address_exclude.
+            parts = network.address_exclude(reserved.network)  # type: ignore[arg-type]
+            bypass.extend(map(str, parts))
+        else:
+            bypass.append(cidr)
+    return bypass
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +98,8 @@ class SingBoxCompiler:
             "address": [str(TUN_IPV4), str(TUN_IPV6)],
             "auto_route": True,
             "strict_route": True,
-            "route_exclude_address": pins,
+            "dns_mode": "hijack",
+            "route_exclude_address": [*_management_bypass(), *pins],
         }
         if platform == "linux":
             tun["auto_redirect"] = True
