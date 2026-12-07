@@ -78,6 +78,8 @@ export function SetupPage() {
       </>}
       <Button type="submit" loading={busy}>{stage.kind === 'token' ? '验证令牌' : '完成初始化'}</Button>
     </CredentialFields>
-    <Anchor component={Link} to={authRoutes.login}>返回登录</Anchor>
+    {busy && stage.kind === 'enroll'
+      ? <Button variant="subtle" disabled>返回登录</Button>
+      : <Anchor component={Link} to={authRoutes.login}>返回登录</Anchor>}
   </AuthForm>;
 }

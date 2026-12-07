@@ -23,6 +23,11 @@ type Auth = {
 };
 const Context = createContext<Auth | null>(null);
 
+function protectedPath(pathname: string) {
+  const path = pathname.toLowerCase().replace(/\/+$/, '');
+  return navigation.flatMap(group => group.destinations).find(item => item.path === path)?.path;
+}
+
 export function useAuth() {
   const auth = useContext(Context);
   if (!auth) throw new Error('AuthProvider is required');
@@ -35,12 +40,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [expired, setExpired] = useState(false);
   const [returnPath, setReturnPath] = useState(adminHome);
   const [savedDraft, setSavedDraft] = useState<{ path: string; fields: SafeDraft } | null>(null);
-  const safeDraft = savedDraft?.path === returnPath ? savedDraft.fields : null;
+  const currentPath = protectedPath(useLocation().pathname);
+  const safeDraft = savedDraft && savedDraft.path === currentPath ? savedDraft.fields : null;
   const [attempt, setAttempt] = useState(0);
   const rememberPath = useCallback((pathname: string) => {
-    const path = pathname.toLowerCase().replace(/\/+$/, '');
-    const destination = navigation.flatMap(group => group.destinations).find(item => item.path === path);
-    setReturnPath(destination?.path ?? adminHome);
+    setReturnPath(protectedPath(pathname) ?? adminHome);
   }, []);
   const [api] = useState(() => new AdminApi(expired => {
     query.clear();
@@ -77,12 +81,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   function rememberDraft(draft: SafeDraft | null) {
+    if (!currentPath) return;
     if (!draft) return setSavedDraft(null);
     const safe: SafeDraft = { confirmationOpen: draft.confirmationOpen === true };
     if (typeof draft.retentionDays === 'number' && Number.isSafeInteger(draft.retentionDays) && draft.retentionDays > 0) {
       safe.retentionDays = draft.retentionDays;
     }
-    setSavedDraft({ path: returnPath, fields: safe });
+    setSavedDraft({ path: currentPath, fields: safe });
   }
 
   return (

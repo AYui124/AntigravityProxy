@@ -82,6 +82,10 @@ test('real backend enrollment, recovery download, login, reload, logout and lost
     await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
     const cookie = (await context.cookies()).find(entry => entry.name === '__Host-admin_session');
     expect(cookie?.httpOnly && cookie.secure && cookie.sameSite === 'Strict').toBe(true);
+    const otherTab = await context.newPage();
+    await otherTab.goto(origin + '/admin');
+    const otherLogout = otherTab.getByRole('button', { name: '退出登录' });
+    await expect(otherLogout).toBeVisible();
     await page.getByRole('button', { name: '退出登录' }).click();
     await expect(page).toHaveURL(origin + '/admin/login');
     await loginPassword();
@@ -89,7 +93,15 @@ test('real backend enrollment, recovery download, login, reload, logout and lost
     await page.getByLabel('恢复码', { exact: true }).fill(firstCode);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('heading', { name: '总览' })).toBeVisible();
-    await context.clearCookies();
+    // The cookie is shared, while the CSRF token in the other tab belongs
+    // to the previous session. Only the operator's second click may revoke it.
+    const rejected = otherTab.waitForResponse(response => response.url() === origin + '/admin/api/auth/logout');
+    await otherLogout.click();
+    expect((await rejected).status()).toBe(403);
+    await expect(otherTab.getByRole('alert')).toContainText('会话已更新');
+    await expect(otherTab).toHaveURL(origin + '/admin');
+    await otherLogout.click();
+    await expect(otherTab).toHaveURL(origin + '/admin/login');
     await page.getByRole('button', { name: '退出登录' }).click();
     await expect(page).toHaveURL(origin + '/admin/login');
     await expect(page.getByLabel('管理员密码')).toHaveValue('');

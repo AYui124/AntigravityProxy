@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router';
+import { useState } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { App } from '../app/App';
 import { LoginPage } from '../pages/LoginPage';
@@ -64,6 +65,83 @@ function mount(path: string) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+test('pending setup completion keeps the recovery-code recipient mounted', async () => {
+  server();
+  const respond = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const committed = await respond(url, init);
+    if (url.endsWith('/setup/complete')) await held;
+    return committed;
+  });
+  const user = mount('/admin/setup');
+  await user.type(await screen.findByLabelText('初始化令牌'), 'valid');
+  await user.click(screen.getByRole('button', { name: '验证令牌' }));
+  await user.type(await screen.findByLabelText('用户名'), credentials.username);
+  await user.type(screen.getByLabelText('管理员密码'), credentials.password);
+  await user.type(screen.getByLabelText('验证码'), '123456');
+  await user.click(screen.getByRole('button', { name: '完成初始化' }));
+  const exit = screen.queryByRole('button', { name: '返回登录' }) ?? screen.getByRole('link', { name: '返回登录' });
+  await user.click(exit);
+  release();
+  expect(await screen.findByText(recovery)).toBeVisible();
+  expect(exit).toBeDisabled();
+});
+
+test.each(['invalid_csrf', 'workspace_denied'])('logout rejection %s refreshes only a stale token, without replay', async code => {
+  let probes = 0;
+  let attempts = 0;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/auth/session')) {
+      probes++;
+      return Response.json({ csrf_token: probes === 1 ? 'old' : 'current' });
+    }
+    attempts++;
+    if (new Headers(init.headers).get('X-CSRF-Token') === 'current') return new Response(null, { status: 204 });
+    return Response.json({ error: { code, message: 'private-upstream-text', request_id: 'id' } }, { status: 403 });
+  });
+  const user = mount('/admin');
+  const logout = await screen.findByRole('button', { name: '退出登录' });
+  await user.click(logout);
+  const alert = await screen.findByRole('alert');
+  expect(probes).toBe(code === 'invalid_csrf' ? 2 : 1);
+  expect(attempts).toBe(1);
+  expect(alert).not.toHaveTextContent('private-upstream-text');
+  if (code === 'invalid_csrf') {
+    expect(alert).toHaveTextContent('会话已更新');
+    await user.click(logout);
+    expect(await screen.findByLabelText('管理员密码')).toBeVisible();
+    expect(probes).toBe(2);
+    expect(attempts).toBe(2);
+  }
+});
+
+test('a newly mounted destination reads only its own draft on its first render', async () => {
+  server(true);
+  function Form() {
+    const { safeDraft, rememberDraft } = useAuth();
+    const [initial] = useState(() => safeDraft?.retentionDays ?? 'empty');
+    return <>
+      <output aria-label="initial">{initial}</output>
+      <button onClick={() => rememberDraft({ confirmationOpen: true, retentionDays: 17 })}>暂存</button>
+      <Link to="/admin/keys">密钥</Link><Link to="/ADMIN/SETTINGS/?tab=retention">设置</Link>
+    </>;
+  }
+  render(<MantineProvider><MemoryRouter initialEntries={['/admin/settings']}><QueryClientProvider client={new QueryClient()}>
+    <AuthProvider><Routes><Route element={<RequireAdmin />}>
+      <Route path="/admin/settings" element={<Form key="settings" />} />
+      <Route path="/admin/keys" element={<Form key="keys" />} />
+    </Route></Routes></AuthProvider>
+  </QueryClientProvider></MemoryRouter></MantineProvider>);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: '暂存' }));
+  await user.click(screen.getByRole('link', { name: '密钥' }));
+  expect(screen.getByLabelText('initial')).toHaveTextContent('empty');
+  await user.click(screen.getByRole('link', { name: '设置' }));
+  expect(screen.getByLabelText('initial')).toHaveTextContent('17');
+});
 
 test('invalid or expired bootstrap credentials clear the token and show a fixed error outside the shell', async () => {
   server();
