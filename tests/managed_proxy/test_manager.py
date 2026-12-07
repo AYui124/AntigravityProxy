@@ -478,3 +478,243 @@ async def test_verified_generation_waits_for_success_audit_before_admitting_work
         resume.set()
         await enabling
         await rig.manager.close()
+
+
+@pytest.mark.parametrize("startup_failure", ["preflight", "missing_secret"])
+async def test_crashed_ready_routes_block_direct_on_restart(
+    database, tmp_path, startup_failure
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "required", True)
+
+    # Freeze the first manager on its fake clock. Boot against exactly the
+    # durable state left at ready, without running any shutdown callback.
+    restarted = Rig(database, tmp_path)
+    restarted.platform.faults["stop"] = "proxy_route_failed"
+    if startup_failure == "preflight":
+        restarted.keyring.value = "required"
+        restarted.platform.faults["privilege"] = "proxy_privilege_required"
+    try:
+        await restarted.manager.start()
+        failed = await restarted.manager.disable()
+        assert (failed.phase, failed.error_code) == ("error", "proxy_route_failed")
+        with pytest.raises(ProxyError):
+            async with restarted.manager.acquire("install"):
+                pytest.fail("unrestored routes admitted direct work")
+        del restarted.platform.faults["stop"]
+        assert (await restarted.manager.disable()).phase == "disabled"
+        assert not restarted.platform.processes
+    finally:
+        restarted.platform.faults.clear()
+        await restarted.manager.close()
+        await rig.manager.close()
+
+
+async def test_clear_after_boot_failure_reads_authoritative_candidate(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.settings.update(
+        {"enabled": True, "upstream_host": "saved.example", "upstream_port": 8111}
+    )
+    await rig.settings.set_password("old")
+    rig.manager.files.cleanup_stale()
+
+    def failed_cleanup():
+        raise ProxyError("proxy_helper_invalid")
+
+    monkeypatch.setattr(rig.manager.files, "cleanup_stale", failed_cleanup)
+    await rig.manager.start()
+    assert (await rig.manager.status()).phase == "suspended"
+    try:
+        cleared = await rig.manager.clear_password()
+        assert cleared.phase == "ready"
+        current = await rig.settings.get()
+        assert (
+            current.enabled
+            and current.upstream_host == "saved.example"
+            and current.upstream_port == 8111
+        )
+        assert not current.password_configured
+    finally:
+        await rig.manager.close()
+
+
+async def test_explicit_disable_reopens_with_inner_credential_intent(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "original", True)
+    original_set = rig.keyring.set_password
+
+    def fail_after_replacing(service, username, password):
+        original_set(service, username, password)
+        raise RuntimeError()
+
+    monkeypatch.setattr(rig.keyring, "set_password", fail_after_replacing)
+    with pytest.raises(ProxyError, match="proxy_secret_unavailable"):
+        await rig.settings.set_password("replacement")
+    assert (await rig.manager.disable()).phase == "disabled"
+    await rig.manager.close()
+    reopened = Rig(database, tmp_path)
+    reopened.keyring.value = rig.keyring.value
+    try:
+        await reopened.manager.start()
+        assert (await reopened.manager.status()).phase == "disabled"
+        async with reopened.manager.acquire("login") as lease:
+            assert lease.http_proxy_url is None
+        assert (await reopened.enable()).error_code == "proxy_secret_unavailable"
+        async with database() as db:
+            assert (
+                await db.get(SystemSetting, "managed_proxy.pending_password")
+                is not None
+            )
+        assert (
+            not reopened.platform.processes and reopened.keyring.value == "replacement"
+        )
+    finally:
+        await reopened.manager.close()
+
+
+async def test_revoked_inflight_launch_never_observes_direct_inputs(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable()
+    preparing, resume = asyncio.Event(), asyncio.Event()
+    inputs = []
+    killed = []
+    async with rig.manager.acquire("update") as lease:
+
+        async def launch():
+            preparing.set()
+            await resume.wait()
+            inputs.append((lease.environment.get("HTTPS_PROXY"), lease.http_proxy_url))
+            return "child"
+
+        async def terminate(child):
+            killed.append(child)
+
+        async def work():
+            async with lease.child(launch, terminate):
+                pytest.fail("returned a revoked child")
+
+        task = asyncio.create_task(work())
+        await preparing.wait()
+        rig.platform.processes[0].exit.set()
+        await rig.phase("degraded")
+        resume.set()
+        with pytest.raises(ProxyError, match="proxy_lost"):
+            await task
+        await rig.phase("suspended")
+        assert inputs == [("http://192.0.2.44:1080", "http://192.0.2.44:1080")]
+        assert killed == ["child"]
+    await rig.manager.close()
+
+
+async def test_monitor_requires_fresh_native_readiness_and_fixed_recovery_interval(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable(probe_interval_seconds=300)
+
+    async def lost_interface():
+        raise ProxyError("proxy_tun_failed")
+
+    monkeypatch.setattr(
+        rig.platform.processes[0], "check_ready", lost_interface, raising=False
+    )
+    await rig.clock.tick(300)
+    try:
+        failed = await rig.phase("suspended")
+        assert failed.error_code == "proxy_tun_failed" and not failed.checks.helper
+        async with asyncio.timeout(1):
+            await rig.clock.tick(30)
+        assert (await rig.phase("ready")).checks.helper
+    finally:
+        await rig.manager.close()
+
+
+async def test_suspension_recovery_uses_thirty_seconds_with_slow_healthy_interval(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    rig.platform.faults["route"] = "proxy_route_failed"
+    assert (await rig.enable(probe_interval_seconds=300)).phase == "suspended"
+    del rig.platform.faults["route"]
+    try:
+        async with asyncio.timeout(1):
+            await rig.clock.tick(30)
+        assert (await rig.phase("ready")).checks.route
+    finally:
+        await rig.manager.close()
+
+
+async def test_partial_native_launch_is_reaped_before_route_restore(
+    database, tmp_path, monkeypatch
+):
+    from .fakes import Helper
+
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    provisional = Helper(rig.platform.events)
+
+    async def partial(path, upstream_ips, claim=None):
+        if claim is not None:
+            claim(provisional)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rig.platform, "start", partial)
+    failed = await rig.enable(connect_timeout_seconds=1)
+    try:
+        assert failed.phase == "suspended" and provisional.exit.is_set()
+        assert rig.platform.events.index("terminated") < rig.platform.events.index(
+            "restored"
+        )
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("action", ["disable", "clear_password"])
+async def test_unreadable_desired_config_fences_credential_and_disable_actions(
+    database, tmp_path, monkeypatch, action
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.manager.apply(config(), "preserved", True)
+
+    async def unreadable():
+        raise ProxyError("proxy_configuration_error")
+
+    monkeypatch.setattr(rig.settings, "get_nonsecret", unreadable)
+    try:
+        async with rig.manager.acquire("usage") as lease:
+            failed = await getattr(rig.manager, action)()
+            assert failed.phase == "suspended" and lease.revoked
+            assert (
+                rig.keyring.value == "preserved" and (await rig.settings.get()).enabled
+            )
+        event = "disable" if action == "disable" else "password_cleared"
+        assert (event, "failure", "proxy_configuration_error") in await audits(database)
+    finally:
+        await rig.manager.close()
+
+
+async def test_unresponsive_native_readiness_has_bounded_failure(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable(probe_timeout_seconds=1)
+    monkeypatch.setattr(rig.platform.processes[0], "check_ready", asyncio.Event().wait)
+    try:
+        await rig.clock.tick()
+        async with asyncio.timeout(3):
+            failed = await rig.phase("suspended")
+        assert failed.error_code == "proxy_tun_failed" and not failed.checks.helper
+        assert rig.clock.waits[2].empty()
+    finally:
+        await rig.manager.close()

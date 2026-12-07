@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from ipaddress import ip_address
 
 import httpx
@@ -86,7 +87,7 @@ async def test_transparent_https_pins_socket_preserves_host_sni_ignores_ambient(
 
 
 async def test_real_socks_upstream_auth_failure_has_fixed_code_and_no_route_change(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, caplog
 ):
     from antigravity_proxy.managed_proxy.probes import TunnelProbes
 
@@ -94,6 +95,9 @@ async def test_real_socks_upstream_auth_failure_has_fixed_code_and_no_route_chan
 
     async def socks(reader, writer):
         try:
+            logging.getLogger("httpcore.socks").debug(
+                "unrelated trace from concurrent server task"
+            )
             version, count = await reader.readexactly(2)
             frame.append((version, await reader.readexactly(count)))
             writer.write(b"\x05\x02")
@@ -111,6 +115,7 @@ async def test_real_socks_upstream_auth_failure_has_fixed_code_and_no_route_chan
     monkeypatch.setenv("ALL_PROXY", "http://ambient.invalid:1")
     rig = Rig(database, tmp_path)
     server = await asyncio.start_server(socks, "127.0.0.1", 0)
+    caplog.set_level("DEBUG", logger="httpcore")
     async with server:
         result = await TunnelProbes().upstream(
             config(
@@ -124,6 +129,8 @@ async def test_real_socks_upstream_auth_failure_has_fixed_code_and_no_route_chan
     assert frame[1] == (1, b"u@", b"private:/")
     assert result.error_code == "proxy_upstream_unreachable" and not result.upstream
     assert "private" not in repr(result) and not rig.platform.events
+    assert "private:/" not in caplog.text and "127.0.0.1" not in caplog.text
+    assert "unrelated trace from concurrent server task" in caplog.text
 
 
 async def test_overlapping_bootstrap_answer_is_rejected_before_launch(
@@ -178,3 +185,26 @@ async def test_public_candidate_cannot_supply_internal_credential_reference(
         await rig.manager.apply(candidate, "override", True)
     assert not rig.platform.events and not (await rig.settings.get()).enabled
     await rig.manager.close()
+
+
+@pytest.mark.parametrize("answer", ["192.0.2.44", "::ffff:192.0.2.44"])
+async def test_probe_target_cannot_alias_a_direct_upstream_pin(
+    database, tmp_path, monkeypatch, answer
+):
+    rig = Rig(database, tmp_path)
+
+    async def overlapping(hostname):
+        return (ip_address(answer),)
+
+    monkeypatch.setattr(rig.platform, "dns_probe", overlapping)
+    await rig.manager.start()
+    try:
+        result = await rig.enable()
+        assert (result.phase, result.error_code) == ("suspended", "proxy_route_failed")
+        assert result.checks.dns and not result.checks.route and not result.checks.https
+        assert not any(
+            isinstance(e, tuple) and e[0] in {"route", "https"}
+            for e in rig.platform.events
+        )
+    finally:
+        await rig.manager.close()

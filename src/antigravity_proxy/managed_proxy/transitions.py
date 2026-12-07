@@ -15,6 +15,7 @@ from antigravity_proxy.managed_proxy.types import (
 )
 
 _KEY = "managed_proxy.transition"
+_ROUTES = "managed_proxy.route_ownership"
 PasswordIntent = Literal["unchanged", "set", "clear"]
 
 
@@ -39,6 +40,20 @@ class Transition(BaseModel):
 class ConfigTransitions:
     def __init__(self, settings: ManagedProxySettingsService):
         self.settings = settings
+
+    async def routes_owned(self) -> bool:
+        async with self.settings.factory() as db:
+            return await db.get(SystemSetting, _ROUTES) is not None
+
+    async def set_routes_owned(self, owned: bool) -> None:
+        # The obligation survives even after a successful enable has removed
+        # its config transition. Presence alone means restore before admission.
+        async with self.settings.writer() as db:
+            row = await db.get(SystemSetting, _ROUTES)
+            if row is None and owned:
+                db.add(SystemSetting(key=_ROUTES, value={"owned": True}))
+            elif row is not None and not owned:
+                await db.delete(row)
 
     @staticmethod
     def _parse(row: SystemSetting) -> Transition:

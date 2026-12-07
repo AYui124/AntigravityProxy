@@ -59,6 +59,12 @@ class ManagedProxySettingsService(ResourceService):
             db.add(row)
         return row
 
+    async def get_nonsecret(self) -> ManagedProxyConfig:
+        """Read desired settings without reconciling or accessing the native keyring."""
+        async with self.factory() as db:
+            row = await db.get(SystemSetting, _CONFIG_KEY)
+            return _validate(row.value) if row is not None else ManagedProxyConfig()
+
     async def get(self) -> ManagedProxyConfig:
         async with self.factory() as db:
             rows = (

@@ -32,6 +32,10 @@ class Helper:
     async def wait_ready(self):
         await self.ready.wait()
 
+    async def check_ready(self):
+        if not self.ready.is_set() or self.exit.is_set():
+            raise ProxyError("proxy_tun_failed")
+
     async def wait(self):
         await self.exit.wait()
         return 1
@@ -65,11 +69,11 @@ class Platform:
         self.check("privilege")
         return "1.14.8"
 
-    async def start(self, path, upstream_ips):
+    async def start(self, path, upstream_ips, claim):
         assert path.exists() and upstream_ips == (ip_address("192.0.2.44"),)
         process = Helper(self.events)
         self.processes.append(process)
-        return process
+        claim(process)
 
     async def dns_probe(self, hostname):
         self.events.append(("dns", hostname))

@@ -8,7 +8,11 @@ from typing import Any, Literal, Protocol, get_args
 
 from pydantic import ValidationError
 
-from antigravity_proxy.managed_proxy.platforms.base import TunnelPlatform, TunnelProcess
+from antigravity_proxy.managed_proxy.platforms.base import (
+    IPAddress,
+    TunnelPlatform,
+    TunnelProcess,
+)
 from antigravity_proxy.managed_proxy.probes import (
     ProbeFailure,
     ProbeSummary,
@@ -99,8 +103,6 @@ class AgyExecutionLease:
 
     def _revoke(self, code: ProxyErrorCode) -> None:
         self._code = self._code or code
-        self.environment.clear()
-        self.http_proxy_url = None
 
     async def _release_child(self, key: object) -> None:
         async with self._lock:
@@ -184,7 +186,8 @@ class ManagedTunnelManager:
         self._drain_code: ProxyErrorCode = "proxy_lost"
         self._process: TunnelProcess | None = None
         self._exit: asyncio.Task[int] | None = None
-        self._routes_owned = False
+        self._routes_owned: bool | None = None
+        self._upstream_ips: tuple[IPAddress, ...] = ()
         self._timer: asyncio.Task[None] | None = None
         self._exit_handler: asyncio.Task[None] | None = None
         self._retrying: asyncio.Task[ManagedProxySnapshot] | None = None
@@ -255,9 +258,13 @@ class ManagedTunnelManager:
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             self._process = None
+        if self._routes_owned is None:
+            self._routes_owned = await self._transitions.routes_owned()
         if self._routes_owned:
             await self.platform.stop()
+            await self._transitions.set_routes_owned(False)
             self._routes_owned = False
+        self._upstream_ips = ()
 
     def _cancel_timer(self) -> None:
         timer, self._timer = self._timer, None
@@ -270,7 +277,12 @@ class ManagedTunnelManager:
             self._timer = asyncio.create_task(self._monitor())
 
     async def _monitor(self) -> None:
-        await self._sleep(self._config.probe_interval_seconds)
+        interval = (
+            30
+            if self._snapshot.phase == "suspended"
+            else self._config.probe_interval_seconds
+        )
+        await self._sleep(interval)
         async with self._lock:
             if self._timer is not asyncio.current_task():
                 return
@@ -305,6 +317,13 @@ class ManagedTunnelManager:
             self._fence("degraded", "proxy_lost")
             self._exit_handler = asyncio.create_task(self._helper_lost(task))
 
+    def _claim_process(self, process: TunnelProcess) -> None:
+        if self._process is not None:
+            raise ProxyError("proxy_tun_failed")
+        self._process = process
+        self._exit = asyncio.create_task(process.wait())
+        self._exit.add_done_callback(self._on_exit)
+
     async def _helper_lost(self, task: asyncio.Task[int]) -> None:
         async with self._lock:
             if self._exit is task:
@@ -326,13 +345,18 @@ class ManagedTunnelManager:
             await asyncio.gather(work, return_exceptions=True)
 
     async def _verify(self, config: ManagedProxyConfig) -> ProbeSummary:
+        assert self._process is not None
         try:
-            return await self.probes.verify(self.platform, config)
+            return await self.probes.verify(
+                self.platform, config, self._process, self._upstream_ips
+            )
         except ProbeFailure as exc:
             if not exc.timed_out:
                 raise
         await self._sleep(2)
-        return await self.probes.verify(self.platform, config)
+        return await self.probes.verify(
+            self.platform, config, self._process, self._upstream_ips
+        )
 
     async def _secret(self, config: ManagedProxyConfig) -> str | None:
         if config.password_secret_ref is None:
@@ -409,11 +433,13 @@ class ManagedTunnelManager:
             )
             stage = "proxy_tun_failed"
             async with self.files.write_config(document) as path:
+                await self._transitions.set_routes_owned(True)
                 self._routes_owned = True
+                self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
-                    self._process = await self.platform.start(path, addresses)
-                    self._exit = asyncio.create_task(self._process.wait())
-                    self._exit.add_done_callback(self._on_exit)
+                    await self.platform.start(path, addresses, self._claim_process)
+                    if self._process is None or self._exit is None:
+                        raise ProxyError("proxy_tun_failed")
                     await self._alive(self._process.wait_ready())
             self._snapshot = replace(self._snapshot, phase="verifying")
             checks = await self._alive(self._verify(config))
@@ -463,16 +489,18 @@ class ManagedTunnelManager:
                 return
             self._started = True
             try:
+                pending = await self._transitions.pending()
+                if pending is not None and pending.restore_required:
+                    self._routes_owned = True
+                if not await self._restore_routes():
+                    await self._record("auto_restore", self._snapshot.error_code)
+                    return
                 if self.files.directory.exists():
                     self.files.cleanup_stale()
-                pending = await self._transitions.pending()
                 if pending is not None:
-                    # An interrupted switch may have left routes behind. Require
-                    # the platform's verified restoration before accepting work.
-                    self._routes_owned = pending.restore_required
                     await self._activate("auto_restore")
                     return
-                self._config = await self.settings.get()
+                self._config = await self.settings.get_nonsecret()
             except Exception as exc:
                 await self._fail(exc, "proxy_configuration_error")
                 await self._record("auto_restore", self._snapshot.error_code)
@@ -572,7 +600,7 @@ class ManagedTunnelManager:
             intent = await self._transitions.stage(
                 candidate,
                 mutation,
-                restore_required=self._routes_owned,
+                restore_required=self._routes_owned is not False,
                 abandon=abandon,
             )
             self._cancel_timer()
@@ -583,10 +611,7 @@ class ManagedTunnelManager:
             await self._transitions.write_credential(intent, password)
             self._config = await self._transitions.commit(intent)
         except Exception as exc:
-            await self._fail(exc, "proxy_configuration_error")
-            await self._record(action, self._snapshot.error_code)
-            self._arm_timer()
-            return self._snapshot
+            return await self._change_failed(action, exc)
         if candidate.enabled:
             await self._activate(action)
         else:
@@ -597,18 +622,29 @@ class ManagedTunnelManager:
             await self._record(action, None)
         return self._snapshot
 
+    async def _change_failed(
+        self, action: ProxyAuditAction, exc: Exception
+    ) -> ManagedProxySnapshot:
+        await self._fail(exc, "proxy_configuration_error")
+        await self._record(action, self._snapshot.error_code)
+        self._arm_timer()
+        return self._snapshot
+
     async def clear_password(self) -> ManagedProxySnapshot:
         return await _finish(self._clear_password())
 
     async def _clear_password(self) -> ManagedProxySnapshot:
         async with self._lock:
             self._require_started()
-            pending = await self._transitions.pending()
-            candidate = (
-                ManagedProxyConfig.model_validate(pending.candidate)
-                if pending
-                else self._config
-            )
+            try:
+                pending = await self._transitions.pending()
+                candidate = (
+                    ManagedProxyConfig.model_validate(pending.candidate)
+                    if pending
+                    else await self.settings.get_nonsecret()
+                )
+            except Exception as exc:
+                return await self._change_failed("password_cleared", exc)
             return await self._change(candidate, "clear", None)
 
     def _require_started(self) -> None:
@@ -623,12 +659,17 @@ class ManagedTunnelManager:
     async def _disable(self) -> ManagedProxySnapshot:
         async with self._lock:
             self._require_started()
-            if (
-                self._snapshot.phase == "disabled"
-                and await self._transitions.pending() is None
-            ):
-                return self._snapshot
-            candidate = self._config.model_copy(update={"enabled": False})
+            try:
+                if (
+                    self._snapshot.phase == "disabled"
+                    and await self._transitions.pending() is None
+                ):
+                    return self._snapshot
+                candidate = (await self.settings.get_nonsecret()).model_copy(
+                    update={"enabled": False}
+                )
+            except Exception as exc:
+                return await self._change_failed("disable", exc)
             return await self._change(candidate, "unchanged", None, abandon=True)
 
     async def retry(self) -> ManagedProxySnapshot:
