@@ -66,7 +66,10 @@ def check_privileges(
             len(ids) != 4
             or uid != ids[1]
             or 0 in ids
-            or any(int(fields[name], 16) for name in ("CapEff", "CapPrm", "CapAmb"))
+            or any(
+                int(fields[name], 16) & _NET_ADMIN
+                for name in ("CapEff", "CapPrm", "CapAmb")
+            )
         ):
             raise ProxyError("proxy_privilege_required")
         if bounded and int(fields["NoNewPrivs"]) == 0 and len(caps) in (20, 24):
@@ -614,6 +617,11 @@ class LinuxTunnelPlatform:
             previous = self._journal.read()
             if previous is None:
                 raise ProxyError("proxy_route_failed")
+            if not previous.active and process is None:
+                # The active checkpoint is durable before spawn. This clean
+                # record proves creation never ran or cleanup already finished.
+                # Any later routing changes belong to the namespace owner.
+                return
             namespace = self._kernel.namespace()
             if namespace == previous.namespace:
                 if previous.active and (process is None or not process.clean):

@@ -564,6 +564,23 @@ async def test_launch_time_collision_rejects_helper(tmp_path, collision):
     with pytest.raises(ProxyError):
         await rig.adapter.start(rig.path, (PIN,), rig.claimed.append)
     assert not rig.children
+    # A service restart can occur before SQLite releases its route obligation.
+    await rig.new().stop()
+    await rig.adapter.stop()
+
+
+@pytest.mark.parametrize("effective,ambient", [(0, 0), (1024, 0), (1024, 1024)])
+async def test_unrelated_capability_allows_verified_helper(effective, ambient):
+    import stat
+    import struct
+
+    # CAP_NET_BIND_SERVICE in the supervisor and CAP_NET_ADMIN on the helper.
+    status = (
+        "Uid:1000 1000 1000 1000\nCapBnd:1400\nCapPrm:400\nCapInh:400\n"
+        f"CapEff:{effective:x}\nCapAmb:{ambient:x}\nNoNewPrivs:0\n"
+    )
+    file_caps = struct.pack("<5I", 0x02000001, 4096, 0, 0, 0)
+    linux.check_privileges(stat.S_IFCHR, (10, 200), status, file_caps, 1000)
 
 
 async def test_launch_time_route_digest_is_cleanup_reference(tmp_path):

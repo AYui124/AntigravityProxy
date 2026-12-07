@@ -310,7 +310,7 @@ def _client(directory, helper, port):
         ipr.link("set", index=peer, state="up")
         ipr.route("add", dst="default", gateway="198.18.0.1")
     # The privileged launcher prepares the namespace. Exercise the production
-    # adapter as the installed helper's owner with empty process capabilities.
+    # adapter as the installed helper's owner without CAP_NET_ADMIN.
     info = helper.stat()
     uid, gid = info.st_uid, info.st_gid
     assert uid and gid
@@ -329,7 +329,9 @@ def _client(directory, helper, port):
             for line in Path("/proc/self/status").read_text().splitlines()
             if ":" in line
         )
-        assert all(int(fields[k], 16) == 0 for k in ("CapEff", "CapPrm", "CapAmb"))
+        assert all(
+            int(fields[k], 16) & (1 << 12) == 0 for k in ("CapEff", "CapPrm", "CapAmb")
+        )
         asyncio.run(_exercise(client_dir, helper, port))
 
 

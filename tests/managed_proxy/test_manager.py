@@ -20,6 +20,63 @@ async def audits(database):
         return [(row.action, row.outcome, row.error_code) for row in rows]
 
 
+async def test_linux_conflict_before_creation_allows_explicit_disable(
+    database, tmp_path
+):
+    from ipaddress import ip_address
+    from types import SimpleNamespace
+
+    from antigravity_proxy.managed_proxy.platforms.linux import LinuxTunnelPlatform
+    from antigravity_proxy.managed_proxy.probes import TunnelProbes
+    from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
+
+    rig = Rig(database, tmp_path)
+    collision = False
+
+    async def bootstrap(host, port):
+        nonlocal collision
+        collision = True  # external rule appears between preflight and launch
+        return (ip_address("192.0.2.44"),)
+
+    def fingerprint(*, require_unused=False):
+        if collision and require_unused:
+            raise ProxyError("proxy_route_failed")
+        return ("2" if collision else "1") * 64
+
+    async def spawn(helper, config):
+        pytest.fail("helper spawned despite the reserved-rule conflict")
+
+    kernel = SimpleNamespace(
+        verify=lambda path: "1.14.8",
+        namespace=lambda: "00000000-0000-0000-0000-000000000001:1:2",
+        tunnel=lambda: None,
+        route=lambda address: 2,
+        fingerprint=fingerprint,
+    )
+    rig.manager.platform = LinuxTunnelPlatform(
+        tmp_path / "helper", tmp_path / "native", kernel=kernel, spawn=spawn
+    )
+    rig.manager.probes = TunnelProbes(resolve=bootstrap, request=rig.network.request)
+    await rig.manager.start()
+    try:
+        refused = await rig.enable()
+        with pytest.raises(ProxyError):
+            async with rig.manager.acquire("install"):
+                pytest.fail("rejected enable admitted direct work")
+        disabled = await rig.manager.disable()
+        assert (disabled.phase, disabled.error_code) == ("disabled", None)
+        assert (refused.phase, refused.error_code) == (
+            "suspended",
+            "proxy_route_failed",
+        )
+        assert not await ConfigTransitions(rig.settings).routes_owned()
+        assert not (await rig.settings.get()).enabled
+        async with rig.manager.acquire("install") as direct:
+            assert direct.http_proxy_url is None
+    finally:
+        await rig.manager.close()
+
+
 async def test_restoration_transitions_audit_and_idempotent_operations(
     database, tmp_path
 ):
