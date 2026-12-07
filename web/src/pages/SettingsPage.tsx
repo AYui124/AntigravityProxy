@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 import { ApiError, errorMessage } from '../api/client';
 import { useAuth } from '../auth/AuthProvider';
+import { ManagedProxyPanel } from '../features/managedProxy/ManagedProxyPanel';
 
 type Numbers = 'global_concurrency' | 'queue_timeout_seconds' | 'probe_interval_seconds' | 'retention_days';
 type Settings = Record<Numbers, number> & { trusted_proxies: string[]; log_level: string };
@@ -98,5 +99,6 @@ export function SettingsPage() {
       ? <Alert color="red"><Stack align="flex-start"><Text>读取设置失败。</Text>
         <Button variant="light" onClick={() => void settings.refetch()}>重新加载</Button></Stack></Alert>
       : <Text role="status">正在读取设置…</Text>}
+    <ManagedProxyPanel settingsLoaded={!settings.isLoading} />
   </Stack>;
 }

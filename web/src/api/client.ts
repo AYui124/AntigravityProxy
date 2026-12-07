@@ -1,5 +1,5 @@
 export class ApiError extends Error {
-  constructor(readonly status: number, reason?: 'session_changed') {
+  constructor(readonly status: number, reason?: 'session_changed', readonly code?: string) {
     super(reason === 'session_changed' ? '会话已更新，请重试此操作。'
       : status === 429 ? '尝试次数过多，请稍后再试。' : '请求未完成，请重试。');
   }
@@ -8,7 +8,7 @@ export class ApiError extends Error {
 const publicAuth = new Set(['/setup/totp', '/setup/complete', '/auth/login', '/auth/totp', '/auth/recovery']);
 
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-type Options = { method?: Method; body?: unknown; signal?: AbortSignal };
+type Options = { method?: Method; body?: unknown; signal?: AbortSignal; errorCodes?: readonly string[] };
 
 /** Shared transport for queries, mutations and uncached authentication exchanges. */
 export class AdminApi {
@@ -57,7 +57,7 @@ export class AdminApi {
     return socket;
   }
 
-  async request<T>(path: string, { method = 'GET', body, signal }: Options = {}): Promise<T> {
+  async request<T>(path: string, { method = 'GET', body, signal, errorCodes }: Options = {}): Promise<T> {
     const generation = this.generation;
     const headers = new Headers();
     if (body !== undefined) headers.set('Content-Type', 'application/json');
@@ -86,6 +86,13 @@ export class AdminApi {
           await this.refreshCsrf();
           throw new ApiError(403, 'session_changed');
         }
+      }
+      // Only caller-allowlisted domain codes can enter component or query state.
+      if (errorCodes && response.status !== 403 && response.status !== 401) {
+        const detail = await response.json().catch(() => null);
+        if (signal?.aborted || generation !== this.generation) throw new ApiError(0);
+        const code = errorCodes.find(allowed => allowed === detail?.error?.code);
+        throw new ApiError(response.status, undefined, code);
       }
       throw new ApiError(response.status);
     }

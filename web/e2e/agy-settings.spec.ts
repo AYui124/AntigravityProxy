@@ -1,25 +1,11 @@
 import { expect, test } from '@playwright/test';
-import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
-import { createInterface } from 'node:readline';
+import { withAdminServer } from './admin-server';
 
 test.use({ ignoreHTTPSErrors: true });
 
 test('confirmed lifecycle, one-time account login and settings over real HTTPS and WSS', async ({ context, page }, testInfo) => {
   test.setTimeout(90_000);
-  const venv = path.resolve('..', '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-  const server = spawn(existsSync(venv) ? venv : 'python', ['e2e/auth_server.py', '--agy-fixture'], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
-  const exit = once(server, 'exit');
-  const lines = createInterface({ input: server.stdout });
-  const token = randomBytes(24).toString('hex');
-  server.stdin.write(token + '\n');
-  try {
-    const [port] = await Promise.race([once(lines, 'line'), exit.then(() => { throw new Error('Fixture stopped'); })]);
-    const url = 'https://127.0.0.1:' + Number(port);
-    await context.addCookies([{ name: '__Host-admin_session', value: token, url, secure: true, httpOnly: true, sameSite: 'Strict' }]);
+  await withAdminServer(context, 'agy', async url => {
     await page.goto(url + '/admin/agy');
     await page.getByRole('button', { name: '安装 agy' }).click();
     await page.getByRole('button', { name: '确认安装', exact: true }).click();
@@ -103,9 +89,5 @@ test('confirmed lifecycle, one-time account login and settings over real HTTPS a
     await expect(page.getByLabel('一次性授权码')).toHaveCount(0);
     await expect(page.getByRole('link', { name: '前往 Google 授权' })).toHaveCount(0);
     expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, history.state, location.href]))).not.toContain('discard-on-revocation');
-  } finally {
-    lines.close();
-    server.stdin.end();
-    await exit;
-  }
+  });
 });

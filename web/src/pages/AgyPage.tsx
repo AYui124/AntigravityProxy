@@ -6,6 +6,7 @@ import { errorMessage } from '../api/client';
 import { useAuth } from '../auth/AuthProvider';
 import { InstallProgress } from '../features/agy/InstallProgress';
 import { LoginTerminal } from '../features/agy/LoginTerminal';
+import { ManagedProxyStatus } from '../features/managedProxy/ManagedProxyStatus';
 
 type Installation = { state: 'ready' | 'missing'; path: string | null; version: string | null; acp: boolean };
 type Window = { remaining: number | null; limit: number | null; reset_at: string | null };
@@ -86,6 +87,7 @@ export function AgyPage() {
   const installed = result?.state === 'ready';
   return <Stack gap="lg">
     <Title order={1}>agy 管理</Title>
+    <ManagedProxyStatus />
     <Card withBorder padding="lg"><Stack>
       <Group justify="space-between">
         <Group gap="sm"><Title order={2} size="h3">命令行工具</Title>

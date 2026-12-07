@@ -3,7 +3,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router';
 import { AdminApi, ApiError } from '../api/client';
-import { adminHome, authRoutes, navigation } from '../layout/navigation';
+import { adminHome, authRoutes, navigation, settingsPath } from '../layout/navigation';
+import { safeProxyDraft, type ProxyDraft } from '../features/managedProxy/draft';
 
 type Session = 'checking' | 'guest' | 'authenticated' | 'unavailable';
 
@@ -18,6 +19,8 @@ type Auth = {
   rememberPath: (path: string) => void;
   safeDraft: SafeDraft | null;
   rememberDraft: (draft: SafeDraft | null) => void;
+  proxyDraft: ProxyDraft;
+  rememberProxyDraft: (draft: ProxyDraft) => void;
   accept: (csrf: string) => void;
   logout: () => Promise<void>;
 };
@@ -40,6 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [expired, setExpired] = useState(false);
   const [returnPath, setReturnPath] = useState(adminHome);
   const [savedDraft, setSavedDraft] = useState<{ path: string; fields: SafeDraft } | null>(null);
+  const [savedProxy, setSavedProxy] = useState<ProxyDraft>({});
   const currentPath = protectedPath(useLocation().pathname);
   const safeDraft = savedDraft && savedDraft.path === currentPath ? savedDraft.fields : null;
   const [attempt, setAttempt] = useState(0);
@@ -76,6 +80,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     query.clear();
     rememberPath(adminHome);
     setSavedDraft(null);
+    setSavedProxy({});
     setExpired(false);
     setStatus('guest');
   }
@@ -91,7 +96,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <Context.Provider value={{ api, status, expired, accept, logout, returnPath, rememberPath, safeDraft, rememberDraft }}>
+    <Context.Provider value={{ api, status, expired, accept, logout, returnPath, rememberPath, safeDraft, rememberDraft,
+      proxyDraft: currentPath === settingsPath ? savedProxy : {},
+      rememberProxyDraft: draft => { if (currentPath === settingsPath) setSavedProxy(safeProxyDraft(draft)); } }}>
       {status === 'unavailable' ? (
         <Center mih="100dvh"><Stack>
           <Text role="alert">无法验证会话，请检查连接。</Text>

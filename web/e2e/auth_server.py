@@ -28,10 +28,16 @@ def serve():
         socket.socket() as sock,
         patch.object(AgyLocator, "_system_candidates", lambda self: iter(())),
     ):
+        factories = {}
+        if "--proxy-fixture" in sys.argv:
+            from proxy_fixture import proxy_factories
+
+            factories = proxy_factories()
         app = create_app(
             Settings(data_dir=Path(directory)),
             token_generator=lambda: token,
             output_sink=lambda _: None,
+            **factories,
         )
         ssl_options = {}
         if "--agy-fixture" in sys.argv:
@@ -48,7 +54,15 @@ def serve():
 
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(
-            uvicorn.Config(app, access_log=False, log_level="error", **ssl_options)
+            uvicorn.Config(
+                app,
+                access_log=False,
+                log_level="error",
+                # Windows asyncio can retain an idle TLS transport after every
+                # HTTP/WS handler exits. Still run the application lifespan teardown.
+                timeout_graceful_shutdown=5,
+                **ssl_options,
+            )
         )
 
         def supervise():
