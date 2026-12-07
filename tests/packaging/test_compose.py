@@ -141,9 +141,8 @@ def test_health_requires_loopback_http_success_and_unlocked_collection(
         thread.join(timeout=5)
 
 
-def test_admin_spa_history_and_asset_mount_preserve_api_and_file_boundaries(
-    monkeypatch, tmp_path
-):
+@pytest.fixture
+def docker_admin_client(monkeypatch, tmp_path, capsys):
     asgi = load_module("asgi")
     dist = tmp_path / "dist"
     assets = dist / "assets"
@@ -159,20 +158,42 @@ def test_admin_spa_history_and_asset_mount_preserve_api_and_file_boundaries(
     monkeypatch.setenv("ANTIGRAVITY_PROXY_DATA_DIR", str(tmp_path / "data"))
 
     with TestClient(asgi.create_app()) as client:
-        for path in ("/admin", "/admin/settings", "/admin/deep/link"):
-            assert client.get(path).text == "<html>Admin SPA</html>"
-        assert client.get("/assets/app.js").text == "export {};"
-        assert client.get("/health/live").json() == {"status": "ok"}
-        assert client.get("/admin/api/auth/session").status_code == 401
-        for path in (
-            "/admin/api",
-            "/admin/api/unknown",
-            "/admin/%61pi/unknown",
-            "/assets/escape.txt",
-            "/assets/%2e%2e/%2e%2e/outside.txt",
-            "/outside.txt",
-        ):
-            assert client.get(path).status_code == 404
+        capsys.readouterr()  # Keep the ephemeral test setup token out of failures.
+        yield client
+
+
+def test_admin_spa_history_and_asset_mount_preserve_api_and_file_boundaries(
+    docker_admin_client,
+):
+    for path in ("/admin", "/admin/settings", "/admin/deep/link", "/admin/api-status"):
+        assert docker_admin_client.get(path).text == "<html>Admin SPA</html>"
+    assert docker_admin_client.get("/assets/app.js").text == "export {};"
+    assert docker_admin_client.get("/health/live").json() == {"status": "ok"}
+    assert docker_admin_client.get("/admin/api/auth/session").status_code == 401
+    for path in (
+        "/admin/api",
+        "/admin/api/",
+        "/admin/api/unknown",
+        "/admin/%61pi/unknown",
+        "/assets/escape.txt",
+        "/assets/%2e%2e/%2e%2e/outside.txt",
+        "/outside.txt",
+    ):
+        assert docker_admin_client.get(path).status_code == 404
+
+
+def test_admin_api_keeps_trailing_slash_redirect(docker_admin_client):
+    response = docker_admin_client.get(
+        "/admin/api/auth/session/", follow_redirects=False
+    )
+    assert response.status_code == 307
+    assert response.headers["location"] == "http://testserver/admin/api/auth/session"
+
+
+def test_admin_api_keeps_method_not_allowed_response(docker_admin_client):
+    response = docker_admin_client.get("/admin/api/auth/login")
+    assert response.status_code == 405
+    assert response.headers["allow"] == "POST"
 
 
 def test_shell_entrypoint_parses():
