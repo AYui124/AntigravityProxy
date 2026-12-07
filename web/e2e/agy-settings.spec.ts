@@ -63,19 +63,32 @@ test('confirmed lifecycle, one-time account login and settings over real HTTPS a
       await page.screenshot({ path: testInfo.outputPath('settings-' + width + '.png'), fullPage: true });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     }
-    await page.getByLabel('可信反向代理 CIDR').fill('10.0.0.0/255.0.0.0');
+    const proxies = page.getByLabel('可信反向代理 CIDR');
+    const original = '10.0.0.0/255.0.0.0\nfe80::1%eth0/128';
+    const edited = '10.0.0.0/255.0.0.0\nfe80::1%eth1/128';
+    await proxies.fill(original);
     await page.getByLabel('数据保留天数').fill('41');
     await page.getByRole('button', { name: '保存设置' }).click();
     await expect(page.getByText(/设置已保存/)).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('数据保留天数')).toHaveValue('41');
-    await expect(page.getByLabel('可信反向代理 CIDR')).toHaveValue('10.0.0.0/255.0.0.0');
+    await expect(proxies).toHaveValue(original);
+    await proxies.fill(edited);
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await expect(page.getByText(/设置已保存/)).toBeVisible();
+    await page.reload();
+    await expect(proxies).toHaveValue(edited);
+    await proxies.fill('invalid-network');
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await expect(page.getByText('设置无效，请核对数值和 CIDR 网络边界。')).toBeVisible();
+    await page.reload();
+    await expect(proxies).toHaveValue(edited);
     await page.getByLabel('日志级别').selectOption('WARNING');
     await page.getByRole('button', { name: '保存设置' }).click();
     await expect(page.getByText(/设置已保存/)).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('日志级别')).toHaveValue('WARNING');
-    await expect(page.getByLabel('可信反向代理 CIDR')).toHaveValue('10.0.0.0/255.0.0.0');
+    await expect(proxies).toHaveValue(edited);
     expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, history.state, location.href]))).not.toContain('fixture-authorization');
 
     await page.goto(url + '/admin/agy');

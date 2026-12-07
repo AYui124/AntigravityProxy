@@ -68,10 +68,7 @@ test('settings retain only a valid retention draft on expiry and reject nonposit
   fireEvent.change(retention, { target: { value: '0' } });
   await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
   expect(patches).toBe(0);
-  fireEvent.change(screen.getByLabelText('可信反向代理 CIDR'), { target: { value: 'bad' } });
   fireEvent.change(retention, { target: { value: '42' } });
-  await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
-  expect(patches).toBe(0);
   fireEvent.change(screen.getByLabelText('可信反向代理 CIDR'), { target: { value: '127.0.0.0/8' } });
   await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
   await waitFor(() => expect(patches).toBe(1));
@@ -96,7 +93,7 @@ test('an HTTP page cannot start a plaintext admin socket', () => {
   expect(construct).not.toHaveBeenCalled();
 });
 
-test('edits to log level preserve stored dotted masks and edited masks reach backend validation', async () => {
+test('edited scoped IPv6 and dotted masks reach backend validation while unrelated patches preserve them', async () => {
   const patches: unknown[] = [];
   let stored = { ...defaults, trusted_proxies: ['10.0.0.0/255.0.0.0', 'fe80::1%eth0/128'] };
   mount('/admin/settings', (_url, init) => {
@@ -112,7 +109,26 @@ test('edits to log level preserve stored dotted masks and edited masks reach bac
   expect(patches).toEqual([{ log_level: 'WARNING' }]);
   const proxies = screen.getByLabelText('可信反向代理 CIDR');
   expect(proxies).toHaveValue('10.0.0.0/255.0.0.0\nfe80::1%eth0/128');
-  fireEvent.change(proxies, { target: { value: '10.1.0.0/255.255.0.0\nfe80::1%eth0/128' } });
+  fireEvent.change(proxies, { target: { value: '10.1.0.0/255.255.0.0\nfe80::1%eth1/128' } });
   await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
-  expect(patches[1]).toEqual({ trusted_proxies: ['10.1.0.0/255.255.0.0', 'fe80::1%eth0/128'] });
+  expect(patches[1]).toEqual({ trusted_proxies: ['10.1.0.0/255.255.0.0', 'fe80::1%eth1/128'] });
+});
+
+test('an invalid network receives fixed validation feedback and remains editable', async () => {
+  const patches: unknown[] = [];
+  mount('/admin/settings', (_url, init) => {
+    if (init.method === 'PATCH') {
+      patches.push(JSON.parse(String(init.body)));
+      return Response.json({ error: { code: 'invalid_settings', message: 'private validation detail' } }, { status: 422 });
+    }
+    return Response.json(defaults);
+  });
+  const proxies = await screen.findByLabelText('可信反向代理 CIDR');
+  fireEvent.change(proxies, { target: { value: 'invalid-network' } });
+  await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
+  expect(patches).toEqual([{ trusted_proxies: ['invalid-network'] }]);
+  expect(await screen.findByText('设置无效，请核对数值和 CIDR 网络边界。')).toBeVisible();
+  expect(screen.queryByText(/private validation detail/)).toBeNull();
+  expect(proxies).toBeEnabled();
+  expect(proxies).toHaveValue('invalid-network');
 });

@@ -12,27 +12,6 @@ const labels: Record<Numbers, string> = {
   probe_interval_seconds: '额度探测间隔（秒）', retention_days: '数据保留天数',
 };
 
-function ipv4Syntax(address: string) {
-  const octets = address.split('.');
-  return octets.length === 4 && octets.every(octet => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
-}
-
-function networkSyntax(value: string) {
-  const parts = value.split('/');
-  if (parts.length > 2 || !parts[0]) return false;
-  const [address, prefix] = parts;
-  const ipv6 = address.includes(':');
-  if (prefix !== undefined) {
-    const prefixLength = /^\d{1,3}$/.test(prefix) && Number(prefix) <= (ipv6 ? 128 : 32);
-    if (!prefixLength && (ipv6 || !ipv4Syntax(prefix))) return false;
-  }
-  if (ipv6) {
-    if (!/^[0-9a-f:.]+$/i.test(address)) return false;
-    try { new URL('https://[' + address + ']'); return true; } catch { return false; }
-  }
-  return ipv4Syntax(address);
-}
-
 function SettingsForm({ initial }: { initial: Settings }) {
   const { api, safeDraft, rememberDraft } = useAuth();
   const [baseline, setBaseline] = useState(initial);
@@ -48,8 +27,6 @@ function SettingsForm({ initial }: { initial: Settings }) {
   const [saved, setSaved] = useState(false);
   const networks = proxies.split('\n').map(line => line.trim()).filter(Boolean);
   const networksChanged = networks.join('\n') !== baseline.trusted_proxies.join('\n');
-  const invalidNetwork = networksChanged && networks.some(value =>
-    !baseline.trusted_proxies.includes(value) && !networkSyntax(value));
   function valid(key: Numbers) {
     const text = numbers[key];
     return /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) && Number(text) > 0;
@@ -59,7 +36,7 @@ function SettingsForm({ initial }: { initial: Settings }) {
   async function submit(event: FormEvent) {
     event.preventDefault(); setChecked(true); changed();
     const keys = Object.keys(labels) as Numbers[];
-    if (keys.some(key => !valid(key)) || invalidNetwork || !levels.includes(level) || saving) return;
+    if (keys.some(key => !valid(key)) || !levels.includes(level) || saving) return;
     const patch: Partial<Settings> = {};
     for (const key of keys) if (baseline[key] !== Number(numbers[key])) patch[key] = Number(numbers[key]);
     if (level !== baseline.log_level) patch.log_level = level;
@@ -103,8 +80,7 @@ function SettingsForm({ initial }: { initial: Settings }) {
     </Stack></Card>
     <Card withBorder padding="lg"><Stack><Title order={2} size="h3">网络与日志</Title>
       <Textarea label="可信反向代理 CIDR" description="每行一个 IPv4 或 IPv6 网段。留空时忽略转发标头。" autosize minRows={2} maxRows={8}
-        disabled={saving} value={proxies} onChange={event => { changed(); setProxies(event.currentTarget.value); }}
-        error={checked && invalidNetwork ? '请输入有效的 IP 地址或 CIDR 网段' : undefined} />
+        disabled={saving} value={proxies} onChange={event => { changed(); setProxies(event.currentTarget.value); }} />
       <NativeSelect label="日志级别" data={levels} value={level} disabled={saving}
         onChange={event => { changed(); setLevel(event.currentTarget.value); }} />
     </Stack></Card>
