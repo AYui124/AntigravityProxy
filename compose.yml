@@ -4,7 +4,7 @@ services:
     user: "1000:1000"
     init: true
     read_only: true
-    cap_drop: [ALL]
+    cap_drop: [ALL]  # Only compose.managed-tun.yml opts into native TUN setup.
     security_opt: [no-new-privileges:true]
     stop_grace_period: 35s
     secrets: [keyring_unlock]

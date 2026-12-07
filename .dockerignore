@@ -17,3 +17,4 @@
 !deploy/docker/asgi.py
 !deploy/docker/entrypoint.sh
 !deploy/docker/healthcheck.py
+!deploy/docker/managed-proxy-check.py

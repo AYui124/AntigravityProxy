@@ -22,6 +22,12 @@ if [ "$#" -eq 1 ] && [ "$1" = '--check' ]; then
 fi
 
 secret=/run/secrets/keyring_unlock
+case "${ANTIGRAVITY_DOCKER_MANAGED_TUN:-0}" in
+    0) ;;
+    1) python /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py \
+        || fail 'Managed TUN preflight failed. Check the profile, helper, device and resolver mount.' ;;
+    *) fail 'Invalid managed TUN profile setting.' ;;
+esac
 [ -f "$secret" ] && [ -r "$secret" ] && [ -s "$secret" ] \
     || fail 'Set AGY_KEYRING_SECRET_FILE to the original nonempty unlock file readable by container UID 1000.'
 [ "$#" -gt 0 ] || fail 'A command is required.'

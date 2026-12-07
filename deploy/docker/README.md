@@ -108,3 +108,84 @@ After an interrupted official install, run `docker compose up -d --wait proxy`, 
 If startup fails during migration, stop the Proxy with `docker compose stop proxy`. Inspect the error privately with `docker compose logs --tail 50 proxy`. Verify the original volume is present and writable by UID 1000, correct permissions or free space, and retry with `docker compose up -d --wait proxy`. For a corrupt database or an unsupported revision, keep the failed volume for recovery and restore the known-good, consistent application volume backup with its SQLite state before restarting the matching Proxy image. For a locked keyring, restore the original unlock file and matching keyring volume before trying again.
 
 Linux Docker startup, the interruption cases, and real Google login persistence require execution on the target Linux environment.
+
+## Managed TUN on Linux
+
+The managed overlay requires Linux amd64, a local Docker Engine with BuildKit, Compose v2.24.4 or newer (for `!override`), and a working `/dev/net/tun`. Use the existing workspace, unlock file, four volumes and private HTTPS admin console from First start. For the destructive test below, provision these specifically for project `agy-tun-gate` on a disposable host, with its own empty workspace and unlock file. Keep the same project name throughout.
+
+Supply a resolver reachable from the container before enable whose ordinary unicast DNS traffic the TUN can capture after enable. Use an address distinct from the mixed upstream and outside the management bypass ranges. The overlay bind-mounts your real file onto `/etc/resolv.conf` read-only. Docker's embedded `127.0.0.11`, host loopback stubs, link-local and private management resolvers fail preflight. Keep the Docker bridge subnet distinct from the TUN's `172.19.0.0/30` and `fdfe:dcba:9876::/126`.
+
+```sh
+# Set COMPOSE_PROJECT_NAME to your actual project for an ordinary deployment.
+export COMPOSE_PROJECT_NAME=agy-tun-gate
+: "${ANTIGRAVITY_WORKSPACE_DIR:?Complete the First start workspace setup}"
+: "${AGY_KEYRING_SECRET_FILE:?Complete the First start unlock-file setup}"
+: "${ANTIGRAVITY_RESOLV_CONF:?Export the absolute path of your prepared resolv.conf}"
+test -c /dev/net/tun && test -r "$ANTIGRAVITY_RESOLV_CONF" || exit 1
+export ANTIGRAVITY_RESOLV_CONF
+dc() { docker compose -f compose.yml -f compose.managed-tun.yml "$@"; }
+dc config --quiet && dc build proxy && dc up -d --wait proxy
+dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
+```
+
+The image build selects sing-box 1.14.8 from the project's asset lock and verifies the archive and executable SHA-256 values before installation. The base profile drops all capabilities and applies `no-new-privileges`. The overlay admits NET_ADMIN to the bounding set and permits the verified helper's file-capability transition. The entrypoint clears inheritable and ambient capabilities before running any application code. The image strips setuid/setgid bits from image executables. Use trusted workspace and data mounts, since the overlay permits file-capability transitions. Python verifies the helper, device, capability state, executable version and resolver routes before starting D-Bus or the app. Runtime readiness additionally verifies the actual active routes, DNS and Google HTTPS through the TUN. A missing prerequisite leaves the profile unable to start or the managed runtime suspended.
+
+In Admin → Settings, enter your mixed upstream's reachable address and port. It must support SOCKS5. A host-local upstream needs a host address reachable **from this container**. Configure any upstream credentials privately in the console. Enable managed proxy and wait for helper, route, DNS and HTTPS checks to pass. Then install agy and complete CLI login in Admin → Agy. Refresh health to perform an authenticated `/usage`. The upstream process remains under the deployer's control.
+
+## Disposable Linux outage and persistence gate
+
+Run on the disposable project's local, rootful Linux Docker Engine as host UID 1000 with standard UID mapping, `uv`, `sudo`, `nsenter` and `nft`. Prepare an authenticated mixed upstream and usable account quota for the real secret, login and ACP tests. Set global concurrency to **1** in Admin → Settings. For this timed test use the supplied upstream's literal IP, a managed probe interval of **10 seconds**, a probe timeout of **5 seconds**, and the default Google HTTPS target. Set the same IP and port in the shell without credentials (IPv4 `address:port` or IPv6 `[address]:port`). The harness never searches for an upstream or calls its control interface.
+
+```sh
+: "${ANTIGRAVITY_TEST_UPSTREAM:?Export the literal mixed upstream IP and port}"
+export ANTIGRAVITY_TEST_UPSTREAM
+test "$(id -u)" = 1000 && test "$COMPOSE_PROJECT_NAME" = agy-tun-gate || exit 1
+sudo -v && sudo -n true || exit 1
+install -d -m 0700 "$ANTIGRAVITY_WORKSPACE_DIR/tun-gate"
+
+# Set up the disposable scheduler's bound workspace once. The generated API key
+# is discarded in memory. Its public ID supplies the scheduler's audit identity.
+dc exec -T proxy python - <<'PY'
+import asyncio
+from antigravity_proxy.db.session import create_engine, session_factory
+from antigravity_proxy.services.api_keys import ApiKeyService
+from antigravity_proxy.services.workspaces import WorkspaceService
+from antigravity_proxy.settings import load_settings
+
+async def provision():
+    engine = create_engine(load_settings())
+    try:
+        factory = session_factory(engine)
+        keys, spaces = ApiKeyService(factory), WorkspaceService(factory)
+        found = [k for k in await keys.list() if k.name == "tun-gate"]
+        key = found[0] if found else await keys.create("tun-gate")
+        found = [w for w in await spaces.list_workspaces() if w.name == "tun-gate"]
+        space = found[0] if found else await spaces.create("/workspaces/tun-gate", "tun-gate")
+        assert space.path == "/workspaces/tun-gate"
+        await spaces.bind(key.id, space.id, True)
+    finally:
+        await engine.dispose()
+asyncio.run(provision())
+PY
+
+# Demonstrate fail-closed resolver handling before touching the healthy service.
+bad_resolver=$(mktemp)
+printf 'nameserver 127.0.0.11\n' > "$bad_resolver"
+chmod 0444 "$bad_resolver"
+if ANTIGRAVITY_RESOLV_CONF="$bad_resolver" dc run --rm --no-deps \
+    --entrypoint python proxy /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py; then
+    rm -f "$bad_resolver"; exit 1
+fi
+rm -f "$bad_resolver"
+# Record PASS only if the diagnostic above was proxy_dns_failed.
+
+ANTIGRAVITY_DESTRUCTIVE_TUN=1 uv run --locked pytest \
+    tests/system/test_managed_tun_docker.py -q -s --tb=line
+dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
+```
+
+The default test builds a fresh project, checks disabled readiness, attempts enable and compares its route/rule fingerprint. The managed test recreates **only** the prepared Proxy service with a test driver mounted alongside the production ASGI factory. The driver uses the real manager, Secret Service, monitor, scheduler and ACP. The host enters that container's verified network namespace and inserts a temporary nftables output rule matching only the supplied upstream IP and port. It counts successful TUN and mixed-path traffic before the outage, blocked upstream packets during the outage and any unexpected direct egress. A failed gate requires investigation if the ACP agent did not emit a completed fetch, if the long turn ended before the outage, or if an unaccounted packet was observed.
+
+Recovery removes the test table, checks the failed task rows, and submits a fresh task. The driver checks the same observations and fresh authenticated usage after both recreation and restart, then restores the normal service command. For recovery after an interrupted harness run use `dc up -d --force-recreate --wait proxy` on the disposable project. Recreating the container also discards its private network namespace and test table. Keep the volumes and the original unlock file.
+
+Copy only the version summary, numeric counters, detection time and pass/fail observations into the [Linux release evidence](../../docs/deployment/evidence/managed-tun-linux.md). Record the interactive login under TUN separately. Native evidence remains pending until the Linux run completes.

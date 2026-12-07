@@ -163,7 +163,7 @@ class LinuxKernel:
                 info = os.fstat(fd)
             finally:
                 os.close(fd)
-        except PermissionError:
+        except (FileNotFoundError, PermissionError):
             raise ProxyError("proxy_privilege_required") from None
         except OSError:
             raise ProxyError("proxy_tun_failed") from None

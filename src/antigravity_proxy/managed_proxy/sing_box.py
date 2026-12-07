@@ -11,7 +11,7 @@ from antigravity_proxy.managed_proxy.types import (
     ProxyError,
 )
 
-_LOCAL_NETWORKS = (
+MANAGEMENT_NETWORKS = (
     "127.0.0.0/8",
     "::1/128",
     "10.0.0.0/8",
@@ -25,7 +25,7 @@ _LOCAL_NETWORKS = (
 
 def _management_bypass() -> list[str]:
     bypass: list[str] = []
-    for cidr in _LOCAL_NETWORKS:
+    for cidr in MANAGEMENT_NETWORKS:
         network = ip_network(cidr)
         reserved = TUN_IPV4 if network.version == 4 else TUN_IPV6
         # Native bypass routes must leave the TUN gateway and DNS endpoints captured.
@@ -136,7 +136,7 @@ class SingBoxCompiler:
                         "outbound": "block",
                     },
                     {
-                        "ip_cidr": [*_LOCAL_NETWORKS, *pins],
+                        "ip_cidr": [*MANAGEMENT_NETWORKS, *pins],
                         "action": "route",
                         "outbound": "local",
                     },

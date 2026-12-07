@@ -1,0 +1,247 @@
+"""Read-only bind-mounted test driver inside the one real Docker ASGI lifespan."""
+
+import asyncio
+import json
+import os
+import re
+import socket
+from contextlib import asynccontextmanager, suppress
+from ipaddress import ip_address
+from pathlib import Path
+from uuid import uuid4
+
+import psutil
+from sqlalchemy import select
+
+from antigravity_proxy.acp.events import (
+    TaskCompleted,
+    TaskError,
+    ToolResult,
+    ToolStarted,
+)
+from antigravity_proxy.db.models import ApiKey, Task
+from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
+from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
+from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
+from antigravity_proxy.services.api_keys import ApiKeyPrincipal
+from antigravity_proxy.services.workspaces import WorkspaceService
+from deploy.docker.asgi import create_app as docker_app
+
+CONTROL = Path("/gate")
+
+
+def record(name, value=""):
+    temporary = CONTROL / (name + ".tmp")
+    temporary.write_text(value)
+    temporary.replace(CONTROL / name)
+
+
+async def wait_for(name):
+    async with asyncio.timeout(240):
+        while not (CONTROL / name).exists():
+            await asyncio.sleep(0.05)
+
+
+async def fresh_health(state):
+    health = await state.agy_monitor.probe()
+    ready = await state.agy_monitor.runtime_readiness()
+    assert health.login == "authenticated" and health.usage.state == "available"
+    assert ready.runtime_ready and all(
+        (ready.helper, ready.dns, ready.route, ready.https)
+    )
+    assert health.version and re.fullmatch(r"\d+\.\d+\.\d+(?:[-+].*)?", health.version)
+    record("agy-version", re.match(r"\d+\.\d+\.\d+", health.version)[0])
+
+
+async def task_spec(state, text):
+    async with state.session_factory() as db:
+        key_id = (
+            await db.scalars(
+                select(ApiKey.id).where(
+                    ApiKey.name == "tun-gate",
+                    ApiKey.enabled.is_(True),
+                    ApiKey.deleted_at.is_(None),
+                )
+            )
+        ).one()
+    workspace = await WorkspaceService(state.session_factory).resolve(
+        ApiKeyPrincipal(key_id, "tun-gate"), "tun-gate"
+    )
+    assert workspace.path.is_relative_to("/workspaces")
+    return TaskSpec(str(uuid4()), key_id, workspace, "responses", text)
+
+
+async def fetch(state):
+    spec = await task_spec(
+        state,
+        "Use the built-in web fetch tool to read https://example.com/ and "
+        "return its title. Do not use a shell or modify files.",
+    )
+    task = await state.scheduler.submit(spec)
+    fetches = set()
+    completed_fetch = False
+    async with asyncio.timeout(150):
+        async for event in task.events():
+            if isinstance(event, ToolStarted) and event.update.kind == "fetch":
+                fetches.add(event.update.tool_call_id)
+            if isinstance(event, ToolResult) and event.update.tool_call_id in fetches:
+                completed_fetch |= event.update.status == "completed"
+        result = await task.wait()
+    assert (
+        completed_fetch
+        and isinstance(result, TaskCompleted)
+        and result.stop_reason == "end_turn"
+    )
+
+
+async def failed_rows(state, ids):
+    async with state.session_factory() as db:
+        rows = (await db.scalars(select(Task).where(Task.id.in_(ids)))).all()
+        assert len(rows) == 2
+        assert all(
+            row.status == "failed" and row.error.startswith("proxy_") for row in rows
+        )
+        assert sum(row.started_at is None for row in rows) == 1
+
+
+def capabilities(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+
+
+async def exercise(state):
+    inputs = json.loads((CONTROL / "inputs").read_text())
+    address, port = ip_address(inputs["address"]), inputs["port"]
+    manager = state.managed_proxy
+    kernel = LinuxKernel()
+    mask = 1 << 12
+    caps = capabilities(os.getpid())
+    assert set(caps["Uid"].split()) == {"1000"}
+    assert all(
+        int(caps[k], 16) & mask == 0 for k in ("CapEff", "CapInh", "CapAmb", "CapPrm")
+    )
+    if inputs["phase"] == "default":
+        ready = await state.agy_monitor.runtime_readiness()
+        assert ready.phase == "disabled" and ready.network_ready
+        assert await asyncio.to_thread(kernel.tunnel) is None
+        baseline = await asyncio.to_thread(kernel.fingerprint)
+        snapshot = await manager.apply(
+            ManagedProxyConfig(
+                enabled=True, upstream_host=str(address), upstream_port=port
+            ),
+            None,
+            False,
+        )
+        assert snapshot.error_code == "proxy_privilege_required"
+        assert (await state.agy_monitor.runtime_readiness()).network_ready is False
+        assert await asyncio.to_thread(kernel.tunnel) is None
+        assert await asyncio.to_thread(kernel.fingerprint) == baseline
+        record("default-ok")
+        return
+
+    config = await manager.desired_config()
+    assert config.enabled and config.password_configured
+    assert config.upstream_host == str(address) and config.upstream_port == port
+    assert config.probe_url == "https://www.google.com/generate_204"
+    assert config.probe_interval_seconds == 10 and config.probe_timeout_seconds <= 5
+    snapshot = await manager.status()
+    assert snapshot.phase == "ready" and snapshot.helper_version == "1.14.8"
+    record("helper-version", snapshot.helper_version)
+    tunnel = await asyncio.to_thread(kernel.tunnel)
+    direct = await asyncio.to_thread(
+        kernel.route, address, protocol=socket.IPPROTO_TCP, port=port
+    )
+    assert tunnel and direct not in (None, tunnel)
+    helpers = [p for p in psutil.Process().children() if p.name() == "sing-box"]
+    assert len(helpers) == 1 and int(capabilities(helpers[0].pid)["CapEff"], 16) == mask
+    await fresh_health(state)
+    if inputs["phase"] in ("recreate", "restart"):
+        await failed_rows(state, json.loads((CONTROL / "failed-tasks").read_text()))
+        record("recreated" if inputs["phase"] == "recreate" else "restarted")
+        return
+
+    record("interface", socket.if_indextoname(tunnel))
+    await wait_for("armed")
+    await fetch(state)
+    # A long real prompt keeps an ACP turn active while one further task queues.
+    spec = await task_spec(
+        state,
+        "Use the web fetch tool to read the following pages "
+        "in sequence: https://example.com/ and https://www.iana.org/domains/example. "
+        "Report a detailed comparison. Do not modify files.",
+    )
+    running = await state.scheduler.submit(spec)
+    queued = await state.scheduler.submit(
+        await task_spec(state, "Reply with the word ready.")
+    )
+    assert (
+        running.id in state.scheduler.snapshot().running
+        and queued.id in state.scheduler.snapshot().queued
+    )
+    owned = [p for p in psutil.Process().children(recursive=True) if p.name() == "agy"]
+    assert owned
+    descendants = {
+        child for root in owned for child in [root, *root.children(recursive=True)]
+    }
+    record("running-queued")
+    async with asyncio.timeout(30):
+        while (await manager.status()).phase != "suspended":
+            await asyncio.sleep(0.05)
+        for handle in (running, queued):
+            event = await handle.wait()
+            assert isinstance(event, TaskError) and event.code.startswith("proxy_")
+    assert not any(p.is_running() for p in descendants)
+    assert state.agy_manager.locator.provider.registry.descendants_reaped()
+    assert not any(p.name() == "agy" for p in psutil.Process().children(recursive=True))
+    ids = [running.id, queued.id]
+    await failed_rows(state, ids)
+    record("failed-tasks", json.dumps(ids))
+    try:
+        await state.scheduler.submit(
+            await task_spec(state, "Reply with the word ready.")
+        )
+    except SchedulerError as exc:
+        assert exc.code.startswith("proxy_")
+    else:
+        raise AssertionError("Outage admitted a new task")
+    record("suspended")
+    await wait_for("reconnected")
+    if (await manager.status()).phase == "suspended":
+        await manager.retry()
+    assert (await manager.status()).phase == "ready"
+    await fresh_health(state)
+    await fetch(state)
+    await failed_rows(state, ids)
+    record("recovered")
+
+
+def create_app():
+    if not __debug__:
+        raise RuntimeError("The native gate requires assertions.")
+    app = docker_app()
+    lifespan = app.router.lifespan_context
+
+    async def run():
+        try:
+            await exercise(app.state)
+        except Exception:
+            # No child output, model text, URLs or exceptions in evidence.
+            record("failed")
+
+    @asynccontextmanager
+    async def instrument(application):
+        phase = json.loads((CONTROL / "inputs").read_text())["phase"]
+        assert await asyncio.to_thread(LinuxKernel().tunnel) is None
+        record("prestart-" + phase)
+        await wait_for("baseline-" + phase)
+        async with lifespan(application):
+            gate = asyncio.create_task(run())
+            try:
+                yield
+            finally:
+                gate.cancel()
+                with suppress(asyncio.CancelledError):
+                    await gate
+
+    app.router.lifespan_context = instrument
+    return app

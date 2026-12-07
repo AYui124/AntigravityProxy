@@ -419,7 +419,7 @@ async def test_helper_check_precedes_tun_device_access(tmp_path, monkeypatch):
     monkeypatch.setattr(
         linux, "os", SimpleNamespace(open=missing, O_NOFOLLOW=1, O_NONBLOCK=2, O_RDWR=4)
     )
-    with pytest.raises(ProxyError, match="proxy_tun_failed"):
+    with pytest.raises(ProxyError, match="proxy_privilege_required"):
         linux.LinuxKernel().verify(helper)
     assert calls == ["verify", "tun"]
 
