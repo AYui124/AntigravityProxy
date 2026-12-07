@@ -217,22 +217,20 @@ class AgyManager:
                 await self.locator.repository.save(installation)
             return installation
 
+    @staticmethod
     def _check_mutation_image(
-        self, expected: AgyMutationImage | None, lease: AgyExecutionLease
+        expected: AgyMutationImage | None, lease: AgyExecutionLease
     ) -> None:
         if expected is None:
             return
-        path = expected.entrypoint
-        registry = self.locator.provider.registry
         try:
-            image = _installed_image(path)
+            if _installed_image(expected.entrypoint) != expected.identity:
+                raise ProxyError("proxy_helper_invalid")
         except ProxyError as exc:
-            registry.fence_bound_path(lease, path, exc.code)
+            # The mutation owner already holds this generation, even before its
+            # first probe binds an image in the registry.
+            lease.guard_failed(exc.code)
             raise
-        if image != expected.identity:
-            if registry.guard_identity() != image:
-                registry.fence_bound_path(lease, path, "proxy_helper_invalid")
-            raise DomainError("resource_conflict", 409)
 
     async def _finish_change(
         self, path: Path, lease: AgyExecutionLease, mutation: _Mutation | None = None

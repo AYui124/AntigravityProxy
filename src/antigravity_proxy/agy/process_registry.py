@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,34 @@ from antigravity_proxy.managed_proxy.platforms.base import AgyProcessGuard
 from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
 from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
 
+
+@dataclass(frozen=True)
+class AgyLaunchImage:
+    """The selected entrypoint and the canonical image it must still name."""
+
+    entrypoint: Path
+    identity: VerifiedAgy
+
+    def check_entrypoint(self) -> None:
+        try:
+            if self.entrypoint.resolve(strict=True) == self.identity.path:
+                return
+        except (OSError, RuntimeError, ValueError):
+            pass
+        raise ProxyError("proxy_helper_invalid")
+
+    def check(self) -> None:
+        self.check_entrypoint()
+        if VerifiedAgy.capture(self.identity.path) != self.identity:
+            raise ProxyError("proxy_helper_invalid")
+
+
 # Only the native CLI creation boundary consumes this context. Agent terminal
 # launches use a separate process opener and never consume a CLI image permit.
 _launch_lease: ContextVar[AgyExecutionLease | None] = ContextVar(
     "agy_launch_lease", default=None
 )
-_launch_image: ContextVar[VerifiedAgy | None] = ContextVar(
+_launch_image: ContextVar[AgyLaunchImage | None] = ContextVar(
     "agy_launch_image", default=None
 )
 
@@ -34,9 +57,11 @@ def pin_cli_image(path: Path) -> Iterator[None]:
     check_cli_launch()
     image = _launch_image.get()
     try:
-        if image is not None and image.path != path:
+        if image is not None and image.identity.path != path:
             raise ProxyError("proxy_helper_invalid")
-        with image.pin_for_spawn() if image else nullcontext():
+        with image.identity.pin_for_spawn() if image else nullcontext():
+            if image is not None:
+                image.check_entrypoint()
             yield
     except ProxyError as exc:
         if (lease := _launch_lease.get()) is not None:
@@ -81,7 +106,7 @@ class AgyProcessRegistry:
         path: Path,
         identity: VerifiedAgy | None,
         proof: AgyProbeProof | None,
-    ) -> None:
+    ) -> VerifiedAgy:
         if (
             proof is None
             or proof is not self._proof
@@ -90,6 +115,7 @@ class AgyProcessRegistry:
             or proof.identity.path != path
         ):
             raise ProxyError("proxy_helper_invalid")
+        return proof.identity
 
     def fence_bound_path(
         self, lease: AgyExecutionLease, path: Path, code: ProxyErrorCode
@@ -100,19 +126,21 @@ class AgyProcessRegistry:
             raise ProxyError(code)
 
     def accept_candidate(
-        self, lease: AgyExecutionLease, identity: VerifiedAgy
+        self, lease: AgyExecutionLease, image: AgyLaunchImage
     ) -> AgyProbeProof:
         lease.check()
-        if self._generation != lease.generation or self.guard_identity() != identity:
+        if (
+            self._generation != lease.generation
+            or self.guard_identity() != image.identity
+        ):
             raise ProxyError("proxy_lost")
         try:
-            if VerifiedAgy.capture(identity.path) != identity:
-                raise ProxyError("proxy_helper_invalid")
+            image.check()
         except ProxyError as exc:
             lease.guard_failed(exc.code)
             raise
         if self._proof is None:
-            self._proof = AgyProbeProof(lease.generation, identity)
+            self._proof = AgyProbeProof(lease.generation, image.identity)
             self._candidate = None
         return self._proof
 
@@ -122,14 +150,13 @@ class AgyProcessRegistry:
     async def guard_launch(
         self,
         lease: AgyExecutionLease,
-        path: Path,
-        identity: VerifiedAgy,
+        image: AgyLaunchImage,
         guard: Callable[[], AgyProcessGuard],
     ) -> None:
         async with self._guard_lock:
             lease.check()
-            if VerifiedAgy.capture(path) != identity:
-                raise ProxyError("proxy_helper_invalid")
+            image.check()
+            identity = image.identity
             if self.guard_identity() is not None and (
                 self.guard_identity() != identity
                 or self._generation != lease.generation
@@ -138,9 +165,10 @@ class AgyProcessRegistry:
             if self._proof is None:
                 self._candidate = identity
             self._generation = lease.generation
-            await guard().install(path)
+            await guard().install(identity.path)
             lease.check()
-            _launch_image.set(identity)
+            image.check()
+            _launch_image.set(image)
 
     async def run[T](
         self, lease: AgyExecutionLease, operation: Callable[[], Coroutine[Any, Any, T]]

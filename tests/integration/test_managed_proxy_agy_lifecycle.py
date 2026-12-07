@@ -1019,3 +1019,172 @@ async def test_owned_publication_never_probes_a_replacement_at_locator_capture(
     with pytest.raises(DomainError, match="proxy_helper_invalid"):
         await rig.agy.install()
     assert not any(kind == "http" for kind, _ in rig.calls)
+
+
+@pytest.mark.parametrize("outer_change", ["replaced", "appeared", "removed", "invalid"])
+async def test_owned_outer_mismatch_fences_unbound_successor(
+    lifecycle, monkeypatch, outer_change
+):
+    rig = lifecycle
+    await rig.enable()
+    path = rig.locator.managed_executable
+    run = rig.locator.runner
+
+    async def mutate(argv, **kwargs):
+        if argv[1:] == ("update",):
+            if outer_change == "appeared":
+                path.unlink()
+            else:
+                path.write_bytes(b"owned update result")
+        return await run(argv, **kwargs)
+
+    rig.locator.runner = mutate
+    rotate = rig.manager.rotate_generation
+    proofs, saves = _record_publication(rig, monkeypatch)
+    rig.block = "sibling"
+    sibling = None
+
+    async def change_after_rotation(generation):
+        nonlocal sibling
+        new = await rotate(generation)
+        assert rig.registry.guard_identity() is None
+        if outer_change in {"invalid", "removed"}:
+            path.unlink()
+            if outer_change == "invalid":
+                path.mkdir()
+        else:
+            path.write_bytes(b"external image before outer capture")
+        proofs.clear()
+        saves.clear()
+        sibling = asyncio.create_task(
+            rig.provider.run("detect", lambda lease: rig.boundary("sibling", lease))
+        )
+        await rig.entered.wait()
+        return new
+
+    monkeypatch.setattr(rig.manager, "rotate_generation", change_after_rotation)
+    async with asyncio.timeout(8):
+        try:
+            with pytest.raises(DomainError) as caught:
+                await rig.agy.update()
+            assert caught.value.code == "proxy_helper_invalid"
+            assert [kind for kind, _ in rig.calls] == [
+                ("--version",),
+                ("acp", "--help"),
+                ("update",),
+                "sibling",
+            ]
+            assert rig.calls[-1][1].loss_code == "proxy_helper_invalid"
+            with pytest.raises(DomainError, match="proxy_helper_invalid"):
+                await rig.agy.install()
+            assert not any(kind == "http" for kind, _ in rig.calls)
+            assert not proofs and not saves
+            await rig.draining.wait()
+            assert not rig.registry.descendants_reaped()
+            rig.reaped.set()
+            with pytest.raises(DomainError, match="proxy_helper_invalid"):
+                await sibling
+            await rig.phase("suspended")
+            assert rig.registry.descendants_reaped()
+        finally:
+            rig.reaped.set()
+            if sibling is not None:
+                sibling.cancel()
+                await asyncio.gather(sibling, return_exceptions=True)
+
+
+def _record_publication(rig, monkeypatch):
+    accept = rig.registry.accept_candidate
+    save = rig.locator.repository.save
+    proofs, saves = [], []
+
+    def record_accept(*args):
+        proof = accept(*args)
+        proofs.append(proof)
+        return proof
+
+    async def record_save(installation):
+        saves.append(installation)
+        await save(installation)
+
+    monkeypatch.setattr(rig.registry, "accept_candidate", record_accept)
+    monkeypatch.setattr(rig.locator.repository, "save", record_save)
+    return proofs, saves
+
+
+@pytest.mark.parametrize("retarget_at", ["version", "help_guard", "help", "native"])
+async def test_semantic_probe_fences_retargeted_entrypoint(
+    lifecycle, monkeypatch, tmp_path, retarget_at
+):
+    if retarget_at == "native" and os.name != "nt":
+        pytest.skip("native Windows image pin")
+    rig = lifecycle
+    await rig.enable()
+    original = rig.locator.managed_executable
+    replacement = tmp_path / "replacement" / "agy.exe"
+    replacement.parent.mkdir()
+    replacement.write_bytes(b"second valid candidate")
+    replacement.chmod(0o700)
+    link = tmp_path / "current"
+    entrypoint = link / "agy.exe"
+
+    def point_to(path):
+        if os.name == "nt":
+            import _winapi
+
+            if link.exists():
+                link.rmdir()
+            _winapi.CreateJunction(str(path.parent), str(link))
+        else:
+            link.unlink(missing_ok=True)
+            link.symlink_to(path.parent, target_is_directory=True)
+
+    point_to(original)
+    run = rig.locator.runner
+    native_creates = []
+
+    async def record_create(*args, **kwargs):
+        native_creates.append(args)
+        raise OSError("fixture stopped native creation")
+
+    async def probe(argv, **kwargs):
+        assert argv[0] == str(original)
+        if argv[1:] == ("acp", "--help") and retarget_at == "native":
+            from antigravity_proxy.agy.commands import run_process
+
+            point_to(replacement)
+            return await run_process(argv, **kwargs)
+        result = await run(argv, **kwargs)
+        if (argv[1:] == ("--version",) and retarget_at == "version") or (
+            argv[1:] == ("acp", "--help") and retarget_at == "help"
+        ):
+            point_to(replacement)
+        return result
+
+    guard = rig.provider._guard()
+    install = guard.install
+
+    async def guard_install(path):
+        await install(path)
+        if retarget_at == "help_guard" and rig.calls:
+            point_to(replacement)
+
+    monkeypatch.setattr(guard, "install", guard_install)
+    monkeypatch.setattr(rig.locator, "runner", probe)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_create)
+    proofs, saves = _record_publication(rig, monkeypatch)
+    async with rig.provider.acquire("detect") as sibling:
+        with pytest.raises(DomainError) as caught:
+            await rig.locator.discover(entrypoint)
+        assert caught.value.code == "proxy_helper_invalid"
+        assert sibling.loss_code == "proxy_helper_invalid"
+        with pytest.raises(DomainError, match="proxy_helper_invalid"):
+            await rig.agy.install()
+    probes = [("--version",), ("acp", "--help")]
+    assert [kind for kind, _ in rig.calls] == (
+        probes if retarget_at == "help" else probes[:1]
+    )
+    assert not native_creates and not proofs and not saves
+    assert entrypoint.resolve(strict=True) == replacement
+    await rig.phase("suspended")
+    assert rig.registry.verified_executable() is None

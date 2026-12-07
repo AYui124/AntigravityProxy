@@ -13,6 +13,7 @@ from antigravity_proxy.agy.environment import (
     DisabledNetworkGate,
     IdentityRotation,
 )
+from antigravity_proxy.agy.process_registry import AgyLaunchImage
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.types import AgyInstallation, AgyMutationImage, ProcessRunner
 from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
@@ -219,8 +220,10 @@ class AgyLocator:
         identity: VerifiedAgy | None,
     ) -> AgyInstallation | None:
         env = self.environment() | lease.environment
+        entrypoint = entrypoint.absolute()
+        image = AgyLaunchImage(entrypoint, identity) if identity else None
         await self.provider.guard_launch(
-            lease, executable, identity, windows=self.windows, candidate=True
+            lease, image or executable, windows=self.windows
         )
         version = await self.runner(
             (str(executable), "--version"), env=env, cwd=self.paths.cli_home, timeout=5
@@ -229,7 +232,7 @@ class AgyLocator:
         if version.returncode or not match:
             return None
         await self.provider.guard_launch(
-            lease, executable, identity, windows=self.windows, candidate=True
+            lease, image or executable, windows=self.windows
         )
         help_text = await self.runner(
             (str(executable), "acp", "--help"),
@@ -239,13 +242,9 @@ class AgyLocator:
         )
         if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
             proof = (
-                self.provider.registry.accept_candidate(lease, identity)
-                if identity
-                else None
+                self.provider.registry.accept_candidate(lease, image) if image else None
             )
-            return AgyInstallation(
-                executable, match[1], entrypoint.absolute(), identity, proof
-            )
+            return AgyInstallation(executable, match[1], entrypoint, identity, proof)
         return None
 
     async def discover(

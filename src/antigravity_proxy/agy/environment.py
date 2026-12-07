@@ -8,7 +8,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from antigravity_proxy.agy.process_registry import AgyProcessRegistry
+from antigravity_proxy.agy.process_registry import AgyLaunchImage, AgyProcessRegistry
 from antigravity_proxy.agy.types import AgyProbeProof
 from antigravity_proxy.api.errors import DomainError
 from antigravity_proxy.managed_proxy.manager import (
@@ -153,21 +153,24 @@ class AgyEnvironmentProvider:
     async def guard_launch(
         self,
         lease: AgyExecutionLease,
-        path: Path,
-        identity: VerifiedAgy | None,
+        path: Path | AgyLaunchImage,
+        identity: VerifiedAgy | None = None,
         *,
         windows: bool,
-        candidate: bool = False,
         proof: AgyProbeProof | None = None,
     ) -> None:
         lease.check()
         if windows and lease.http_proxy_url is not None:
-            if not candidate:
-                self.registry.check_proof(lease, path, identity, proof)
+            if isinstance(path, AgyLaunchImage):
+                image = path
+            else:
+                image = AgyLaunchImage(
+                    path, self.registry.check_proof(lease, path, identity, proof)
+                )
             try:
-                if identity is None or self._guard is None:
+                if self._guard is None:
                     raise ProxyError("proxy_helper_invalid")
-                await self.registry.guard_launch(lease, path, identity, self._guard)
+                await self.registry.guard_launch(lease, image, self._guard)
             except ProxyError as exc:
                 lease.guard_failed(exc.code)
                 raise
