@@ -760,15 +760,32 @@ async def test_outage_allocation_can_join_the_manager_rotation_after_callback(
     runtime, monkeypatch
 ):
     make, spec, manager, _, factory, _ = runtime
-    scheduler = make(network_admission=lambda: (7, None))
-    rotating, callback_done = asyncio.Event(), asyncio.Event()
+    generation = 7
+    scheduler = make(
+        concurrency=1, queue_limit=0, network_admission=lambda: (generation, None)
+    )
+    original = manager.create_session
+    rotating, callback_done, retired = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def allocate(*args):
+        if rotating.is_set():
+            return await original(*args)
+        session = await original(*args)
+        retire = session.retire
+
+        async def observe_retirement():
+            await retire()
+            retired.set()
+
+        monkeypatch.setattr(session, "retire", observe_retirement)
         rotating.set()
         try:
             await asyncio.Future()
-        finally:
+        except asyncio.CancelledError:
+            # The upstream allocation already exists. Deliver ownership after
+            # rotation returns so the old worker still has to retire it.
             await callback_done.wait()
+        return session
 
     monkeypatch.setattr(manager, "create_session", allocate)
     handle = await scheduler.submit(spec("rotating"))
@@ -777,11 +794,26 @@ async def test_outage_allocation_can_join_the_manager_rotation_after_callback(
         async with asyncio.timeout(2):
             await scheduler.fail_for_outage("proxy_lost", 7)
             assert await handle.wait() == TaskError("proxy_lost")
+            generation = 8
+            fresh = await scheduler.submit(spec("fresh"))
+            assert (await manager.prompted.get())[0] == "fresh"
+            manager.turns["fresh"].put_nowait(TaskCompleted("end_turn"))
+            assert await fresh.wait() == TaskCompleted("end_turn")
+            assert not scheduler.snapshot().running and not scheduler.snapshot().queued
+            closing = asyncio.create_task(scheduler.close())
+            while scheduler.snapshot().suspended_reason != "proxy_stopping":
+                await asyncio.sleep(0)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(closing), 0.02)
     finally:
         callback_done.set()
-    await scheduler.close()
+    await closing
+    assert retired.is_set() and manager.prompted.empty()
     async with factory() as db:
-        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == ["rotating"]
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == [
+            "rotating",
+            "fresh",
+        ]
 
 
 async def test_outage_recovery_cannot_admit_request_submitted_while_verifying(runtime):

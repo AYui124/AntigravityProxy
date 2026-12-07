@@ -357,3 +357,74 @@ async def test_proxy_denial_during_health_probe_cannot_create_a_second_recovery_
     assert scheduler.snapshot().suspended_reason is None
     restored = await monitor.runtime_readiness()
     assert restored.runtime_ready and restored.quota == "available"
+
+
+async def test_unconfirmed_usage_fences_before_models_and_survives_failed_save(
+    runtime, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    monitor, scheduler = monitor_for(runtime)
+    runtime.replies[USAGE] = (0, output("restored.json"))
+    await monitor.probe()
+    assert (await monitor.runtime_readiness()).runtime_ready
+    models, release = asyncio.Event(), asyncio.Event()
+
+    async def paused_models(argv):
+        if argv[1:] == ("models",):
+            models.set()
+            await release.wait()
+
+    async def failed_save(_):
+        raise OperationalError("write", None, OSError())
+
+    runtime.replies[USAGE] = (0, output("missing.json"))
+    runtime.hook = paused_models
+    with monkeypatch.context() as patch:
+        patch.setattr(monitor, "_save", failed_save)
+        refresh = asyncio.create_task(monitor.probe())
+        try:
+            async with asyncio.timeout(2):
+                await models.wait()
+                assert scheduler.snapshot().suspended_reason == "runtime_unavailable"
+                view = await monitor.runtime_readiness()
+                assert not view.runtime_ready and view.quota == "unknown"
+        finally:
+            release.set()
+            with pytest.raises(OperationalError):
+                await refresh
+    assert scheduler.snapshot().suspended_reason == "runtime_unavailable"
+    runtime.replies[USAGE] = (0, output("restored.json"))
+    await monitor.probe()
+    assert (await monitor.runtime_readiness()).runtime_ready
+    assert scheduler.snapshot().suspended_reason is None
+
+
+async def test_cli_lost_after_usage_blocks_admission_and_cached_readiness(runtime):
+    monitor, scheduler = monitor_for(runtime)
+    runtime.replies[USAGE] = (0, output("restored.json"))
+    await monitor.probe()
+    runtime.replies[("models",)] = DomainError("resource_not_found", 503)
+    state = await monitor.probe()
+    assert state.cli == "missing" and state.usage.state == "available"
+    view = await monitor.runtime_readiness()
+    assert view.network_ready and view.quota == "available" and not view.runtime_ready
+    assert scheduler.snapshot().suspended_reason == "runtime_unavailable"
+    del runtime.replies[("models",)]
+    await monitor.probe()
+    assert (await monitor.runtime_readiness()).runtime_ready
+    assert scheduler.snapshot().suspended_reason is None
+
+
+async def test_cli_missing_after_tunnel_blocked_usage_preserves_quota_but_denies_acp(
+    runtime,
+):
+    monitor, scheduler = monitor_for(runtime)
+    runtime.replies[USAGE] = (0, output("restored.json"))
+    await monitor.probe()
+    runtime.replies[USAGE] = DomainError("proxy_lost", 503)
+    runtime.replies[("models",)] = DomainError("resource_not_found", 503)
+    assert (await monitor.probe()).cli == "missing"
+    view = await monitor.runtime_readiness()
+    assert view.quota == "available" and not view.runtime_ready
+    assert scheduler.snapshot().suspended_reason == "runtime_unavailable"

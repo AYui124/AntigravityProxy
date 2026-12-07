@@ -96,11 +96,11 @@ def test_admin_read_refresh_csrf_and_alias_status(runtime_app):
         assert alias["status"] == "available"
         replies[("models",)] = '["gemini-3"]'
         assert client.get(alias_url).json()["status"] == "available"
-        assert client.post(refresh).json()["catalog"] == ["gemini-3"]
+        client.post(refresh).raise_for_status()
         assert client.get(alias_url).json()["status"] == "abnormal"
         assert client.patch(alias_url, json={"enabled": True}).status_code == 404
         replies[("models",)] = '["gemini"]'
-        assert client.post(refresh).json()["catalog"] == ["gemini"]
+        client.post(refresh).raise_for_status()
         assert client.get(alias_url).json()["status"] == "available"
 
 
@@ -286,9 +286,19 @@ def test_authenticated_readiness_is_cached_and_omits_vendor_evidence(runtime_app
         replies[USAGE] = json.dumps(
             {"error": {"code": "UNAUTHENTICATED"}, "203.0.113.19-secret-user": 11}
         )
+        replies[("models",)] = "203.0.113.19\nprivate-model-name"
+        replies[("--version",)] = "agy 1.2.3-198.51.100.42"
         health = client.post(base + "/refresh")
         assert health.status_code == 200
-        assert "203.0.113.19" not in health.text
+        for endpoint in (
+            health,
+            client.get(base + "/health"),
+            client.get(base + "/readiness"),
+        ):
+            endpoint.raise_for_status()
+            for private in ("203.0.113.19", "198.51.100.42", "private-model-name"):
+                assert private not in endpoint.text
+        assert health.json()["version"] == "1.2.3"
         replies.clear()
         cached = client.get(base + "/health").json()
         view = client.get(base + "/readiness").json()
@@ -413,3 +423,64 @@ def test_cached_admin_checks_follow_failed_route_and_verified_recovery(runtime_a
             )
         )
         assert view["network_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_warm_acp_denies_new_prompts_during_unconfirmed_account_read(
+    runtime_app, tmp_path, monkeypatch
+):
+    from antigravity_proxy.api.errors import DomainError
+
+    app, replies, _ = runtime_app
+    async with app.router.lifespan_context(app), asyncio.timeout(10):
+        monitor, scheduler = app.state.agy_monitor, app.state.scheduler
+        workspace = ResolvedWorkspace("work", "work", tmp_path, tmp_path)
+        async with app.state.session_factory.begin() as db:
+            db.add(ApiKey(id="key", name="key", prefix="key", key_hash="key"))
+            db.add(Workspace(id="work", name="work", path=str(tmp_path)))
+
+        def spec(name, content):
+            return TaskSpec(name, "key", workspace, "responses", content, "gemini")
+
+        active = await scheduler.submit(spec("active", "hold"))
+        stream = active.events()
+        assert (await anext(stream)).kind == "started"
+        assert (await anext(stream)).text == "ready"
+        models, release = asyncio.Event(), asyncio.Event()
+        original = monitor.manager.run_readonly
+
+        async def unavailable(argv):
+            if argv == ("models",):
+                models.set()
+                await release.wait()
+                raise DomainError("resource_not_found", 503)
+            return await original(argv)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor.manager, "run_readonly", unavailable)
+            replies[USAGE] = (FIXTURES / "agy/missing.json").read_text()
+            probe = asyncio.create_task(monitor.probe())
+            try:
+                await models.wait()
+                with pytest.raises(SchedulerError, match="runtime_unavailable"):
+                    await scheduler.submit(spec("unknown", "never-send"))
+            finally:
+                release.set()
+                await probe
+            replies[USAGE] = (FIXTURES / "agy/restored.json").read_text()
+            await monitor.probe()
+            assert not (await monitor.runtime_readiness()).runtime_ready
+            with pytest.raises(SchedulerError, match="runtime_unavailable"):
+                await scheduler.submit(spec("missing", "never-send"))
+        assert scheduler.snapshot().running == (active.id,)
+        await active.cancel("admin_cancelled")
+        await stream.aclose()
+        await monitor.probe()
+        fresh = await scheduler.submit(spec("fresh", "tools"))
+        assert isinstance(await fresh.wait(), TaskCompleted)
+        frames = (app.state.paths.cli_home / "requests.jsonl").read_text().splitlines()
+        assert [
+            msg["params"]["prompt"][0]["text"]
+            for line in frames
+            if (msg := json.loads(line))["method"] == "session/prompt"
+        ] == ["hold", "tools"]

@@ -59,6 +59,16 @@ class HealthSnapshot(BaseModel):
     account_suspension: str | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
 
+    def readiness_hold(self) -> str | None:
+        """Transient admission decision alongside the durable account hold."""
+        if self.account_suspension is not None or (
+            self.cli == "ready"
+            and self.login == "authenticated"
+            and self.usage.state == "available"
+        ):
+            return None
+        return "runtime_unavailable"
+
 
 class RuntimeReadiness(BaseModel):
     phase: TunnelPhase
@@ -118,9 +128,8 @@ class AgyMonitor:
             network_ready=denial is None,
             runtime_ready=(
                 denial is None
-                and health.cli == "ready"
-                and auth == "authenticated"
-                and quota == "available"
+                and health.account_suspension is None
+                and health.readiness_hold() is None
                 and self.scheduler.snapshot().suspended_reason is None
             ),
             network_error=denial,
@@ -211,6 +220,8 @@ class AgyMonitor:
                             )
                         finally:
                             await wait_for_cleanup(checkpoint)
+                    elif not account_blocked:
+                        await self._fence_unconfirmed(state)
                     await self._models(state)
             except (DomainError, TimeoutError) as exc:
                 self._diagnose(state, exc)
@@ -220,28 +231,31 @@ class AgyMonitor:
                 state.last_success = state.checked_at
             else:
                 state.consecutive_failures = prior.consecutive_failures + 1
+            evidence = state
+            if account_blocked:
+                # Keep the last account observation when the tunnel denied usage.
+                # A later, independent model discovery can still prove CLI loss.
+                evidence = self._account_evidence
+                if state.cli == "missing":
+                    evidence = evidence.model_copy(update={"cli": state.cli})
+            await self._fence_unconfirmed(evidence)
             await self._save(state)
             self.snapshot = state
-            # A blocked read is a failed probe and persists as such. It cannot
-            # change the last independent account evidence or create a new hold.
-            if not account_blocked:
-                self._account_evidence = state
-            if self.tunnel is not None:
-                # Unknown CLI/account evidence cannot open ACP. Keep this
-                # transient check separate from a durable auth or quota decision.
-                await self.scheduler.set_suspended(
-                    "runtime_unavailable"
-                    if state.account_suspension is None
-                    and self._account_evidence.usage.state != "available"
-                    else None,
-                    owner="readiness",
-                )
+            self._account_evidence = evidence
+            await self.scheduler.set_suspended(
+                evidence.readiness_hold(), owner="readiness"
+            )
             if (
                 state.account_suspension is None
                 and prior.account_suspension is not None
             ):
                 await self.scheduler.set_suspended(None, owner="account")
             return state
+
+    async def _fence_unconfirmed(self, state: HealthSnapshot) -> None:
+        if self._account_evidence is not state and (reason := state.readiness_hold()):
+            self._account_evidence = state
+            await self.scheduler.set_suspended(reason, owner="readiness")
 
     @staticmethod
     def _diagnose(state: HealthSnapshot, exc: DomainError | TimeoutError) -> None:

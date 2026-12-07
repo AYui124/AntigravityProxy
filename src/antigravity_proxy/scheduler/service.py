@@ -162,6 +162,7 @@ class Scheduler:
         self._clock = clock or _LoopClock()
         self._queue: FairQueue[TaskHandle] = FairQueue()
         self._running: dict[str, TaskHandle] = {}
+        self._retiring_workers: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
         self._suspensions: dict[str, str] = {}
         self._pending_holds: dict[object, str] = {}
@@ -344,10 +345,12 @@ class Scheduler:
         except Exception:
             event = TaskError("prompt_failed")
         async with self._lock:
-            if not handle._result.done():
-                await self._finish(
-                    handle, handle._stop or self._network_outcome(handle, event)
-                )
+            if handle._result.done():
+                # Outage handling already settled this allocation and freed its slot.
+                return
+            await self._finish(
+                handle, handle._stop or self._network_outcome(handle, event)
+            )
             del self._running[handle.id]
             await self._dispatch()
 
@@ -487,7 +490,7 @@ class Scheduler:
                 for h in self._queue
                 if generation is None or h.generation == generation
             ]
-            joining = []
+            joining = list(self._retiring_workers) if close else []
             for handle in [*stopping, *queued]:
                 if (
                     session := await self._stop_task(handle, TaskError(reason), reason)
@@ -502,6 +505,9 @@ class Scheduler:
                             await self._finish(
                                 handle, handle._stop or TaskError(reason)
                             )
+                        del self._running[handle.id]
+                        self._retiring_workers.add(handle._worker)
+                        handle._worker.add_done_callback(self._retiring_workers.discard)
                     else:
                         joining.append(handle._worker)
         await asyncio.gather(*(session.cancel() for session in sessions))
