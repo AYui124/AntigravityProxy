@@ -69,7 +69,7 @@ class Platform:
         self.check("privilege")
         return "1.14.8"
 
-    async def start(self, path, upstream_ips, claim):
+    async def start(self, path, upstream_ips, claim, *, upstream_port):
         assert path.exists() and upstream_ips == (ip_address("192.0.2.44"),)
         process = Helper(self.events)
         self.processes.append(process)

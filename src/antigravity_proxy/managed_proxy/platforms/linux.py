@@ -496,6 +496,8 @@ class LinuxTunnelPlatform:
         path: Path,
         upstream_ips: tuple[IPAddress, ...],
         claim: Callable[[TunnelProcess], None],
+        *,
+        upstream_port: int | None = None,
     ) -> None:
         if not self._helper.is_absolute() or not path.is_absolute() or not upstream_ips:
             raise ProxyError("proxy_helper_invalid")

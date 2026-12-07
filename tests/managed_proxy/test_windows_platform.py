@@ -48,6 +48,10 @@ class Kernel:
     def interfaces(self):
         return self.adapters.copy()
 
+    def notify_interfaces(self, wake):
+        self.wake = wake
+        return lambda: setattr(self, "wake", None)
+
     def name_in_use(self):
         return self.tun is not None
 
@@ -128,9 +132,10 @@ async def start(fixture):
     platform = factory()
     assert await platform.preflight() == "1.14.8"
     claimed = []
-    await platform.start(config, (PIN,), claimed.append)
+    await platform.start(config, (PIN,), claimed.append, upstream_port=1080)
     (process,) = claimed
     await process.wait_ready()
+    await process.verify_guard()
     return platform, process
 
 
@@ -189,13 +194,16 @@ async def test_interface_change_invalidates_generation_before_firewall_mutation(
 
 @pytest.mark.asyncio
 async def test_manager_fences_before_tree_reap_then_rechecks_dns_https(
-    fixture, database
+    fixture, database, monkeypatch
 ):
     from .fakes import Rig
 
     factory, kernel, job, path, calls = fixture
     rig = Rig(database, path.parent)
     manager = rig.manager
+    from antigravity_proxy.managed_proxy.platforms import windows
+
+    monkeypatch.setattr(windows, "_POLL", 5)
     platform = factory()
     manager.platform = platform
     kernel.direct.add(ip_address("192.0.2.44"))
@@ -213,9 +221,11 @@ async def test_manager_fences_before_tree_reap_then_rechecks_dns_https(
         assert (await manager.status()).phase == "disabled"
         assert not calls and not kernel.calls
         assert (await rig.enable()).phase == "ready"
+        assert getattr(kernel, "wake", None) is not None
         before = calls.copy()
         async with manager.acquire("acp") as lease, lease.child(launch, reap):
             kernel.adapters[35] = "USB"
+            kernel.wake()
             await asyncio.wait_for(reap_started.wait(), 3)
             assert lease.revoked and calls == before and job.status is None
             with pytest.raises(ProxyError):
@@ -244,6 +254,34 @@ async def test_single_probe_host_route_cannot_mask_physical_default(fixture):
         await process.check_ready()
     await process.terminate()
     await platform.stop()
+
+
+@pytest.mark.asyncio
+async def test_restored_generation_never_uses_stale_proxy_pin_or_lan_bypass(fixture):
+    factory, kernel, _, config, _ = fixture
+    platform = factory()
+    installed = []
+
+    def record(operation, entries):
+        if operation == "add":
+            installed.append([(r["AG_PINS"], r["AG_PORT"]) for r in entries])
+
+    platform._firewall = record
+    old = None
+    for address, port in [(PIN, 1080), (ip_address("203.0.113.9"), 65535)]:
+        kernel.direct.add(address)
+        claimed = []
+        await platform.preflight()
+        await platform.start(config, (address,), claimed.append, upstream_port=port)
+        await claimed[0].wait_ready()
+        await claimed[0].verify_guard()
+        if old:
+            with pytest.raises(ProxyError, match="proxy_lost"):
+                await old.install(platform.verified_executable().path)
+        old = platform.guard
+        await claimed[0].terminate()
+        await platform.stop()
+    assert installed == [[("203.0.113.7", "1080")] * 2, [("203.0.113.9", "65535")] * 2]
 
 
 @pytest.mark.asyncio
@@ -299,7 +337,9 @@ async def test_cancelled_creation_joins_and_reaps_before_restoring(fixture):
     platform._spawn = delayed
     await platform.preflight()
     claimed = []
-    launch = asyncio.create_task(platform.start(config, (PIN,), claimed.append))
+    launch = asyncio.create_task(
+        platform.start(config, (PIN,), claimed.append, upstream_port=1080)
+    )
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         launch.cancel()
@@ -333,7 +373,9 @@ async def test_other_instance_cannot_discharge_ownership_while_creation_is_pendi
     owner._spawn = delayed
     await owner.preflight()
     claimed = []
-    launch = asyncio.create_task(owner.start(config, (PIN,), claimed.append))
+    launch = asyncio.create_task(
+        owner.start(config, (PIN,), claimed.append, upstream_port=1080)
+    )
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         with pytest.raises(ProxyError):
@@ -389,6 +431,8 @@ def test_native_readonly_routes_and_luids():
     from antigravity_proxy.managed_proxy.platforms.windows import WindowsKernel
 
     kernel = WindowsKernel(Path("unused"))
+    cancel = kernel.notify_interfaces(lambda: None)
+    cancel()
     luid = kernel.best_route(ip_address("127.0.0.1"), 443)
     assert luid in kernel.interfaces()
     assert any(row[0] == luid for row in kernel.routes())

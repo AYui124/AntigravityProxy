@@ -86,6 +86,18 @@ def proxy_url(
     return f"{scheme}://{auth}{host}:{config.upstream_port}"
 
 
+def proxy_environment(
+    config: ManagedProxyConfig, address: IPAddress, password: str | None
+) -> dict[str, str]:
+    http = proxy_url("http", config, address, password)
+    return {
+        "HTTP_PROXY": http,
+        "HTTPS_PROXY": http,
+        "ALL_PROXY": proxy_url("socks5h", config, address, password),
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+
+
 async def _resolve(host: str, port: int) -> tuple[IPAddress, ...]:
     answers = await asyncio.get_running_loop().getaddrinfo(
         host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM

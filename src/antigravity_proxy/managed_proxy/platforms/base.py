@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 type IPAddress = IPv4Address | IPv6Address
 
@@ -28,6 +28,13 @@ class TunnelProcess(Protocol):
         ...
 
 
+@runtime_checkable
+class GuardedTunnel(Protocol):
+    async def verify_guard(self) -> None:
+        """Install or verify generation-bound per-program egress protection."""
+        ...
+
+
 class TunnelPlatform(Protocol):
     @property
     def name(self) -> Literal["linux", "win32"]: ...
@@ -41,6 +48,8 @@ class TunnelPlatform(Protocol):
         path: Path,
         upstream_ips: tuple[IPAddress, ...],
         claim: Callable[[TunnelProcess], None],
+        *,
+        upstream_port: int,
     ) -> None:
         """Hand the new process to claim synchronously before waiting for setup.
 

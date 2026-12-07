@@ -29,6 +29,7 @@ from antigravity_proxy.managed_proxy.types import (
     ProxyErrorCode,
 )
 from antigravity_proxy.managed_proxy.windows_firewall import (
+    PinnedUpstream,
     VerifiedAgy,
     WindowsGuard,
     run_rules,
@@ -209,6 +210,7 @@ class WindowsKernel:
         self.directory = directory
         self.archives = archives
         self._driver = None
+        self._notifications: dict[int, object] = {}
 
     def is_admin(self) -> bool:
         with _errors("proxy_privilege_required"):
@@ -260,6 +262,34 @@ class WindowsKernel:
             if result != 111:  # ERROR_BUFFER_OVERFLOW
                 break
         raise ProxyError("proxy_route_failed")
+
+    def notify_interfaces(self, wake: Callable[[], None]) -> Callable[[], None]:
+        api = system_library("iphlpapi")
+        callback_type = getattr(c, "WINFUNCTYPE")(None, HANDLE, HANDLE, c.c_int)
+        callback = callback_type(lambda context, row, kind: wake())
+        handle = HANDLE()
+        register = function(
+            api,
+            "NotifyIpInterfaceChange",
+            U32,
+            c.c_uint16,
+            callback_type,
+            HANDLE,
+            c.c_ubyte,
+            c.POINTER(HANDLE),
+        )
+        if register(0, callback, None, 0, c.byref(handle)) or not handle.value:
+            raise ProxyError("proxy_route_failed")
+        key = handle.value
+        # Hold the function pointer until cancellation joins all native callbacks.
+        self._notifications[key] = callback
+
+        def cancel() -> None:
+            if function(api, "CancelMibChangeNotify2", U32, HANDLE)(handle):
+                raise ProxyError("proxy_route_failed")
+            del self._notifications[key]
+
+        return cancel
 
     def interfaces(self) -> dict[int, str]:
         return {row.luid: row.alias for row in self._adapters()}
@@ -471,6 +501,7 @@ class _Process:
         self.defaults = defaults
         self.interface: int | None = None
         self.reaped = False
+        self._changed = asyncio.Event()
 
     def _topology(self):
         current = self.kernel.interfaces()
@@ -481,13 +512,29 @@ class _Process:
     async def wait(self) -> int:
         # The manager fences on completion of this future. Never change a rule
         # in the thread observing loss or during the live generation.
-        while (code := await asyncio.to_thread(self.job.poll)) is None:
-            if self.interface is not None and not await asyncio.to_thread(
-                self._topology
-            ):
-                return 1
-            await asyncio.sleep(_POLL)
-        return code
+        loop = asyncio.get_running_loop()
+
+        def wake() -> None:
+            loop.call_soon_threadsafe(self._changed.set)
+
+        cancel = self.kernel.notify_interfaces(wake)
+        try:
+            while True:
+                self._changed.clear()
+                code = await asyncio.to_thread(self.job.poll)
+                if code is not None:
+                    return code
+                if self.interface is not None and not await asyncio.to_thread(
+                    self._topology
+                ):
+                    return 1
+                # Also sample job exit and alias-only changes without IP events.
+                try:
+                    await asyncio.wait_for(self._changed.wait(), _POLL)
+                except TimeoutError:
+                    pass
+        finally:
+            await asyncio.to_thread(cancel)
 
     def _check(self, initial=False):
         with _errors("proxy_tun_failed"):
@@ -518,13 +565,16 @@ class _Process:
     async def wait_ready(self) -> None:
         while not await asyncio.to_thread(self._check, True):
             await asyncio.sleep(_POLL)
+
+    async def verify_guard(self) -> None:
         path = self.platform.verified_executable()
         if path is not None:
             await self.platform.guard.install(path.path)
+        else:
+            await self.platform.guard.reconcile()
 
     async def check_ready(self) -> None:
         await asyncio.to_thread(self._check)
-        await self.platform.guard.reconcile()
 
     async def terminate(self) -> None:
         if not self.reaped:
@@ -532,6 +582,7 @@ class _Process:
                 raise ProxyError("proxy_lost")
             await asyncio.to_thread(self.job.terminate)
             self.reaped = True
+            self._changed.set()
             self.platform._release_owner()
 
 
@@ -568,6 +619,7 @@ class WindowsTunnelPlatform:
         self._creation: asyncio.Task[Job] | None = None
         self._transferred = False
         self._guard: WindowsGuard | None = None
+        self._upstream: PinnedUpstream | None = None
 
     @property
     def guard(self) -> WindowsGuard:
@@ -576,6 +628,11 @@ class WindowsTunnelPlatform:
         return self._guard
 
     def _make_guard(self, group: UUID):
+        def upstream() -> PinnedUpstream:
+            if self._upstream is None or self._group != group:
+                raise ProxyError("proxy_lost")
+            return self._upstream
+
         return WindowsGuard(
             self.verified_executable,
             self._topology_for_guard,
@@ -585,6 +642,7 @@ class WindowsTunnelPlatform:
             ),
             group,
             self._firewall,
+            upstream=upstream,
         )
 
     def _claim_owner(self) -> None:
@@ -652,11 +710,14 @@ class WindowsTunnelPlatform:
         path: Path,
         upstream_ips: tuple[IPAddress, ...],
         claim: Callable[[TunnelProcess], None],
+        *,
+        upstream_port: int,
     ) -> None:
         if not path.is_absolute() or not self._helper.is_absolute() or not upstream_ips:
             raise ProxyError("proxy_helper_invalid")
         if self._process or self._creation or not self._guard:
             raise ProxyError("proxy_tun_failed")
+        endpoint = PinnedUpstream(upstream_ips, upstream_port)
         await asyncio.to_thread(self.kernel.prepare)
         with _errors("proxy_route_failed"):
             self._claim_owner()
@@ -669,6 +730,7 @@ class WindowsTunnelPlatform:
                 for dest in dict.fromkeys(_direct_destinations(rows, upstream_ips))
             }
             self._journal.write(previous[0], True, baseline)
+            self._upstream = endpoint
         self._creation = asyncio.create_task(
             asyncio.to_thread(self._spawn, self._helper, path)
         )
@@ -766,4 +828,5 @@ class WindowsTunnelPlatform:
                 await guard.remove()
                 self._journal.write(group, False, current)
             self._guard = self._process = None
+            self._upstream = None
             self._transferred = False

@@ -719,7 +719,7 @@ async def test_partial_native_launch_is_reaped_before_route_restore(
     await rig.manager.start()
     provisional = Helper(rig.platform.events)
 
-    async def partial(path, upstream_ips, claim=None):
+    async def partial(path, upstream_ips, claim=None, *, upstream_port):
         if claim is not None:
             claim(provisional)
         await asyncio.Event().wait()
@@ -755,7 +755,7 @@ async def test_native_claim_during_stop_is_rejected_and_reaped_by_adapter(
             rejected.append(exc.code)
             await provisional.terminate()
 
-    async def start(path, upstream_ips, claim):
+    async def start(path, upstream_ips, claim, *, upstream_port):
         nonlocal creation
         creation = asyncio.create_task(create_native(claim))
         # Native creation outlives cancellation of the launcher's await.

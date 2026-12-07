@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol, get_args
 from pydantic import ValidationError
 
 from antigravity_proxy.managed_proxy.platforms.base import (
+    GuardedTunnel,
     IPAddress,
     TunnelPlatform,
     TunnelProcess,
@@ -18,7 +19,7 @@ from antigravity_proxy.managed_proxy.probes import (
     ProbeFailure,
     ProbeSummary,
     TunnelProbes,
-    proxy_url,
+    proxy_environment,
 )
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
@@ -318,7 +319,9 @@ class ManagedTunnelManager:
             self._fence("degraded", "proxy_lost")
             self._exit_handler = asyncio.create_task(self._helper_lost(task))
 
-    async def _launch(self, path: Path, addresses: tuple[IPAddress, ...]) -> None:
+    async def _launch(
+        self, path: Path, addresses: tuple[IPAddress, ...], port: int
+    ) -> None:
         accepting = True
 
         def claim(process: TunnelProcess) -> None:
@@ -329,7 +332,7 @@ class ManagedTunnelManager:
             self._exit.add_done_callback(self._on_exit)
 
         try:
-            await self.platform.start(path, addresses, claim)
+            await self.platform.start(path, addresses, claim, upstream_port=port)
         finally:
             # Native creation can finish later, even while stop() is joining it.
             accepting = False
@@ -355,18 +358,25 @@ class ManagedTunnelManager:
             await asyncio.gather(work, return_exceptions=True)
 
     async def _verify(self, config: ManagedProxyConfig) -> ProbeSummary:
-        assert self._process is not None
-        try:
+        process = self._process
+        assert process is not None
+
+        async def verify() -> ProbeSummary:
+            # Firewall provisioning has a bounded native deadline independent
+            # of the configured connect, DNS and HTTPS probe deadlines.
+            if isinstance(process, GuardedTunnel):
+                await process.verify_guard()
             return await self.probes.verify(
-                self.platform, config, self._process, self._upstream_ips
+                self.platform, config, process, self._upstream_ips
             )
+
+        try:
+            return await verify()
         except ProbeFailure as exc:
             if not exc.timed_out:
                 raise
         await self._sleep(2)
-        return await self.probes.verify(
-            self.platform, config, self._process, self._upstream_ips
-        )
+        return await verify()
 
     async def _secret(self, config: ManagedProxyConfig) -> str | None:
         if config.password_secret_ref is None:
@@ -447,7 +457,8 @@ class ManagedTunnelManager:
                 self._routes_owned = True
                 self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
-                    await self._launch(path, addresses)
+                    assert config.upstream_port is not None
+                    await self._launch(path, addresses, config.upstream_port)
                     if self._process is None or self._exit is None:
                         raise ProxyError("proxy_tun_failed")
                     await self._alive(self._process.wait_ready())
@@ -457,8 +468,7 @@ class ManagedTunnelManager:
                 raise ProxyError("proxy_configuration_error")
             if await self._secret(config) != password:
                 raise ProxyError("proxy_secret_unavailable")
-            http = proxy_url("http", config, addresses[0], password)
-            socks = proxy_url("socks5h", config, addresses[0], password)
+            environment = proxy_environment(config, addresses[0], password)
             if self._exit.done():
                 raise ProxyError("proxy_lost")
             await self._record(action, None)
@@ -468,12 +478,7 @@ class ManagedTunnelManager:
                 await self._fail(ProxyError("proxy_lost"), "proxy_lost")
                 self._arm_timer()
                 return
-            self._environment = {
-                "HTTP_PROXY": http,
-                "HTTPS_PROXY": http,
-                "ALL_PROXY": socks,
-                "NO_PROXY": "localhost,127.0.0.1,::1",
-            }
+            self._environment = environment
             self._password = password
             self._snapshot = replace(
                 self._snapshot,
