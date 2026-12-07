@@ -95,3 +95,24 @@ test('an HTTP page cannot start a plaintext admin socket', () => {
   expect(() => api.openAgySocket('login', () => {})).toThrow(ApiError);
   expect(construct).not.toHaveBeenCalled();
 });
+
+test('edits to log level preserve stored dotted masks and edited masks reach backend validation', async () => {
+  const patches: unknown[] = [];
+  let stored = { ...defaults, trusted_proxies: ['10.0.0.0/255.0.0.0', 'fe80::1%eth0/128'] };
+  mount('/admin/settings', (_url, init) => {
+    if (init.method === 'PATCH') {
+      const patch = JSON.parse(String(init.body));
+      patches.push(patch);
+      stored = { ...stored, ...patch };
+    }
+    return Response.json(stored);
+  });
+  await userEvent.selectOptions(await screen.findByLabelText('日志级别'), 'WARNING');
+  await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
+  expect(patches).toEqual([{ log_level: 'WARNING' }]);
+  const proxies = screen.getByLabelText('可信反向代理 CIDR');
+  expect(proxies).toHaveValue('10.0.0.0/255.0.0.0\nfe80::1%eth0/128');
+  fireEvent.change(proxies, { target: { value: '10.1.0.0/255.255.0.0\nfe80::1%eth0/128' } });
+  await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
+  expect(patches[1]).toEqual({ trusted_proxies: ['10.1.0.0/255.255.0.0', 'fe80::1%eth0/128'] });
+});

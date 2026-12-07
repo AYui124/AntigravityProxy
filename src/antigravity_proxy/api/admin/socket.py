@@ -8,12 +8,14 @@ from urllib.parse import urlsplit
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.api.admin.auth import COOKIE
 from antigravity_proxy.api.middleware import client_identity
 from antigravity_proxy.security.secrets import valid_csrf
 from antigravity_proxy.services.admin_auth import AuthError
 
 _FRAME_LIMIT = 8192
+_SESSION_CHECK_SECONDS = 2
 
 
 class SocketClose(Exception):
@@ -96,6 +98,25 @@ async def _prove(ws: WebSocket, token: str) -> None:
     raise SocketClose(4403, "invalid proof")
 
 
+async def _run_while_authenticated(
+    ws: WebSocket, token: str, handler: Callable[[WebSocket, str], Awaitable[None]]
+) -> None:
+    operation = asyncio.ensure_future(handler(ws, token))
+    try:
+        while True:
+            done, _ = await asyncio.wait((operation,), timeout=_SESSION_CHECK_SECONDS)
+            if done:
+                await operation
+                return
+            # This read also catches natural expiry while the CLI is silent.
+            # A stalled session store must not leave the child unsupervised.
+            async with asyncio.timeout(5):
+                await authenticate(ws, token)
+    finally:
+        operation.cancel()
+        await wait_for_cleanup(asyncio.gather(operation, return_exceptions=True))
+
+
 async def serve_admin_socket(
     ws: WebSocket, handler: Callable[[WebSocket, str], Awaitable[None]]
 ) -> None:
@@ -108,7 +129,7 @@ async def serve_admin_socket(
         await ws.accept()
         await _prove(ws, token)
         await authenticate(ws, token)
-        await handler(ws, token)
+        await _run_while_authenticated(ws, token, handler)
     except SocketClose as exc:
         code, reason = exc.code, exc.reason
     except (WebSocketDisconnect, OSError):

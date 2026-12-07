@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sys
+import threading
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -169,13 +170,16 @@ PRIVATE = "4/fake-private-sample"
 AUTH_URL = "https://accounts.google.com/o/oauth2/auth?state=fake-private-link"
 
 
-@pytest.mark.parametrize("action", ["submit", "cancel", "disconnect", "revoke", "bad"])
+@pytest.mark.parametrize(
+    "action", ["submit", "cancel", "disconnect", "revoke", "idle_revoke", "bad"]
+)
 def test_authenticated_socket_controls_only_its_child(web, action, monkeypatch, capsys):
     client, _ = web
     slot = client.app.state.agy_login
     home = slot.manager.locator.paths.cli_home
     pid_file = home / "pid"
     exits = []
+    exited = threading.Event()
 
     async def ready(_manager, lease):
         return AgyStatus("ready", AgyInstallation(Path(sys.executable), "fixture"))
@@ -200,6 +204,7 @@ sys.exit(0 if code == {PRIVATE!r} else 2)
                 yield term
         finally:
             exits.append(True)
+            exited.set()
 
     monkeypatch.setattr(AgyManager, "_status", ready)
     slot.opener = launch
@@ -218,14 +223,17 @@ sys.exit(0 if code == {PRIVATE!r} else 2)
         elif action == "cancel":
             ws.send_json({"type": "cancel"})
             assert ws.receive_json() == {"type": "status", "value": "cancelled"}
-        elif action == "revoke":
+        elif action in {"revoke", "idle_revoke"}:
             assert (
                 client.post(
                     "/admin/api/auth/logout", headers={"X-CSRF-Token": CSRF}
                 ).status_code
                 == 204
             )
-            ws.send_json({"type": "code", "code": PRIVATE})
+            if action == "idle_revoke":
+                assert exited.wait(6), "idle login child survived session revocation"
+            else:
+                ws.send_json({"type": "code", "code": PRIVATE})
             with pytest.raises(WebSocketDisconnect) as denied:
                 ws.receive_json()
             assert denied.value.code == 4401
@@ -412,3 +420,84 @@ def test_ambiguous_confirmation_rejected_before_manager_call(web, monkeypatch):
         with pytest.raises(WebSocketDisconnect) as denied:
             ws.receive_json()
         assert denied.value.code == 4400
+
+
+def test_quiet_mutation_stops_on_revocation_without_browser_activity(web, monkeypatch):
+    client, _ = web
+    started, stopped = threading.Event(), threading.Event()
+    starts = []
+
+    async def install(progress):
+        starts.append(True)
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(client.app.state.agy_manager, "install", install)
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        ws.send_json({"type": "install", "confirm": "true"})
+        assert started.wait(3)
+        client.post(
+            "/admin/api/auth/logout", headers={"X-CSRF-Token": CSRF}
+        ).raise_for_status()
+        assert stopped.wait(6), "revoked session retained a quiet installer"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 4401
+    assert starts == [True]
+    assert not client.app.state.agy_mutation.locked()
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_cancel_during_terminal_validation_preserves_settled_result(
+    web, monkeypatch, success
+):
+    from antigravity_proxy.api.admin import agy_lifecycle
+
+    client, _ = web
+    settled = asyncio.Event()
+    release = asyncio.Event()
+    checking, cancelled = threading.Event(), threading.Event()
+    authenticate = agy_lifecycle.authenticate
+    receive = agy_lifecycle.receive_frame
+
+    async def update(progress):
+        settled.set()
+        if success:
+            return AgyStatus("ready", None)
+        raise OSError("private native failure")
+
+    async def terminal_validation(ws, token):
+        if settled.is_set() and not checking.is_set():
+            checking.set()
+            await asyncio.wait_for(release.wait(), 5)
+        await authenticate(ws, token)
+
+    async def observe_frame(ws):
+        frame = await receive(ws)
+        if frame == {"type": "cancel"}:
+            cancelled.set()
+        return frame
+
+    monkeypatch.setattr(client.app.state.agy_manager, "update", update)
+    monkeypatch.setattr(agy_lifecycle, "authenticate", terminal_validation)
+    monkeypatch.setattr(agy_lifecycle, "receive_frame", observe_frame)
+    client.cookies.set(COOKIE, TOKEN)
+    with client.websocket_connect(LIFECYCLE, headers=ORIGIN.copy()) as ws:
+        ws.send_json({"type": "csrf", "token": CSRF})
+        ws.send_json({"type": "update", "confirm": "true"})
+        assert checking.wait(3)
+        ws.send_json({"type": "cancel"})
+        assert cancelled.wait(3)
+        client.portal.call(release.set)
+        assert ws.receive_json() == {
+            "type": "status",
+            "value": "completed" if success else "failed",
+        }
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000

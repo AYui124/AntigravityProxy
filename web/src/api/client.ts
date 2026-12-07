@@ -29,7 +29,7 @@ export class AdminApi {
     const refresh: Promise<void> = this.request<{ csrf_token: string }>('/auth/session')
       .then(({ csrf_token }) => {
         if (typeof csrf_token !== 'string' || !csrf_token) throw new ApiError(0);
-        this.setSession(csrf_token);
+        if (csrf_token !== this.csrf) this.setSession(csrf_token);
       })
       .finally(() => { if (this.refresh === refresh) this.refresh = undefined; });
     this.refresh = refresh;

@@ -34,13 +34,17 @@ async def _lifecycle(ws: WebSocket, token: str) -> None:
         return
     async with lock:
         manager: AgyManager = ws.app.state.agy_manager
-        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=8)
+        # A phase is published at most once. Reserve one slot for the final
+        # task outcome even when an authenticated sender is backpressured.
+        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=len(_PHASES) + 1)
+        phases: set[str] = set()
 
         def progress(phase: str) -> None:
-            if phase in _PHASES:
+            if phase in _PHASES and phase not in phases:
+                phases.add(phase)
                 queue.put_nowait(("progress", phase))
 
-        async def mutate() -> None:
+        async def mutate() -> str:
             try:
                 async with asyncio.timeout(420):
                     await (
@@ -49,10 +53,12 @@ async def _lifecycle(ws: WebSocket, token: str) -> None:
                         else manager.update(progress)
                     )
             except Exception:
-                outcome = "failed"
-            else:
-                outcome = "completed"
-            await queue.put(("status", outcome))
+                return "failed"
+            return "completed"
+
+        def finished(task: asyncio.Task[str]) -> None:
+            outcome = "cancelled" if task.cancelled() else task.result()
+            queue.put_nowait(("status", outcome))
 
         async def output() -> None:
             while True:
@@ -64,6 +70,7 @@ async def _lifecycle(ws: WebSocket, token: str) -> None:
                     return
 
         mutation = asyncio.create_task(mutate())
+        mutation.add_done_callback(finished)
         outbound = asyncio.create_task(output())
         inbound = asyncio.create_task(receive_frame(ws))
         try:
@@ -73,18 +80,14 @@ async def _lifecycle(ws: WebSocket, token: str) -> None:
             if inbound in done:
                 if await inbound != {"type": "cancel"}:
                     raise SocketClose(4400, "invalid message")
-            else:
-                await outbound
-                return
+                mutation.cancel()
+            await outbound
         finally:
             for task in (mutation, inbound, outbound):
                 task.cancel()
             await wait_for_cleanup(
                 asyncio.gather(mutation, inbound, outbound, return_exceptions=True)
             )
-        await authenticate(ws, token)
-        async with asyncio.timeout(5):
-            await ws.send_json({"type": "status", "value": "cancelled"})
 
 
 @router.websocket("/agy/lifecycle")

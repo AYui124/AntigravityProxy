@@ -12,18 +12,25 @@ const labels: Record<Numbers, string> = {
   probe_interval_seconds: '额度探测间隔（秒）', retention_days: '数据保留天数',
 };
 
+function ipv4Syntax(address: string) {
+  const octets = address.split('.');
+  return octets.length === 4 && octets.every(octet => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+}
+
 function networkSyntax(value: string) {
   const parts = value.split('/');
   if (parts.length > 2 || !parts[0]) return false;
   const [address, prefix] = parts;
   const ipv6 = address.includes(':');
-  if (prefix !== undefined && (!/^\d{1,3}$/.test(prefix) || Number(prefix) > (ipv6 ? 128 : 32))) return false;
+  if (prefix !== undefined) {
+    const prefixLength = /^\d{1,3}$/.test(prefix) && Number(prefix) <= (ipv6 ? 128 : 32);
+    if (!prefixLength && (ipv6 || !ipv4Syntax(prefix))) return false;
+  }
   if (ipv6) {
     if (!/^[0-9a-f:.]+$/i.test(address)) return false;
     try { new URL('https://[' + address + ']'); return true; } catch { return false; }
   }
-  const octets = address.split('.');
-  return octets.length === 4 && octets.every(octet => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+  return ipv4Syntax(address);
 }
 
 function SettingsForm({ initial }: { initial: Settings }) {
@@ -40,7 +47,9 @@ function SettingsForm({ initial }: { initial: Settings }) {
   const [feedback, setFeedback] = useState('');
   const [saved, setSaved] = useState(false);
   const networks = proxies.split('\n').map(line => line.trim()).filter(Boolean);
-  const invalidNetwork = networks.some(value => !networkSyntax(value));
+  const networksChanged = networks.join('\n') !== baseline.trusted_proxies.join('\n');
+  const invalidNetwork = networksChanged && networks.some(value =>
+    !baseline.trusted_proxies.includes(value) && !networkSyntax(value));
   function valid(key: Numbers) {
     const text = numbers[key];
     return /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) && Number(text) > 0;
@@ -54,7 +63,7 @@ function SettingsForm({ initial }: { initial: Settings }) {
     const patch: Partial<Settings> = {};
     for (const key of keys) if (baseline[key] !== Number(numbers[key])) patch[key] = Number(numbers[key]);
     if (level !== baseline.log_level) patch.log_level = level;
-    if (networks.join('\n') !== baseline.trusted_proxies.join('\n')) patch.trusted_proxies = networks;
+    if (networksChanged) patch.trusted_proxies = networks;
     if (!Object.keys(patch).length) { setFeedback('设置没有更改。'); return; }
     setSaving(true);
     try {

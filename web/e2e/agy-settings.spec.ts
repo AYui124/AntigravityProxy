@@ -63,11 +63,19 @@ test('confirmed lifecycle, one-time account login and settings over real HTTPS a
       await page.screenshot({ path: testInfo.outputPath('settings-' + width + '.png'), fullPage: true });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     }
+    await page.getByLabel('可信反向代理 CIDR').fill('10.0.0.0/255.0.0.0');
     await page.getByLabel('数据保留天数').fill('41');
     await page.getByRole('button', { name: '保存设置' }).click();
     await expect(page.getByText(/设置已保存/)).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('数据保留天数')).toHaveValue('41');
+    await expect(page.getByLabel('可信反向代理 CIDR')).toHaveValue('10.0.0.0/255.0.0.0');
+    await page.getByLabel('日志级别').selectOption('WARNING');
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await expect(page.getByText(/设置已保存/)).toBeVisible();
+    await page.reload();
+    await expect(page.getByLabel('日志级别')).toHaveValue('WARNING');
+    await expect(page.getByLabel('可信反向代理 CIDR')).toHaveValue('10.0.0.0/255.0.0.0');
     expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, history.state, location.href]))).not.toContain('fixture-authorization');
 
     await page.goto(url + '/admin/agy');
@@ -77,10 +85,11 @@ test('confirmed lifecycle, one-time account login and settings over real HTTPS a
     await otherTab.goto(url + '/admin');
     await otherTab.getByRole('button', { name: '退出登录' }).click();
     await expect(otherTab).toHaveURL(url + '/admin/login');
-    await page.getByRole('button', { name: '提交授权码' }).click();
-    await expect(page).toHaveURL(url + '/admin/login');
+    await expect(page).toHaveURL(url + '/admin/login', { timeout: 8_000 });
     await expect(page.getByLabel('管理员密码')).toHaveValue('');
     await expect(page.getByLabel('一次性授权码')).toHaveCount(0);
+    await expect(page.getByRole('link', { name: '前往 Google 授权' })).toHaveCount(0);
+    expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, history.state, location.href]))).not.toContain('discard-on-revocation');
   } finally {
     lines.close();
     server.stdin.end();
