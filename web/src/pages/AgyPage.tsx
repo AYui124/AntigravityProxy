@@ -7,10 +7,11 @@ import { useAuth } from '../auth/AuthProvider';
 import { InstallProgress } from '../features/agy/InstallProgress';
 import { LoginTerminal } from '../features/agy/LoginTerminal';
 import { ManagedProxyStatus } from '../features/managedProxy/ManagedProxyStatus';
+import { networkCheckLabel } from '../features/managedProxy/api';
 
 type Installation = { state: 'ready' | 'missing'; path: string | null; version: string | null; acp: boolean };
 type Window = { remaining: number | null; limit: number | null; reset_at: string | null };
-type Readiness = { phase: string; runtime_ready: boolean; network_ready: boolean; auth: string; quota: string; account: string }
+type Readiness = { phase: string; network_error: string | null; runtime_ready: boolean; network_ready: boolean; auth: string; quota: string; account: string }
   & Record<'helper' | 'route' | 'dns' | 'https', boolean | null>;
 type Health = { model_count: number | null; last_success: string | null; consecutive_failures: number; readiness: Readiness;
   usage: { five_hour: Window | null; weekly: Window | null } };
@@ -40,8 +41,8 @@ function Diagnostics({ data, restored }: { data: Health; restored: boolean }) {
   const checks = [['路由', 'route'], ['DNS', 'dns'], ['HTTPS', 'https'], ['辅助程序', 'helper']] as const;
   const account = view.auth === 'required' ? '需要重新登录' : view.auth === 'authenticated' ? '已认证' : '待确认';
   const quota = view.quota === 'exhausted' ? '已耗尽' : view.quota === 'available' ? '可用' : '待确认';
-  const checksAndAccount = [...checks.map(([name, key]) => [name, view[key] === null
-    ? view.phase === 'disabled' ? '直连模式' : '待检测' : view[key] ? '通过' : '未通过']), ['账号认证', account], ['账号额度', quota]];
+  const checksAndAccount = [...checks.map(([name, key]) => [name, networkCheckLabel(view.phase, view.network_error, key,
+    view[key], view.phase === 'disabled' ? '直连模式' : view[key] === null ? '待检测' : '未通过')]), ['账号认证', account], ['账号额度', quota]];
   return <>
     {view.quota === 'exhausted' && <Alert color="orange" title="额度耗尽，已暂停新任务">运行中的任务继续。额度恢复后可提交新任务。</Alert>}
     {view.account === 'unavailable' && <Alert color="orange">上游账号不可用</Alert>}

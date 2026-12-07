@@ -20,9 +20,11 @@ function view(phase = 'disabled', error: string | null = null, platform = 'win32
 }
 type View = ReturnType<typeof view>;
 type Handler = (path: string, req: RequestInit) => Response | Promise<Response>;
-function mount(current: View, mutate?: Handler) {
+function mount(current: View, mutate?: Handler, read?: (path: string) => Response | undefined) {
   const client = new QueryClient();
   vi.stubGlobal('fetch', async (path: string, req: RequestInit) => {
+    const overridden = req.method === 'GET' && read?.(path);
+    if (overridden) return overridden;
     switch (path) {
       case '/admin/api/auth/session': return Response.json({ csrf_token: 'session-proof' });
       case '/admin/api/auth/login': return Response.json({ pending_id: 'challenge' });
@@ -31,6 +33,7 @@ function mount(current: View, mutate?: Handler) {
         probe_interval_seconds: 900, retention_days: 30, trusted_proxies: [], log_level: 'INFO' });
       case '/admin/api/managed-proxy': return Response.json(current);
       case '/admin/api/agy/health': return Response.json({ readiness: { auth: 'authenticated', quota: 'exhausted' } });
+      case '/admin/api/agy/readiness': return Response.json({ auth: 'authenticated', quota: 'exhausted' });
     }
     return mutate?.(path, req) ?? new Response(null, { status: 404 });
   });
@@ -63,10 +66,11 @@ const operations = [
 for (const [label, method, suffix, phase, payload] of operations) {
   test.each([true, false])(label + ' clears private input, including in-flight cache (success=%s)', async success => {
     let resolve!: (reply: Response) => void;
-    const requests: [string, string | undefined, unknown, string | null][] = [];
+    const requests: [string, string | undefined, unknown, string | null, string][] = [];
     const state = view(phase, null, 'win32', method === 'DELETE');
     const client = mount(state, (path, req) => {
-      requests.push([path, req.method, JSON.parse(String(req.body ?? '{}')), new Headers(req.headers).get('X-CSRF-Token')]);
+      requests.push([path, req.method, JSON.parse(String(req.body ?? '{}')), new Headers(req.headers).get('X-CSRF-Token'),
+        (screen.getByLabelText('代理密码') as HTMLInputElement).value]);
       return new Promise<Response>(r => { resolve = r; });
     });
     const password = await screen.findByLabelText('代理密码');
@@ -82,7 +86,7 @@ for (const [label, method, suffix, phase, payload] of operations) {
       expect(screen.getByText('正在启用并验证…')).toBeInTheDocument();
     }
     if (suffix === 'test') expect(screen.getByText('正在测试上游…')).toBeInTheDocument();
-    expect(requests).toEqual([['/admin/api/managed-proxy/' + suffix, method, payload, 'session-proof']]);
+    expect(requests).toEqual([['/admin/api/managed-proxy/' + suffix, method, payload, 'session-proof', '']]);
     expect(password).toHaveValue('');
     expectNoRetention(client);
     await act(async () => resolve(success ? Response.json({ ...state, test: { ...state.snapshot.checks, upstream: true } })
@@ -129,7 +133,7 @@ test('only public fields and a verified helper version enter the status cache', 
   Object.assign(noisy.config, { password: secret, username: privateDetail, password_secret_ref: secret });
   Object.assign(noisy.snapshot, { helper_version: privateDetail, output: secret });
   Object.assign(noisy.snapshot.checks, { external_ip: secret });
-  const client = mount(noisy, () => Response.json(noisy));
+  const client = mount(noisy, () => Response.json({ ...noisy, test: { ...view().snapshot.checks, upstream: true } }));
   await screen.findByText('网络就绪');
   expectNoRetention(client);
   expect(document.body).not.toHaveTextContent(privateDetail);
@@ -191,4 +195,109 @@ test('a completed proxy save preserves a retention edit made while the request w
   fireEvent.change(await screen.findByLabelText('验证码'), { target: { value: '123456' } });
   fireEvent.click(screen.getByRole('button', { name: '登录' }));
   expect(await screen.findByLabelText('数据保留天数')).toHaveValue('49');
+});
+
+test.each([
+  ['config', 'upstream_port', secret], ['config', 'upstream_port', 65536], ['config', 'upstream_port', 1.5],
+  ['config', 'probe_interval_seconds', 9], ['config', 'connect_timeout_seconds', 31], ['config', 'probe_timeout_seconds', 0],
+  ['config', 'enabled', secret], ['config', 'password_configured', secret], ['config', 'username_configured', secret],
+  ['config', 'upstream_host', 'bad..host'], ['config', 'probe_url', ['https://valid.example']],
+  ['config', 'remote_dns_url', 'https://dns.example:0/dns-query'], ['config', 'probe_url', 'https://bad..example/'],
+  ['config', 'probe_url', 'https://[face]/check'],
+  ['snapshot', 'duration_ms', { output: secret }], ['snapshot', 'last_success_at', secret], ['snapshot', 'last_failure_at', [secret]],
+  ['snapshot', 'phase', ['ready']], ['snapshot', 'error_code', ['proxy_lost']],
+  ['checks', 'duration_ms', -1], ['checks', 'error_code', ['proxy_lost']], ['checks', 'helper', secret],
+  ['checks', 'dns', secret], ['checks', 'route', secret], ['checks', 'https', secret], ['checks', 'upstream', secret],
+] as const)('rejects malformed %s.%s before caching', async (group, field, malformed) => {
+  const status = view();
+  Object.assign(group === 'checks' ? status.snapshot.checks : status[group], { [field]: malformed });
+  const client = mount(status);
+  await waitFor(() => expect(client.getQueryState(['managed-proxy'])?.fetchStatus).toBe('idle'));
+  expect(client.getQueryData(['managed-proxy'])).toBeUndefined();
+  expect(document.body).not.toHaveTextContent(secret);
+  expectNoRetention(client);
+});
+
+test('settings reads only the account and quota enums from readiness', async () => {
+  const paths: string[] = [];
+  const client = mount(view(), undefined, path => {
+    if (!path.includes('/agy/')) return;
+    paths.push(path);
+    const values = { phase: 'ready', network_ready: true, runtime_ready: false, helper: true, route: true, dns: true, https: true,
+      network_error: null, auth: 'authenticated', account: 'exhausted', quota: 'exhausted', extra: secret };
+    return Response.json(path.endsWith('/health') ? { readiness: values, private_text: secret } : values);
+  });
+  expect(await screen.findByText('已耗尽')).toBeVisible();
+  expect(paths).toEqual(['/admin/api/agy/readiness']);
+  expect(client.getQueryData(['agy', 'health'])).toBeUndefined();
+  expectNoRetention(client);
+});
+
+test('valid IPv6, IDN URLs, UTC timestamps and timing limits remain editable', async () => {
+  const current = view('ready');
+  Object.assign(current.config, { upstream_host: '2001:db8::1', upstream_port: 65535,
+    remote_dns_url: 'https://bücher.example:8443/dns-query', probe_url: 'https://[2001:db8::2]/generate_204?test=1',
+    probe_interval_seconds: 300, connect_timeout_seconds: 1, probe_timeout_seconds: 30 });
+  Object.assign(current.snapshot, { last_success_at: '2026-12-07T12:23:45.123456Z', last_failure_at: '2026-12-07T13:23:45+01:00' });
+  const client = mount(current);
+  expect(await screen.findByText('[2001:db8::1]:65535')).toBeVisible();
+  expect(client.getQueryData(['managed-proxy'])).toEqual(current);
+});
+
+test('unrecognized readiness enums cannot survive in cache or diagnostics', async () => {
+  const client = mount(view(), undefined, path => path.includes('/agy/')
+    ? Response.json({ auth: secret, quota: { private_detail: secret }, readiness: { auth: secret, quota: secret } }) : undefined);
+  await screen.findByLabelText('代理密码');
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expectNoRetention(client);
+  expect(document.body).not.toHaveTextContent(secret);
+});
+
+test('route restoration failure overrides the previously successful probes', async () => {
+  const failed = view('ready');
+  failed.snapshot.phase = 'error';
+  failed.snapshot.error_code = 'proxy_route_failed';
+  mount(failed);
+  await screen.findByText(/路由恢复未确认/);
+  expect(screen.getByText('路由', { exact: true }).parentElement).toHaveTextContent('恢复未确认');
+  for (const name of ['辅助程序', 'DNS', 'HTTPS']) {
+    expect(screen.getByText(name, { exact: true }).parentElement).toHaveTextContent('上次通过');
+  }
+  expect(screen.queryByText('通过', { exact: true })).toBeNull();
+});
+
+test.each([
+  ['missing', undefined], ['negative', { ...view().snapshot.checks, upstream: false }],
+  ['partial', { upstream: true }], ['failed', { ...view().snapshot.checks, upstream: true, error_code: 'proxy_upstream_unreachable' }],
+  ['malformed', { ...view().snapshot.checks, upstream: true, helper: secret }],
+])('requires valid affirmative upstream evidence for a %s test result', async (_name, result) => {
+  mount(view(), () => Response.json({ ...view(), test: result }));
+  fireEvent.click(await screen.findByRole('button', { name: '仅测试上游' }));
+  await waitFor(() => expect(screen.getByLabelText('代理密码')).toBeEnabled());
+  expect(screen.queryByText(/上游连接成功/)).toBeNull();
+  expect(screen.getByText(/请求未完成|上游测试未通过/)).toBeVisible();
+});
+
+test('a failed background read keeps the active write alive and reconciles current status', async () => {
+  let finish!: (reply: Response) => void;
+  let signal: AbortSignal | null | undefined;
+  let polls = 0;
+  const ready = view('ready');
+  const client = mount(ready, (_path, req) => {
+    signal = req.signal;
+    return new Promise(resolve => { finish = resolve; });
+  }, path => {
+    if (!path.endsWith('/managed-proxy')) return;
+    polls++;
+    return polls === 2 ? new Response(null, { status: 503 }) : Response.json(polls === 1 ? ready : view());
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '停用代理' }));
+  await act(async () => { await client.refetchQueries({ queryKey: ['managed-proxy'] }); });
+  await waitFor(() => expect(client.getQueryState(['managed-proxy'])?.status).toBe('error'));
+  expect(signal?.aborted).toBe(false);
+  expect(await screen.findByText(/上次读取/)).toBeVisible();
+  await act(async () => finish(Response.json(view())));
+  expect(await screen.findByText(/路由已恢复/)).toBeVisible();
+  expect(await screen.findByText('已停用')).toBeVisible();
+  await waitFor(() => expect(polls).toBeGreaterThanOrEqual(3));
 });

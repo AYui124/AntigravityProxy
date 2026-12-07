@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { useLocation } from 'react-router';
 import { ApiError, errorMessage } from '../../api/client';
 import { useAuth } from '../../auth/AuthProvider';
-import { diagnostic, problems, proxyKey, publicView, root, useProxyStatus, type ProxyView } from './api';
+import { diagnostic, problems, proxyKey, publicView, readinessKey, root, useProxyStatus, type ProxyView } from './api';
 import type { ProxyDraft } from './draft';
 import { StatusChecks, StatusLine } from './ManagedProxyStatus';
 
@@ -26,7 +26,7 @@ const timing = [
 ] as const;
 type Field = keyof ProxyDraft;
 
-function ProxyForm({ view }: { view: ProxyView }) {
+function ProxyForm({ view, stale }: { view: ProxyView; stale: boolean }) {
   const { api, proxyDraft, rememberProxyDraft } = useAuth();
   const client = useQueryClient();
   const [edits, setEdits] = useState<ProxyDraft>(proxyDraft);
@@ -39,7 +39,7 @@ function ProxyForm({ view }: { view: ProxyView }) {
   const active = useRef<AbortController | null>(null);
   const { config, platform, snapshot } = view;
   const disabled = snapshot.phase === 'disabled';
-  const locked = !!busy || ['starting', 'verifying', 'degraded', 'stopping'].includes(snapshot.phase);
+  const locked = stale || !!busy || ['starting', 'verifying', 'degraded', 'stopping'].includes(snapshot.phase);
   const dirty = Object.keys(edits).length > 0 || !!username || removeUsername;
   useEffect(() => {
     const abort = () => { active.current?.abort(); active.current = null; };
@@ -81,7 +81,8 @@ function ProxyForm({ view }: { view: ProxyView }) {
     if (action === 'config' || action === 'test') body = configPatch();
     if (action === 'set') body = { password };
     if (action === 'enable') body = { confirm_global_route: platform === 'win32' };
-    setPassword(''); setConfirm(false); setFeedback(null);
+    flushSync(() => setPassword(''));
+    setConfirm(false); setFeedback(null);
     if (body === null) {
       setFeedback({ failed: true, text: '请核对端口和超时范围。' });
       return;
@@ -92,10 +93,13 @@ function ProxyForm({ view }: { view: ProxyView }) {
     const [method, path, message] = actions[action];
     setBusy(action);
     try {
-      const result = await api.request<ProxyView>(root + path, { method, body, signal, errorCodes: Object.keys(problems) });
+      const result = await api.request<unknown>(root + path, { method, body, signal, errorCodes: Object.keys(problems) });
+      const latest = publicView(result, action === 'test');
+      const reconcile = client.getQueryState(proxyKey)?.status === 'error';
       await client.cancelQueries({ queryKey: proxyKey });
       if (signal.aborted) return;
-      client.setQueryData(proxyKey, publicView(result));
+      client.setQueryData(proxyKey, latest);
+      if (reconcile) void client.invalidateQueries({ queryKey: proxyKey });
       if (action === 'config') {
         setEdits({}); setUsername(''); setRemoveUsername(false);
         rememberProxyDraft({});
@@ -110,7 +114,10 @@ function ProxyForm({ view }: { view: ProxyView }) {
     } finally {
       if (!signal.aborted) {
         active.current = null; setBusy(null);
-        if (action !== 'test') void client.invalidateQueries({ queryKey: ['agy', 'health'] });
+        if (action !== 'test') {
+          void client.invalidateQueries({ queryKey: readinessKey });
+          void client.invalidateQueries({ queryKey: ['agy', 'health'] });
+        }
       }
     }
   }
@@ -175,8 +182,11 @@ export function ManagedProxyPanel({ settingsLoaded }: { settingsLoaded: boolean 
   }, [loaded, settingsLoaded, location.hash, location.key]);
   return <Card component="section" id="managed-proxy" aria-label="受管代理" withBorder padding="lg"><Stack gap="lg">
     <Title ref={heading} tabIndex={-1} order={2} size="h3">受管代理</Title>
-    {status.isError ? <Alert color="orange"><Stack align="flex-start">无法读取受管代理状态。
+    {status.isError && <Alert color="orange"><Stack align="flex-start">
+      {status.data ? '代理状态刷新失败。当前显示上次读取的状态。' : '无法读取受管代理状态。'}
       <Button variant="light" onClick={() => void status.refetch()}>重读代理状态</Button></Stack></Alert>
-      : status.data ? <ProxyForm key={location.key} view={status.data} /> : <Text role="status">正在读取代理状态…</Text>}
+    }
+    {status.data ? <ProxyForm key={location.key} view={status.data} stale={status.isError} />
+      : status.isLoading && <Text role="status">正在读取代理状态…</Text>}
   </Stack></Card>;
 }

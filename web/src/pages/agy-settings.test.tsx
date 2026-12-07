@@ -132,3 +132,11 @@ test('an invalid network receives fixed validation feedback and remains editable
   expect(proxies).toBeEnabled();
   expect(proxies).toHaveValue('invalid-network');
 });
+
+test('agy diagnostic checks distinguish route restoration failure from historical probe passes', async () => {
+  const snapshot = health();
+  const readiness = { ...snapshot.readiness, phase: 'error', network_error: 'proxy_route_failed', network_ready: false, runtime_ready: false, dns: true };
+  mount('/admin/agy', url => Response.json(url.endsWith('/status') ? installed : { ...snapshot, readiness }));
+  expect((await screen.findByText('路由', { exact: true })).parentElement).toHaveTextContent('恢复未确认');
+  expect(screen.getByText('HTTPS', { exact: true }).parentElement).toHaveTextContent('上次通过');
+});

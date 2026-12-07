@@ -48,35 +48,124 @@ export function diagnostic(code: string | null | undefined, platform: Platform, 
   return message + '（' + code + '）';
 }
 
-function publicCode(code: ProxyCode | null) {
-  return code && Object.hasOwn(problems, code) ? code : null;
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ApiError(0);
+  return value as Record<string, unknown>;
 }
 
-// Both status reads and operation results cross the same cache boundary.
-export function publicView(view: ProxyView): ProxyView {
-  if (!view?.config || !view.snapshot?.checks || !Object.hasOwn(phases, view.snapshot.phase)
-      || !['linux', 'win32'].includes(view.platform)) throw new ApiError(0);
-  const { platform, config, snapshot } = view;
-  const { enabled, upstream_host, upstream_port, username_configured, password_configured, remote_dns_url,
-    probe_url, probe_interval_seconds, connect_timeout_seconds, probe_timeout_seconds } = config;
-  if (upstream_host !== null && (typeof upstream_host !== 'string' || !/^[a-z\d.:-]+$/i.test(upstream_host))) throw new ApiError(0);
-  for (const value of [remote_dns_url, probe_url]) {
-    if (!URL.canParse(value)) throw new ApiError(0);
-    const url = new URL(value);
-    if (url.protocol !== 'https:' || url.username || url.password) throw new ApiError(0);
+function bool(value: unknown) {
+  if (typeof value !== 'boolean') throw new ApiError(0);
+  return value;
+}
+
+function integer(value: unknown, min: number, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) throw new ApiError(0);
+  return value;
+}
+
+function knownKey<T extends string>(value: unknown, choices: Record<T, string>): T {
+  if (typeof value !== 'string' || !Object.hasOwn(choices, value)) throw new ApiError(0);
+  return value as T;
+}
+
+function code(value: unknown) {
+  return value === null ? null : knownKey(value, problems);
+}
+
+function host(value: unknown) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !value || value.length > 253) throw new ApiError(0);
+  if (value.includes(':')) {
+    if (!/^[a-f\d:.]+$/i.test(value) || !URL.canParse('http://[' + value + ']')) throw new ApiError(0);
+  } else {
+    const labels = value.split('.');
+    if (labels.every(label => /^(?:\d+|0x[\da-f]+)$/i.test(label))) {
+      if (labels.length !== 4 || labels.some(n => !/^(?:0|[1-9]\d{0,2})$/.test(n) || Number(n) > 255)) throw new ApiError(0);
+    } else if (labels.some(label => !/^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(label))) throw new ApiError(0);
   }
-  const { phase, last_success_at, last_failure_at, duration_ms, helper_version, checks } = snapshot;
-  const { helper, dns, route, https, upstream } = checks;
+  return value;
+}
+
+function httpsUrl(value: unknown) {
+  if (typeof value !== 'string' || /[\p{Cc}\s\\]/u.test(value)) throw new ApiError(0);
+  const authority = /^https:\/\/(\[[\da-f:.]+\]|[^:/?#@%[\]]+)(?::(\d*))?(?=[/?#]|$)/i.exec(value);
+  if (!authority) throw new ApiError(0);
+  if (authority[2]) integer(Number(authority[2]), 1, 65535);
+  let name = authority[1].replace(/^\[|\]$|\.$/g, '');
+  // The backend retains Unicode in DNS/probe URLs and normalizes the endpoint.
+  if (authority[1].startsWith('[') || /[^\p{ASCII}]/u.test(name)) {
+    if (!URL.canParse(value)) throw new ApiError(0);
+    name = new URL(value).hostname.replace(/^\[|\]$|\.$/g, '');
+  }
+  host(name);
+  return value;
+}
+
+function time(value: unknown) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value)
+      || !Number.isFinite(Date.parse(value))) throw new ApiError(0);
+  const date = value.slice(0, 10);
+  if (new Date(date).toISOString().slice(0, 10) !== date) throw new ApiError(0);
+  return value;
+}
+
+function probeSummary(value: unknown): Checks {
+  const check = record(value);
+  return { helper: bool(check.helper), route: bool(check.route), dns: bool(check.dns), https: bool(check.https),
+    upstream: bool(check.upstream), error_code: code(check.error_code), duration_ms: integer(check.duration_ms, 0) };
+}
+
+// Only freshly constructed public objects cross the cache boundary.
+export function publicView(value: unknown, requireUpstreamTest = false): ProxyView {
+  const view = record(value);
+  const config = record(view.config);
+  const snapshot = record(view.snapshot);
+  if (view.platform !== 'linux' && view.platform !== 'win32') throw new ApiError(0);
+  if (requireUpstreamTest) {
+    const test = probeSummary(view.test);
+    if (!test.upstream || test.error_code !== null) throw new ApiError(0);
+  }
+  const version = snapshot.helper_version;
   return {
-    platform, config: { enabled, upstream_host, upstream_port, username_configured, password_configured,
-      remote_dns_url, probe_url, probe_interval_seconds, connect_timeout_seconds, probe_timeout_seconds },
-    snapshot: { phase, last_success_at, last_failure_at, duration_ms, error_code: publicCode(snapshot.error_code),
-      helper_version: helper_version && /^\d+\.\d+\.\d+$/.test(helper_version) ? helper_version : null,
-      checks: { helper, dns, route, https, upstream, duration_ms: checks.duration_ms, error_code: publicCode(checks.error_code) } },
+    platform: view.platform,
+    config: {
+      enabled: bool(config.enabled), upstream_host: host(config.upstream_host),
+      upstream_port: config.upstream_port === null ? null : integer(config.upstream_port, 1, 65535),
+      username_configured: bool(config.username_configured), password_configured: bool(config.password_configured),
+      remote_dns_url: httpsUrl(config.remote_dns_url), probe_url: httpsUrl(config.probe_url),
+      probe_interval_seconds: integer(config.probe_interval_seconds, 10, 300),
+      connect_timeout_seconds: integer(config.connect_timeout_seconds, 1, 30),
+      probe_timeout_seconds: integer(config.probe_timeout_seconds, 1, 30),
+    },
+    snapshot: {
+      phase: knownKey(snapshot.phase, phases), error_code: code(snapshot.error_code),
+      last_success_at: time(snapshot.last_success_at), last_failure_at: time(snapshot.last_failure_at),
+      helper_version: typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : null,
+      duration_ms: integer(snapshot.duration_ms, 0), checks: probeSummary(snapshot.checks),
+    },
   };
 }
+
+export function networkCheckLabel(phase: string, error: string | null, key: string, passed: boolean | null, fallback: string) {
+  if (phase === 'error' && error === 'proxy_route_failed' && key === 'route') return '恢复未确认';
+  if (phase === 'disabled' || !passed) return fallback;
+  return phase === 'ready' ? '通过' : '上次通过';
+}
+
+export const readinessKey = ['agy', 'readiness', 'account-quota'] as const;
+export function useAccountReadiness() {
+  const { api } = useAuth();
+  return useQuery({ queryKey: readinessKey, queryFn: async ({ signal }) => {
+    const { auth, quota } = record(await api.request<unknown>('/agy/readiness', { signal }));
+    if (auth !== 'authenticated' && auth !== 'required' && auth !== 'unknown') throw new ApiError(0);
+    if (quota !== 'available' && quota !== 'exhausted' && quota !== 'unknown') throw new ApiError(0);
+    return { auth, quota };
+  }, retry: false, refetchInterval: 5000 });
+}
+
 export function useProxyStatus() {
   const { api } = useAuth();
-  return useQuery({ queryKey: proxyKey, queryFn: ({ signal }) => api.request<ProxyView>(root, { signal }).then(publicView),
+  return useQuery({ queryKey: proxyKey, queryFn: ({ signal }) => api.request<unknown>(root, { signal }).then(publicView),
     retry: false, gcTime: 0, refetchInterval: 5000 });
 }
