@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from api.test_admin_managed_proxy import sign_in
 from fastapi.testclient import TestClient
+from managed_proxy.fakes import Keyring, Network, Platform, config
 
 from antigravity_proxy.acp import process
 from antigravity_proxy.acp.client import SessionUpdateTransport
@@ -15,6 +16,8 @@ from antigravity_proxy.agy.manager import AgyManager
 from antigravity_proxy.agy.types import CommandResult
 from antigravity_proxy.db.models import ApiKey, Workspace
 from antigravity_proxy.main import create_app
+from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.probes import TunnelProbes
 from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 from antigravity_proxy.settings import Settings
@@ -59,7 +62,21 @@ def runtime_app(tmp_path, monkeypatch):
 
     monkeypatch.setattr(process, "_open_service", spawn)
     tokens = []
-    return create_app(settings, output_sink=tokens.append), replies, tokens
+    platform = Platform()
+    network = Network(platform)
+    return (
+        create_app(
+            settings,
+            output_sink=tokens.append,
+            platform_factory=lambda *_: platform,
+            probe_factory=lambda: TunnelProbes(
+                resolve=network.resolve, request=network.request
+            ),
+            store_factory=lambda: CredentialStore(Keyring()),
+        ),
+        replies,
+        tokens,
+    )
 
 
 def test_admin_read_refresh_csrf_and_alias_status(runtime_app):
@@ -258,3 +275,141 @@ async def test_real_agy_authenticated_readonly_smoke():
         assert usage.returncode == 0 and status in {"available", "exhausted"}
     finally:
         await engine.dispose()
+
+
+def test_authenticated_readiness_is_cached_and_omits_vendor_evidence(runtime_app):
+    app, replies, tokens = runtime_app
+    base = "/admin/api/agy"
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get(base + "/readiness").status_code == 401
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        replies[USAGE] = json.dumps(
+            {"error": {"code": "UNAUTHENTICATED"}, "203.0.113.19-secret-user": 11}
+        )
+        health = client.post(base + "/refresh")
+        assert health.status_code == 200
+        assert "203.0.113.19" not in health.text
+        replies.clear()
+        cached = client.get(base + "/health").json()
+        view = client.get(base + "/readiness").json()
+        assert cached["readiness"] == view
+        assert view["network_ready"] and not view["runtime_ready"]
+        assert view["phase"] == "disabled"
+        assert all(view[key] is None for key in ("route", "dns", "https", "helper"))
+        assert view["auth"] == "required" and view["quota"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_outage_reaps_acp_and_never_replays_a_queued_prompt(
+    runtime_app, tmp_path
+):
+    app, _, _ = runtime_app
+    async with app.router.lifespan_context(app), asyncio.timeout(12):
+        scheduler, tunnel = app.state.scheduler, app.state.managed_proxy
+        workspace = ResolvedWorkspace("work", "work", tmp_path, tmp_path)
+        async with app.state.session_factory.begin() as db:
+            db.add(ApiKey(id="key", name="key", prefix="key", key_hash="key"))
+            db.add(Workspace(id="work", name="work", path=str(tmp_path)))
+
+        def spec(name, content):
+            return TaskSpec(name, "key", workspace, "responses", content, "gemini")
+
+        handles = []
+        streams = []
+        for i in range(3):
+            handle = await scheduler.submit(spec(str(i), "hold"))
+            handles.append(handle)
+            stream = handle.events()
+            streams.append(stream)
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+        queued = await scheduler.submit(spec("queued", "never-send"))
+        tunnel.platform.faults["route"] = "proxy_route_failed"
+        assert (await tunnel.apply(config(), None, True)).phase == "suspended"
+        outcomes = [await handle.wait() for handle in [*handles, queued]]
+        assert outcomes == [TaskError("proxy_lost")] * 4
+        assert not scheduler.snapshot().running and not scheduler.snapshot().queued
+        assert not scheduler._manager.process.supervising
+        with pytest.raises(SchedulerError, match="proxy_route_failed"):
+            await scheduler.submit(spec("denied", "never-send"))
+        view = await app.state.agy_monitor.runtime_readiness()
+        assert view.helper and view.dns and not view.route and not view.https
+        assert view.network_error == "proxy_route_failed" and not view.runtime_ready
+        assert (await tunnel.disable()).phase == "disabled"
+        fresh = await scheduler.submit(spec("fresh", "tools"))
+        assert isinstance(await fresh.wait(), TaskCompleted)
+        assert await queued.wait() == TaskError("proxy_lost")
+        lines = (app.state.paths.cli_home / "requests.jsonl").read_text().splitlines()
+        prompts = [
+            msg["params"]["prompt"][0]["text"]
+            for line in lines
+            if (msg := json.loads(line))["method"] == "session/prompt"
+        ]
+        assert prompts == ["hold", "hold", "hold", "tools"]
+        for stream in streams:
+            await stream.aclose()
+
+
+def test_cached_admin_checks_follow_failed_route_and_verified_recovery(runtime_app):
+    app, _, tokens = runtime_app
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        root = "/admin/api/managed-proxy"
+        client.patch(
+            root + "/config",
+            json={
+                "upstream_host": "mixed.example",
+                "upstream_port": 1080,
+                "username": "private-user",
+            },
+        ).raise_for_status()
+        client.put(
+            root + "/password", json={"password": "private-pass"}
+        ).raise_for_status()
+        platform = app.state.managed_proxy.platform
+        platform.faults["route"] = "proxy_route_failed"
+        assert (
+            client.post(
+                root + "/enable", json={"confirm_global_route": True}
+            ).status_code
+            == 503
+        )
+        response = client.get("/admin/api/agy/health")
+        response.raise_for_status()
+        view = response.json()["readiness"]
+        assert [view[k] for k in ("helper", "dns", "route", "https")] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+        assert view["auth"] == "authenticated" and view["quota"] == "available"
+        assert (
+            not view["runtime_ready"] and view["network_error"] == "proxy_route_failed"
+        )
+        assert all(
+            marker not in response.text
+            for marker in (
+                "private-user",
+                "private-pass",
+                "mixed.example",
+                "192.0.2.44",
+                "203.0.113.8",
+                "managed-proxy-upstream",
+            )
+        )
+        platform.faults.clear()
+        client.post(root + "/retry").raise_for_status()
+        view = client.get("/admin/api/agy/readiness").json()
+        assert all(
+            view[k]
+            for k in (
+                "network_ready",
+                "runtime_ready",
+                "helper",
+                "dns",
+                "route",
+                "https",
+            )
+        )
+        assert view["network_error"] is None

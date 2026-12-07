@@ -484,8 +484,11 @@ async def test_submitter_disconnect_during_admission_does_not_launch_ordinary_pr
             )
 
 
+@pytest.mark.parametrize("outage", [False, True], ids=["quota", "outage"])
 @pytest.mark.parametrize("already_sent", [False, True])
-async def test_quota_at_acp_send_boundary(runtime, monkeypatch, already_sent):
+async def test_suspension_at_acp_send_boundary(
+    runtime, monkeypatch, already_sent, outage
+):
     make, spec, manager, _, _, _ = runtime
     scheduler = make()
     ready_to_send, allow_send = asyncio.Event(), asyncio.Event()
@@ -527,19 +530,28 @@ async def test_quota_at_acp_send_boundary(runtime, monkeypatch, already_sent):
         if already_sent:
             allow_send.set()
             await sent.wait()
-        suspension = asyncio.create_task(scheduler.set_suspended("insufficient_quota"))
+        reason = "proxy_lost" if outage else "insufficient_quota"
+        suspension = asyncio.create_task(
+            scheduler.fail_for_outage(reason, 0)
+            if outage
+            else scheduler.set_suspended(reason)
+        )
         while scheduler.snapshot().suspended_reason is None:
             await asyncio.sleep(0)
         allow_send.set()
-        complete.set()
+        if not outage or not already_sent:
+            complete.set()
         await suspension
         outcome = await handle.wait()
-    if already_sent:
+    if already_sent and outage:
+        assert observed == [("prompt", None), ("cancel", "proxy_lost")]
+        assert outcome == TaskError("proxy_lost")
+    elif already_sent:
         assert observed == [("prompt", None)]
         assert outcome == TaskCompleted("end_turn")
     else:
         assert observed == []
-        assert outcome == TaskError("insufficient_quota")
+        assert outcome == TaskError(reason)
 
 
 @pytest.mark.parametrize("transition", ["enqueue", "start", "finish"])
@@ -637,3 +649,151 @@ async def test_unavailable_storage_rejects_admission_and_accepts_later_work(
     assert scheduler.snapshot().running == scheduler.snapshot().queued == ()
     await scheduler.submit(spec("later"))
     assert (await agent.prompted.get())[0] == "later"
+
+
+@pytest.mark.parametrize("race", ["loss", "complete", "cancel", "timeout", "start"])
+async def test_outage_race_settles_each_request_once_and_only_fresh_work_runs(
+    runtime, race
+):
+    make, spec, agent, clock, factory, _ = runtime
+    generation = 7
+    scheduler = make(concurrency=1, network_admission=lambda: (generation, None))
+    if race == "start":
+        agent.ready.clear()
+    active = await scheduler.submit(spec("active"))
+    await agent.opening.wait()
+    if race != "start":
+        assert (await agent.prompted.get())[0] == "active"
+    queued = await scheduler.submit(spec("queued"))
+    async with asyncio.timeout(4):
+        loss = asyncio.create_task(scheduler.fail_for_outage("proxy_dns_failed", 7))
+        match race:
+            case "complete":
+                agent.turns["active"].put_nowait(TaskCompleted("end_turn"))
+            case "cancel":
+                await active.cancel("admin_cancelled")
+            case "timeout":
+                clock.advance(600)
+            case "loss":
+                agent.cancel_ready.clear()
+                try:
+                    await agent.cancelling.wait()
+                    assert await queued.wait() == TaskError("proxy_dns_failed")
+                finally:
+                    agent.cancel_ready.set()
+        await loss
+        active_event, queued_event = await asyncio.gather(active.wait(), queued.wait())
+        allowed = [TaskError("proxy_dns_failed")]
+        if race == "complete":
+            allowed.append(TaskCompleted("end_turn"))
+        elif race == "cancel":
+            allowed.append(TaskCancelled())
+        assert active_event in allowed
+        assert queued_event in (
+            [TaskError("proxy_dns_failed"), TaskError("queue_timeout")]
+            if race == "timeout"
+            else [TaskError("proxy_dns_failed")]
+        )
+        with pytest.raises(SchedulerError, match="proxy_dns_failed"):
+            await scheduler.submit(spec("rejected"))
+        generation = 8
+        agent.ready.set()
+        fresh = await scheduler.submit(spec("fresh"))
+        assert (await agent.prompted.get())[0] == "fresh"
+        await scheduler.fail_for_outage("proxy_lost", 7)
+        assert scheduler.snapshot().suspended_reason is None
+        agent.turns["fresh"].put_nowait(TaskCompleted("end_turn"))
+        assert await fresh.wait() == TaskCompleted("end_turn")
+        assert (
+            await active.wait() == active_event and await queued.wait() == queued_event
+        )
+        assert agent.prompted.empty()
+        assert not scheduler.snapshot().running and not scheduler.snapshot().queued
+    async with factory() as db:
+        assert sorted((await db.scalars(text("SELECT id FROM finishes"))).all()) == [
+            "active",
+            "fresh",
+            "queued",
+        ]
+        for handle, event in ((active, active_event), (queued, queued_event)):
+            task = await db.get(Task, handle.id)
+            request = await db.get(Request, handle.spec.request_id)
+            assert (
+                task.status
+                == request.status
+                == ("failed" if isinstance(event, TaskError) else event.kind)
+            )
+            assert task.error == request.error
+            if isinstance(event, TaskError):
+                assert task.error == event.code
+
+
+async def test_outage_recovery_preserves_account_and_newer_outage(runtime):
+    make, spec, _, _, _, _ = runtime
+    generation = 2
+    scheduler = make(network_admission=lambda: (generation, None))
+    await scheduler.set_suspended("insufficient_quota", owner="account")
+    await scheduler.fail_for_outage("proxy_lost", 2)
+    generation = 3
+    with pytest.raises(SchedulerError, match="insufficient_quota"):
+        await scheduler.submit(spec("held"))
+    await scheduler.fail_for_outage("proxy_route_failed", 3)
+    await scheduler.fail_for_outage("proxy_dns_failed", 2)
+    await scheduler.set_suspended(None, owner="account")
+    assert scheduler.snapshot().suspended_reason == "proxy_route_failed"
+
+
+async def test_outage_fence_precedes_acp_disconnect_notification(runtime):
+    make, spec, agent, _, _, _ = runtime
+    denial = None
+    scheduler = make(network_admission=lambda: (3, denial))
+    active = await scheduler.submit(spec("disconnect"))
+    await agent.prompted.get()
+    # The manager fences leases synchronously. Child exit and participant
+    # notification run concurrently during its subsequent teardown.
+    denial = "proxy_dns_failed"
+    agent.turns["disconnect"].put_nowait(TaskError("service_lost"))
+    assert await active.wait() == TaskError("proxy_dns_failed")
+
+
+async def test_outage_allocation_can_join_the_manager_rotation_after_callback(
+    runtime, monkeypatch
+):
+    make, spec, manager, _, factory, _ = runtime
+    scheduler = make(network_admission=lambda: (7, None))
+    rotating, callback_done = asyncio.Event(), asyncio.Event()
+
+    async def allocate(*args):
+        rotating.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await callback_done.wait()
+
+    monkeypatch.setattr(manager, "create_session", allocate)
+    handle = await scheduler.submit(spec("rotating"))
+    await rotating.wait()
+    try:
+        async with asyncio.timeout(2):
+            await scheduler.fail_for_outage("proxy_lost", 7)
+            assert await handle.wait() == TaskError("proxy_lost")
+    finally:
+        callback_done.set()
+    await scheduler.close()
+    async with factory() as db:
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == ["rotating"]
+
+
+async def test_outage_recovery_cannot_admit_request_submitted_while_verifying(runtime):
+    make, spec, agent, _, _, _ = runtime
+    denial = "proxy_lost"
+    scheduler = make(network_admission=lambda: (11, denial))
+    async with scheduler._lock:
+        rejected = asyncio.create_task(scheduler.submit(spec("old")))
+        await asyncio.sleep(0)
+        # In the manager the generation advances before network verification,
+        # then stays constant when verification succeeds.
+        denial = None
+    with pytest.raises(SchedulerError, match="proxy_lost"):
+        await rejected
+    assert agent.prompted.empty()

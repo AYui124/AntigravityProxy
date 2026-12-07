@@ -265,3 +265,95 @@ async def test_restart_does_not_republish_unsafe_legacy_catalog(runtime):
         assert "SYNTHETIC-CANARY" not in monitor.snapshot.model_dump_json()
     finally:
         await monitor.stop()
+
+
+@pytest.mark.parametrize(
+    ("reply", "auth", "quota", "ready"),
+    [
+        ("auth.json", "required", "unknown", False),
+        ("exhausted.json", "authenticated", "exhausted", False),
+        ("restored.json", "authenticated", "available", True),
+        ("missing.json", "unknown", "unknown", False),
+    ],
+)
+async def test_runtime_readiness_separates_tunnel_login_and_quota(
+    runtime, reply, auth, quota, ready
+):
+    from antigravity_proxy.managed_proxy.manager import ManagedProxySnapshot
+    from antigravity_proxy.managed_proxy.probes import ProbeSummary
+
+    class Tunnel:
+        async def status(self):
+            return ManagedProxySnapshot(
+                "ready", checks=ProbeSummary(True, True, True, True)
+            )
+
+        def network_admission(self):
+            return 1, None
+
+    monitor, scheduler = monitor_for(runtime, tunnel=Tunnel())
+    runtime.replies[USAGE] = (0, output(reply))
+    await monitor.probe()
+    view = await monitor.runtime_readiness()
+    assert view.network_ready and view.runtime_ready is ready
+    assert (view.auth, view.quota) == (auth, quota)
+    assert view.route and view.dns and view.https and view.helper
+    if not ready:
+        assert scheduler.snapshot().suspended_reason is not None
+
+
+async def test_runtime_readiness_reports_suspended_network_without_guessing_login(
+    runtime,
+):
+    from antigravity_proxy.managed_proxy.manager import ManagedProxySnapshot
+    from antigravity_proxy.managed_proxy.probes import ProbeSummary
+
+    class Tunnel:
+        async def status(self):
+            return ManagedProxySnapshot(
+                "suspended", "proxy_dns_failed", checks=ProbeSummary(helper=True)
+            )
+
+        def network_admission(self):
+            return 1, "proxy_dns_failed"
+
+    monitor, _ = monitor_for(runtime, tunnel=Tunnel())
+    view = await monitor.runtime_readiness()
+    assert view.network_error == "proxy_dns_failed" and not view.network_ready
+    assert view.helper and not view.dns and not view.route and not view.https
+    assert (view.auth, view.quota) == ("unknown", "unknown") and not view.runtime_ready
+
+
+async def test_proxy_denial_during_health_probe_cannot_create_a_second_recovery_hold(
+    runtime,
+):
+    from antigravity_proxy.managed_proxy.manager import ManagedProxySnapshot
+
+    class Tunnel:
+        denial = None
+
+        def network_admission(self):
+            return 2, self.denial
+
+        async def status(self):
+            return ManagedProxySnapshot(
+                "suspended" if self.denial else "disabled", self.denial
+            )
+
+    tunnel = Tunnel()
+    monitor, scheduler = monitor_for(runtime, tunnel=tunnel)
+    runtime.replies[USAGE] = (0, output("restored.json"))
+    await monitor.probe()
+
+    async def blocked(argv):
+        raise DomainError("proxy_lost", 503)
+
+    runtime.hook = blocked
+    tunnel.denial = "proxy_lost"
+    failed = await monitor.probe()
+    assert failed.consecutive_failures == 1 and failed.usage.state == "unknown"
+    assert not (await monitor.runtime_readiness()).network_ready
+    tunnel.denial = None
+    assert scheduler.snapshot().suspended_reason is None
+    restored = await monitor.runtime_readiness()
+    assert restored.runtime_ready and restored.quota == "available"

@@ -214,8 +214,10 @@ def create_app(
                 tasks,
                 concurrency=public.global_concurrency,
                 queue_timeout_seconds=public.queue_timeout_seconds,
+                network_admission=tunnel.network_admission,
             )
-            monitor = AgyMonitor(manager, scheduler, factory)
+            monitor = AgyMonitor(manager, scheduler, factory, tunnel=tunnel)
+            tunnel.register(monitor)
             app.state.agy_monitor = monitor
             app.state.scheduler = scheduler
             app.state.model_catalog = model_catalog or (

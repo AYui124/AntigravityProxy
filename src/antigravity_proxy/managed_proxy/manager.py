@@ -237,19 +237,26 @@ class ManagedTunnelManager:
                 return ManagedProxyConfig.model_validate(pending.candidate)
             return await self.settings.get_nonsecret()
 
-    @asynccontextmanager
-    async def acquire(self, purpose: AgyPurpose) -> AsyncIterator[AgyExecutionLease]:
-        if purpose not in get_args(AgyPurpose):
-            raise ProxyError("proxy_configuration_error")
+    def network_admission(self) -> tuple[int, ProxyErrorCode | None]:
+        """One synchronous decision for leases, scheduler admission and wire writes."""
         if (
             not self._started
             or self._closed
             or self._snapshot.phase not in {"ready", "disabled"}
             or (self._exit is not None and self._exit.done())
         ):
-            raise ProxyError(self._snapshot.error_code or "proxy_lost")
+            return self._generation, self._snapshot.error_code or "proxy_lost"
+        return self._generation, None
+
+    @asynccontextmanager
+    async def acquire(self, purpose: AgyPurpose) -> AsyncIterator[AgyExecutionLease]:
+        if purpose not in get_args(AgyPurpose):
+            raise ProxyError("proxy_configuration_error")
+        generation, denial = self.network_admission()
+        if denial:
+            raise ProxyError(denial)
         lease = AgyExecutionLease(
-            self._generation,
+            generation,
             self._environment.copy(),
             self._environment.get("HTTP_PROXY"),
             self.fence_generation,

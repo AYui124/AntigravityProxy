@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel
 from sqlalchemy import delete, literal_column, select
@@ -30,6 +30,12 @@ from antigravity_proxy.db.models import (
     CliQuotaSnapshot,
     SystemSetting,
 )
+from antigravity_proxy.managed_proxy.manager import (
+    ManagedProxySnapshot,
+    ManagedTunnelManager,
+    TunnelPhase,
+)
+from antigravity_proxy.managed_proxy.types import ProxyErrorCode
 from antigravity_proxy.scheduler.service import Scheduler
 
 USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
@@ -54,6 +60,20 @@ class HealthSnapshot(BaseModel):
     diagnostics: tuple[Diagnostic, ...] = ()
 
 
+class RuntimeReadiness(BaseModel):
+    phase: TunnelPhase
+    network_ready: bool
+    runtime_ready: bool
+    helper: bool | None
+    route: bool | None
+    dns: bool | None
+    https: bool | None
+    network_error: ProxyErrorCode | None
+    auth: Literal["authenticated", "required", "unknown"]
+    account: Literal["available", "exhausted", "unavailable", "unknown"]
+    quota: Literal["available", "exhausted", "unknown"]
+
+
 class AgyMonitor:
     def __init__(
         self,
@@ -61,15 +81,57 @@ class AgyMonitor:
         scheduler: Scheduler,
         sessions: async_sessionmaker[AsyncSession],
         *,
+        tunnel: ManagedTunnelManager | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
+        self.tunnel = tunnel
         self.manager = manager
         self.scheduler = scheduler
         self.sessions = sessions
         self.snapshot = HealthSnapshot()
+        self._account_evidence = self.snapshot
         self._lock = asyncio.Lock()
         self._sleep = sleep
         self._periodic: asyncio.Task[None] | None = None
+
+    async def proxy_lost(self, code: ProxyErrorCode, generation: int) -> None:
+        await self.scheduler.fail_for_outage(code, generation)
+
+    async def runtime_readiness(self) -> RuntimeReadiness:
+        tunnel = self.tunnel
+        network = await tunnel.status() if tunnel else ManagedProxySnapshot("disabled")
+        denial = tunnel.network_admission()[1] if tunnel else None
+        direct = network.phase == "disabled"
+        health = self._account_evidence
+        quota: Literal["available", "exhausted", "unknown"] = "unknown"
+        auth, account = health.login, health.account
+        if health.account_suspension == "insufficient_quota":
+            quota = "exhausted"
+        elif health.account_suspension == "upstream_authentication_required":
+            auth = "required"
+        elif health.account_suspension == "upstream_account_unavailable":
+            account = "unavailable"
+        elif health.usage.state in ("available", "exhausted"):
+            quota = health.usage.state
+        return RuntimeReadiness(
+            phase=network.phase,
+            network_ready=denial is None,
+            runtime_ready=(
+                denial is None
+                and health.cli == "ready"
+                and auth == "authenticated"
+                and quota == "available"
+                and self.scheduler.snapshot().suspended_reason is None
+            ),
+            network_error=denial,
+            helper=None if direct else network.checks.helper,
+            route=None if direct else network.checks.route,
+            dns=None if direct else network.checks.dns,
+            https=None if direct else network.checks.https,
+            auth=auth,
+            account=account,
+            quota=quota,
+        )
 
     async def start(self) -> None:
         # Restore the last admission decision before a transient discovery or
@@ -90,6 +152,7 @@ class AgyMonitor:
                 )
         if hold is not None:
             self.snapshot.account_suspension = hold.value
+        self._account_evidence = self.snapshot
         await self.scheduler.set_suspended(
             self.snapshot.account_suspension, owner="account"
         )
@@ -120,6 +183,7 @@ class AgyMonitor:
                 catalog=prior.catalog,
                 account_suspension=prior.account_suspension,
             )
+            account_blocked = False
             try:
                 status = await self.manager.status()
                 state.cli = status.state
@@ -128,10 +192,14 @@ class AgyMonitor:
                 else:
                     state.version = status.installation.version
                     await self._usage(state)
+                    account_blocked = state.network in get_args(ProxyErrorCode)
                     # Publish a new negative admission decision before the
                     # independent model read or any snapshot I/O.
                     if state.account_suspension is not None:
                         self.snapshot = prior.model_copy(
+                            update={"account_suspension": state.account_suspension}
+                        )
+                        self._account_evidence = self._account_evidence.model_copy(
                             update={"account_suspension": state.account_suspension}
                         )
                         checkpoint = asyncio.create_task(
@@ -146,6 +214,7 @@ class AgyMonitor:
                     await self._models(state)
             except (DomainError, TimeoutError) as exc:
                 self._diagnose(state, exc)
+                account_blocked = state.network in get_args(ProxyErrorCode)
             success = state.usage.state in {"available", "exhausted"}
             if success:
                 state.last_success = state.checked_at
@@ -153,6 +222,20 @@ class AgyMonitor:
                 state.consecutive_failures = prior.consecutive_failures + 1
             await self._save(state)
             self.snapshot = state
+            # A blocked read is a failed probe and persists as such. It cannot
+            # change the last independent account evidence or create a new hold.
+            if not account_blocked:
+                self._account_evidence = state
+            if self.tunnel is not None:
+                # Unknown CLI/account evidence cannot open ACP. Keep this
+                # transient check separate from a durable auth or quota decision.
+                await self.scheduler.set_suspended(
+                    "runtime_unavailable"
+                    if state.account_suspension is None
+                    and self._account_evidence.usage.state != "available"
+                    else None,
+                    owner="readiness",
+                )
             if (
                 state.account_suspension is None
                 and prior.account_suspension is not None
@@ -163,6 +246,15 @@ class AgyMonitor:
     @staticmethod
     def _diagnose(state: HealthSnapshot, exc: DomainError | TimeoutError) -> None:
         code = exc.code if isinstance(exc, DomainError) else "command_timeout"
+        if code not in get_args(ProxyErrorCode) and code not in {
+            "command_timeout",
+            "resource_not_found",
+            "request_failed",
+            "resource_conflict",
+            "invalid_parameter",
+            "model_unavailable",
+        }:
+            code = "command_failed"
         state.diagnostics += (Diagnostic(code=code),)
         if code.startswith("proxy_"):
             state.network = code

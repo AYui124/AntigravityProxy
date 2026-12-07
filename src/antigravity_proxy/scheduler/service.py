@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import suppress
 from dataclasses import asdict
 from functools import partial
-from typing import Protocol
+from typing import Protocol, get_args
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,6 +24,7 @@ from antigravity_proxy.acp.events import (
 )
 from antigravity_proxy.acp.session import AcpRuntimeError, ContentBlock, PromptAdmission
 from antigravity_proxy.agy.commands import wait_for_cleanup
+from antigravity_proxy.managed_proxy.types import ProxyErrorCode
 from antigravity_proxy.scheduler.fair_queue import FairQueue
 from antigravity_proxy.scheduler.models import (
     SchedulerError,
@@ -70,10 +71,13 @@ class _LoopClock:
 
 
 class TaskHandle:
-    def __init__(self, scheduler: Scheduler, spec: TaskSpec, deadline: float) -> None:
+    def __init__(
+        self, scheduler: Scheduler, spec: TaskSpec, deadline: float, generation: int
+    ) -> None:
         self.id = str(uuid4())
         self.spec = spec
         self._scheduler = scheduler
+        self.generation = generation
         self._deadline = deadline
         self._timer: asyncio.Task[None] | None = None
         self._turn: asyncio.Task[TerminalEvent] | None = None
@@ -146,6 +150,7 @@ class Scheduler:
         queue_limit: int = 1000,
         queue_timeout_seconds: float = 600,
         clock: Clock | None = None,
+        network_admission: Callable[[], tuple[int, str | None]] = lambda: (0, None),
     ) -> None:
         if concurrency < 1 or queue_limit < 0 or queue_timeout_seconds <= 0:
             raise ValueError("invalid scheduler limits")
@@ -161,13 +166,24 @@ class Scheduler:
         self._suspensions: dict[str, str] = {}
         self._pending_holds: dict[object, str] = {}
         self._closed = False
+        self._network_admission = network_admission
+        self._outage_generation: int | None = None
 
     @property
     def _suspended(self) -> str | None:
         if self._closed:
             return "proxy_stopping"
-        return next(iter(self._suspensions.values()), None) or next(
-            iter(self._pending_holds.values()), None
+        generation, denial = self._network_admission()
+        if denial:
+            return denial
+        if self._outage_generation is not None and generation > self._outage_generation:
+            # The manager publishes admission only after verified restoration.
+            self._suspensions.pop("proxy", None)
+            self._outage_generation = None
+        return (
+            self._suspensions.get("proxy")
+            or next(iter(self._suspensions.values()), None)
+            or next(iter(self._pending_holds.values()), None)
         )
 
     def snapshot(self) -> SchedulerSnapshot:
@@ -176,7 +192,10 @@ class Scheduler:
         )
 
     async def submit(self, spec: TaskSpec) -> TaskHandle:
-        handle = TaskHandle(self, spec, self._clock.time() + self._timeout)
+        if (denial := self._suspended) is not None:
+            raise SchedulerError(denial)
+        generation, _ = self._network_admission()
+        handle = TaskHandle(self, spec, self._clock.time() + self._timeout, generation)
         admission = asyncio.create_task(self._submit(handle))
         try:
             return await asyncio.shield(admission)
@@ -194,8 +213,10 @@ class Scheduler:
     async def _submit(self, handle: TaskHandle) -> TaskHandle:
         spec = handle.spec
         async with self._lock:
-            if self._suspended is not None:
-                raise SchedulerError(self._suspended)
+            if (denial := self._suspended) is not None:
+                raise SchedulerError(denial)
+            if self._network_admission()[0] != handle.generation:
+                raise SchedulerError("proxy_lost")
             if (
                 len(self._running) >= self._concurrency
                 and len(self._queue) >= self._limit
@@ -255,6 +276,8 @@ class Scheduler:
         spec = handle.spec
         if (stop := handle._admission_stop()) is not None:
             return stop
+        if (denial := self._suspended) is not None:
+            return TaskError(denial)
         session = await self._manager.create_session(
             spec.workspace, spec.model, spec.effort
         )
@@ -283,8 +306,8 @@ class Scheduler:
                 event, (TaskCompleted, TaskError, TaskCancelled, WaitingForInput)
             ):
                 if handle._stop is None:
-                    handle._stop = event
-            else:
+                    handle._stop = self._network_outcome(handle, event)
+            elif not handle._result.done():
                 if isinstance(event, UsageEvent):
                     handle._usage.update(
                         {
@@ -296,6 +319,18 @@ class Scheduler:
                 if not handle._detached:
                     handle._events.put_nowait(event)
         return handle._stop or TaskError("prompt_failed")
+
+    def _network_outcome(
+        self, handle: TaskHandle, event: TerminalEvent
+    ) -> TerminalEvent:
+        # Registry teardown can deliver an ACP disconnect before the participant
+        # gets CPU. Observe the same fence as the writer at terminal observation.
+        generation, denial = self._network_admission()
+        if generation != handle.generation:
+            return TaskError("proxy_lost")
+        if self._outage_generation == generation:
+            denial = self._suspensions["proxy"]
+        return TaskError(denial) if denial else event
 
     async def _drive(
         self, handle: TaskHandle, turn: asyncio.Task[TerminalEvent]
@@ -309,7 +344,10 @@ class Scheduler:
         except Exception:
             event = TaskError("prompt_failed")
         async with self._lock:
-            await self._finish(handle, handle._stop or event)
+            if not handle._result.done():
+                await self._finish(
+                    handle, handle._stop or self._network_outcome(handle, event)
+                )
             del self._running[handle.id]
             await self._dispatch()
 
@@ -392,13 +430,44 @@ class Scheduler:
         finally:
             self._pending_holds.pop(pending, None)
 
+    async def fail_for_outage(self, code: str, generation: int) -> None:
+        if code not in get_args(ProxyErrorCode):
+            code = "proxy_lost"
+        if generation != self._network_admission()[0]:
+            return
+        # Fence the SDK writer before waiting for an in-flight admission commit.
+        if self._outage_generation != generation:
+            self._suspensions["proxy"] = code
+            self._outage_generation = generation
+        await wait_for_cleanup(
+            asyncio.create_task(
+                self._suspend(
+                    self._suspensions["proxy"],
+                    "proxy",
+                    close=False,
+                    generation=generation,
+                )
+            )
+        )
+
     async def close(self) -> None:
         await wait_for_cleanup(
             asyncio.create_task(self._suspend("proxy_stopping", "shutdown", close=True))
         )
 
-    async def _suspend(self, reason: str | None, owner: str, *, close: bool) -> None:
+    async def _suspend(
+        self,
+        reason: str | None,
+        owner: str,
+        *,
+        close: bool,
+        generation: int | None = None,
+    ) -> None:
         async with self._lock:
+            if generation is not None and (
+                self._closed or generation != self._network_admission()[0]
+            ):
+                return
             if self._closed and not close:
                 raise SchedulerError("proxy_stopping")
             self._closed = close
@@ -406,12 +475,34 @@ class Scheduler:
                 self._suspensions.pop(owner, None)
                 return
             self._suspensions[owner] = reason
-            stopping = [h for h in self._running.values() if close or not h._sent]
+            stopping = [
+                h
+                for h in self._running.values()
+                if (generation is None or h.generation == generation)
+                and (close or generation is not None or not h._sent)
+            ]
             sessions = []
-            for handle in [*stopping, *self._queue]:
+            queued = [
+                h
+                for h in self._queue
+                if generation is None or h.generation == generation
+            ]
+            joining = []
+            for handle in [*stopping, *queued]:
                 if (
                     session := await self._stop_task(handle, TaskError(reason), reason)
                 ) is not None:
                     sessions.append(session)
+                if handle._worker is not None:
+                    if generation is not None and handle._session is None:
+                        # An allocating turn can itself be awaiting a guard rotation
+                        # under the tunnel lifecycle lock. Commit its outcome now;
+                        # its worker still owns the cancelled allocation and retirement.
+                        if not handle._result.done():
+                            await self._finish(
+                                handle, handle._stop or TaskError(reason)
+                            )
+                    else:
+                        joining.append(handle._worker)
         await asyncio.gather(*(session.cancel() for session in sessions))
-        await asyncio.gather(*(h.wait() for h in stopping))
+        await asyncio.gather(*joining)
