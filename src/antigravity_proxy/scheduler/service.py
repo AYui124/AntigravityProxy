@@ -157,8 +157,17 @@ class Scheduler:
         self._queue: FairQueue[TaskHandle] = FairQueue()
         self._running: dict[str, TaskHandle] = {}
         self._lock = asyncio.Lock()
-        self._suspended: str | None = None
+        self._suspensions: dict[str, str] = {}
+        self._pending_holds: dict[object, str] = {}
         self._closed = False
+
+    @property
+    def _suspended(self) -> str | None:
+        if self._closed:
+            return "proxy_stopping"
+        return next(iter(self._suspensions.values()), None) or next(
+            iter(self._pending_holds.values()), None
+        )
 
     def snapshot(self) -> SchedulerSnapshot:
         return SchedulerSnapshot(
@@ -214,7 +223,11 @@ class Scheduler:
                 await self._finish(handle, TaskError("queue_timeout"))
 
     async def _dispatch(self) -> None:
-        while self._queue and len(self._running) < self._concurrency:
+        while (
+            self._queue
+            and len(self._running) < self._concurrency
+            and self._suspended is None
+        ):
             handle = self._queue.pop()
             if handle._timer is not None:
                 handle._timer.cancel()
@@ -354,22 +367,36 @@ class Scheduler:
             await session.cancel()
         await handle.wait()
 
-    async def set_suspended(self, reason: str | None) -> None:
-        await wait_for_cleanup(asyncio.create_task(self._suspend(reason, close=False)))
+    async def set_suspended(
+        self, reason: str | None, *, owner: str = "default"
+    ) -> None:
+        """Each producer may clear only its own hold on admission."""
+        # The wire callback runs without the admission lock. Fence it immediately,
+        # even when another task is inside a SQLite commit under that lock.
+        pending = object()
+        if reason is not None:
+            self._pending_holds[pending] = reason
+        try:
+            await wait_for_cleanup(
+                asyncio.create_task(self._suspend(reason, owner, close=False))
+            )
+        finally:
+            self._pending_holds.pop(pending, None)
 
     async def close(self) -> None:
         await wait_for_cleanup(
-            asyncio.create_task(self._suspend("proxy_stopping", close=True))
+            asyncio.create_task(self._suspend("proxy_stopping", "shutdown", close=True))
         )
 
-    async def _suspend(self, reason: str | None, *, close: bool) -> None:
+    async def _suspend(self, reason: str | None, owner: str, *, close: bool) -> None:
         async with self._lock:
             if self._closed and not close:
                 raise SchedulerError("proxy_stopping")
-            self._suspended = reason
             self._closed = close
             if reason is None:
+                self._suspensions.pop(owner, None)
                 return
+            self._suspensions[owner] = reason
             stopping = [h for h in self._running.values() if close or not h._sent]
             sessions = []
             for handle in [*stopping, *self._queue]:

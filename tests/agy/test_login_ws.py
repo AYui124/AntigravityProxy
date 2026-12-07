@@ -66,6 +66,9 @@ def web(tmp_path, monkeypatch):
                     )
 
         client.portal.call(seed)
+        # Measure only discovery caused by the login socket. Lifespan already
+        # completed its independent read-only account probe.
+        calls.clear()
         yield client, calls
 
 
@@ -264,9 +267,9 @@ def test_lifespan_shutdown_cancels_inflight_login(tmp_path, monkeypatch):
         finally:
             stopped.set()
 
-    monkeypatch.setattr(AgyManager, "_status", discover)
     app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
     with TestClient(app) as client:
+        monkeypatch.setattr(AgyManager, "_status", discover)
         slot = app.state.agy_login
         session = AgyLoginSession(slot)
         assert client.portal.call(session.start)

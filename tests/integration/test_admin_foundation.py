@@ -127,7 +127,10 @@ def test_admin_foundation_survives_restart(tmp_path: Path) -> None:
                 f"{root}/workspaces/{workspace_id}",
                 {**workspace, "id": workspace_id, "enabled": True},
             ),
-            (f"{root}/models/{model_id}", {**model, "id": model_id, "enabled": True}),
+            (
+                f"{root}/models/{model_id}",
+                {**model, "id": model_id, "enabled": True, "status": "available"},
+            ),
             (f"{root}/settings", settings),
         ):
             response = client.get(url)

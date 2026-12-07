@@ -98,6 +98,11 @@ def _format_arg(value: object) -> object:
     return value if isinstance(value, str) else _clean(value)
 
 
+def redact_fields(value: object) -> object:
+    """Apply the structured logging credential policy to diagnostic evidence."""
+    return _clean(value)
+
+
 def _websocket_handshake(record: logging.LogRecord) -> None:
     # All three Uvicorn WebSocket backends include the peer and raw target in
     # these records. Use only the status from the original, unformatted event.

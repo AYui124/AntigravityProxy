@@ -1,6 +1,4 @@
 import asyncio
-import json
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +17,7 @@ from antigravity_proxy.agy.commands import (
 )
 from antigravity_proxy.agy.environment import AgyEnvironmentProvider, IdentityRotation
 from antigravity_proxy.agy.locator import AgyLocator
+from antigravity_proxy.agy.parsers import parse_models
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.staging import installer_staging
 from antigravity_proxy.agy.types import (
@@ -73,7 +72,6 @@ def _installed_image(path: Path) -> VerifiedAgy | None:
 _operation_locks: WeakValueDictionary[
     tuple[asyncio.AbstractEventLoop, Path], _InstallationLock
 ] = WeakValueDictionary()
-_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9./:_-]{0,127}")
 
 
 async def download_installer(
@@ -402,19 +400,7 @@ class AgyManager:
         result = await self.run_readonly(("models",))
         if result.returncode:
             raise DomainError("model_unavailable", 503)
-        try:
-            payload = json.loads(result.stdout)
-        except (ValueError, RecursionError):
-            payload = result.stdout.strip().splitlines()
-        if isinstance(payload, dict):
-            payload = payload.get("models")
-        if not isinstance(payload, list):
+        parsed = parse_models(result.stdout)
+        if parsed.diagnostics and not parsed.ids:
             raise DomainError("model_unavailable", 502)
-        models = {}
-        for row in payload:
-            model = row.get("id") if isinstance(row, dict) else row
-            if isinstance(model, str) and _MODEL_ID.fullmatch(model):
-                models[model] = AgyModel(model)
-        if payload and not models:
-            raise DomainError("model_unavailable", 502)
-        return list(models.values())
+        return [AgyModel(model) for model in parsed.ids]

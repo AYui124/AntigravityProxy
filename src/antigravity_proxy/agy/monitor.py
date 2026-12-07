@@ -1,0 +1,215 @@
+"""Cached diagnostics and admission control for the single upstream account."""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel
+from sqlalchemy import literal_column, select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from antigravity_proxy.agy.manager import AgyManager
+from antigravity_proxy.agy.parsers import (
+    Diagnostic,
+    ModelsSnapshot,
+    UsageSnapshot,
+    parse_models,
+    parse_usage,
+)
+from antigravity_proxy.api.errors import DomainError
+from antigravity_proxy.db.models import (
+    CliHealthSnapshot,
+    CliInstallation,
+    CliQuotaSnapshot,
+)
+from antigravity_proxy.scheduler.service import Scheduler
+
+USAGE_COMMAND = ("-p", "/usage", "--output-format", "json")
+PROBE_INTERVAL_SECONDS = 15 * 60
+logger = logging.getLogger(__name__)
+
+
+class HealthSnapshot(BaseModel):
+    cli: Literal["ready", "missing", "unknown"] = "unknown"
+    version: str | None = None
+    login: Literal["authenticated", "required", "unknown"] = "unknown"
+    account: Literal["available", "exhausted", "unavailable", "unknown"] = "unknown"
+    network: str = "unknown"
+    checked_at: datetime | None = None
+    last_success: datetime | None = None
+    consecutive_failures: int = 0
+    catalog: tuple[str, ...] | None = None
+    models: ModelsSnapshot = ModelsSnapshot()
+    usage: UsageSnapshot = UsageSnapshot()
+    account_suspension: str | None = None
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+
+class AgyMonitor:
+    def __init__(
+        self,
+        manager: AgyManager,
+        scheduler: Scheduler,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
+        self.manager = manager
+        self.scheduler = scheduler
+        self.sessions = sessions
+        self.snapshot = HealthSnapshot()
+        self._lock = asyncio.Lock()
+        self._sleep = sleep
+        self._periodic: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        # Restore the last admission decision before a transient discovery or
+        # account failure can overwrite evidence of an exhausted account.
+        async with self.sessions() as db:
+            previous = await db.scalar(
+                select(CliHealthSnapshot)
+                .where(CliHealthSnapshot.installation_id == "agy")
+                .order_by(literal_column("rowid").desc())
+                .limit(1)
+            )
+        if previous is not None:
+            self.snapshot = HealthSnapshot.model_validate(previous.details)
+            await self.scheduler.set_suspended(
+                self.snapshot.account_suspension, owner="account"
+            )
+        await self.probe()
+        self._periodic = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            await self._sleep(PROBE_INTERVAL_SECONDS)
+            try:
+                await self.probe()
+            except SQLAlchemyError:
+                logger.warning("Could not persist CLI health probe")
+
+    async def stop(self) -> None:
+        if self._periodic is not None:
+            self._periodic.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._periodic
+            self._periodic = None
+
+    async def probe(self) -> HealthSnapshot:
+        async with self._lock:
+            prior = self.snapshot
+            state = HealthSnapshot(
+                checked_at=datetime.now(UTC),
+                last_success=prior.last_success,
+                catalog=prior.catalog,
+                account_suspension=prior.account_suspension,
+            )
+            try:
+                status = await self.manager.status()
+                state.cli = status.state
+                if status.installation is None:
+                    state.diagnostics = (Diagnostic(code="cli_missing"),)
+                else:
+                    state.version = status.installation.version
+                    await self._usage(state)
+                    # Publish a new negative admission decision before the
+                    # independent model read or any snapshot I/O.
+                    if state.account_suspension is not None:
+                        self.snapshot = prior.model_copy(
+                            update={"account_suspension": state.account_suspension}
+                        )
+                        await self.scheduler.set_suspended(
+                            state.account_suspension, owner="account"
+                        )
+                    await self._models(state)
+            except (DomainError, TimeoutError) as exc:
+                self._diagnose(state, exc)
+            success = state.usage.state in {"available", "exhausted"}
+            if success:
+                state.last_success = state.checked_at
+            else:
+                state.consecutive_failures = prior.consecutive_failures + 1
+            await self._save(state)
+            self.snapshot = state
+            if (
+                state.account_suspension is None
+                and prior.account_suspension is not None
+            ):
+                await self.scheduler.set_suspended(None, owner="account")
+            return state
+
+    @staticmethod
+    def _diagnose(state: HealthSnapshot, exc: DomainError | TimeoutError) -> None:
+        code = exc.code if isinstance(exc, DomainError) else "command_timeout"
+        state.diagnostics += (Diagnostic(code=code),)
+        if code.startswith("proxy_"):
+            state.network = code
+        if code == "resource_not_found":
+            state.cli = "missing"
+
+    async def _usage(self, state: HealthSnapshot) -> None:
+        try:
+            result = await self.manager.run_readonly(USAGE_COMMAND)
+        except (DomainError, TimeoutError) as exc:
+            self._diagnose(state, exc)
+            return
+        usage = parse_usage(result.stdout)
+        if result.returncode and usage.state in {"unknown", "available"}:
+            usage = UsageSnapshot(
+                raw=usage.raw,
+                diagnostics=(Diagnostic(code="command_failed"), *usage.diagnostics),
+            )
+        state.usage = usage
+        if usage.state in {"available", "exhausted"}:
+            state.login = "authenticated"
+            state.network = "reachable"
+            state.account = "exhausted" if usage.state == "exhausted" else "available"
+            state.account_suspension = (
+                "insufficient_quota" if usage.state == "exhausted" else None
+            )
+        elif usage.state == "auth_required":
+            state.login = "required"
+            state.account_suspension = "upstream_authentication_required"
+        elif usage.state == "account_error":
+            state.account = "unavailable"
+            state.account_suspension = "upstream_account_unavailable"
+        elif usage.state == "network_error":
+            state.network = "unreachable"
+
+    async def _models(self, state: HealthSnapshot) -> None:
+        try:
+            result = await self.manager.run_readonly(("models",))
+        except (DomainError, TimeoutError) as exc:
+            self._diagnose(state, exc)
+            return
+        state.models = parse_models(result.stdout)
+        if result.returncode:
+            state.models.diagnostics += (Diagnostic(code="models_command_failed"),)
+        elif not state.models.diagnostics:
+            state.catalog = state.models.ids
+
+    async def _save(self, state: HealthSnapshot) -> None:
+        async with self.sessions.begin() as db:
+            # A managed-network denial can predate the first CLI discovery.
+            await db.execute(
+                insert(CliInstallation)
+                .values(id="agy", status="unknown")
+                .on_conflict_do_nothing(index_elements=["id"])
+            )
+            db.add(
+                CliHealthSnapshot(
+                    installation_id="agy",
+                    status=state.cli,
+                    details=state.model_dump(mode="json"),
+                )
+            )
+            db.add(
+                CliQuotaSnapshot(
+                    installation_id="agy", details=state.usage.model_dump(mode="json")
+                )
+            )

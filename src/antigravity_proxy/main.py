@@ -1,7 +1,7 @@
 import asyncio
 import sys
 from collections.abc import AsyncIterator, Callable, Collection
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
@@ -9,12 +9,16 @@ from typing import Protocol, cast
 from fastapi import FastAPI
 
 from antigravity_proxy.acp.process import AcpProcessManager
+from antigravity_proxy.acp.session import AcpRuntimeError, AcpSession
 from antigravity_proxy.acp.workspace_client import WorkspaceAcpClient
 from antigravity_proxy.agy.environment import AgyEnvironmentProvider
 from antigravity_proxy.agy.login import LoginSlot
 from antigravity_proxy.agy.manager import AgyManager
+from antigravity_proxy.agy.monitor import AgyMonitor
 from antigravity_proxy.agy.process_registry import AgyProcessRegistry
+from antigravity_proxy.agy.types import AgyInstallation
 from antigravity_proxy.api.admin import (
+    agy,
     agy_login,
     api_keys,
     managed_proxy_router,
@@ -23,7 +27,7 @@ from antigravity_proxy.api.admin import (
 )
 from antigravity_proxy.api.admin import settings as admin_settings
 from antigravity_proxy.api.admin.auth import router as auth_router
-from antigravity_proxy.api.errors import register_error_handlers
+from antigravity_proxy.api.errors import DomainError, register_error_handlers
 from antigravity_proxy.api.middleware import RequestMiddleware, proxy_networks
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
 from antigravity_proxy.logging import configure_logging
@@ -39,15 +43,52 @@ from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.scheduler.repository import TaskRepository
+from antigravity_proxy.scheduler.service import Scheduler
 from antigravity_proxy.security.secrets import new_token
 from antigravity_proxy.services.admin_auth import AdminAuthService, print_setup_token
 from antigravity_proxy.services.system_settings import SystemSettingsService
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
 from antigravity_proxy.settings import Settings, load_settings
 
 
 class _GuardedPlatform(Protocol):
     @property
     def guard(self) -> AgyProcessGuard: ...
+
+
+class _AgySessions:
+    """Own one lazily started ACP service for this CLI installation."""
+
+    def __init__(
+        self, agy: AgyManager, build: Callable[[AgyInstallation], AcpProcessManager]
+    ):
+        self.agy = agy
+        self.build = build
+        self.process: AcpProcessManager | None = None
+        self.lock = asyncio.Lock()
+
+    async def create_session(
+        self,
+        cwd: ResolvedWorkspace,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> AcpSession:
+        async with self.lock:
+            if self.process is None or not self.process.supervising:
+                try:
+                    installation = (await self.agy.status()).installation
+                except DomainError as exc:
+                    raise AcpRuntimeError(exc.code) from None
+                if installation is None:
+                    raise AcpRuntimeError("cli_missing")
+                self.process = self.build(installation)
+            process = self.process
+            await process.start()
+        return await process.create_session(cwd, model, effort)
+
+    async def stop(self) -> None:
+        if self.process is not None:
+            await self.process.stop()
 
 
 async def _close_tunnel(manager: ManagedTunnelManager) -> ProxyErrorCode | None:
@@ -102,7 +143,7 @@ def create_app(
     *,
     token_generator: Callable[[], str] = new_token,
     output_sink: Callable[[str], None] = print_setup_token,
-    model_catalog: Callable[[], Collection[str]] = tuple,
+    model_catalog: Callable[[], Collection[str] | None] | None = None,
     platform_factory: Callable[
         [AppPaths, AgyProcessRegistry, Path], TunnelPlatform
     ] = _tunnel_platform,
@@ -121,7 +162,8 @@ def create_app(
         try:
             run_migrations(config.database_url)
             factory = session_factory(engine)
-            await TaskRepository(factory).interrupt_unfinished()
+            tasks = TaskRepository(factory)
+            await tasks.interrupt_unfinished()
             app.state.session_factory = factory
             public = await SystemSettingsService(factory, config.trusted_proxies).get()
             app.state.proxy_networks = proxy_networks(public.trusted_proxies)
@@ -157,9 +199,27 @@ def create_app(
                 locator=manager.locator,
                 client_factory=WorkspaceAcpClient,
             )
+            sessions = _AgySessions(manager, app.state.create_acp_manager)
+            scheduler = Scheduler(
+                sessions,
+                tasks,
+                concurrency=public.global_concurrency,
+                queue_timeout_seconds=public.queue_timeout_seconds,
+            )
+            monitor = AgyMonitor(manager, scheduler, factory)
+            app.state.agy_monitor = monitor
+            app.state.scheduler = scheduler
+            app.state.model_catalog = model_catalog or (
+                lambda: monitor.snapshot.catalog
+            )
             try:
                 await tunnel.start()
-                yield
+                async with AsyncExitStack() as runtime:
+                    runtime.push_async_callback(sessions.stop)
+                    runtime.push_async_callback(scheduler.close)
+                    runtime.push_async_callback(monitor.stop)
+                    await monitor.start()
+                    yield
             finally:
                 try:
                     shutdown_error = await _close_tunnel(tunnel)
@@ -179,9 +239,9 @@ def create_app(
     app.state.proxy_networks = proxy_networks(config.trusted_proxies)
     app.state.settings = config
     app.state.paths = paths
-    app.state.model_catalog = model_catalog
     app.include_router(auth_router)
     app.include_router(agy_login.router)
+    app.include_router(agy.router)
     app.include_router(api_keys.router)
     app.include_router(workspaces.router)
     app.include_router(models.router)

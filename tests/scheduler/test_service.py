@@ -275,6 +275,44 @@ async def test_suspension_preserves_started_prompt(runtime):
     assert await handle.wait() == TaskCompleted("end_turn")
 
 
+async def test_suspension_gates_wire_while_an_admission_commit_holds_lock(
+    runtime, monkeypatch
+):
+    make, spec, agent, _, _, repository = runtime
+    scheduler = make()
+    agent.ready.clear()
+    first = await scheduler.submit(spec("preparing"))
+    await agent.opening.wait()
+    entered, commit = asyncio.Event(), asyncio.Event()
+    enqueue = repository.enqueue
+
+    async def delayed(*args):
+        entered.set()
+        await commit.wait()
+        return await enqueue(*args)
+
+    monkeypatch.setattr(repository, "enqueue", delayed)
+    other = asyncio.create_task(scheduler.submit(spec("committing")))
+    await entered.wait()
+    gate = asyncio.create_task(
+        scheduler.set_suspended("insufficient_quota", owner="account")
+    )
+    await asyncio.sleep(0)
+    agent.ready.set()
+    try:
+        await asyncio.sleep(0)
+        assert agent.prompted.empty()
+    finally:
+        commit.set()
+        agent.turns["preparing"].put_nowait(TaskCompleted("end_turn"))
+        await gate
+    assert (
+        await first.wait()
+        == await (await other).wait()
+        == TaskError("insufficient_quota")
+    )
+
+
 async def test_cancel_completion_race_has_one_event_and_one_durable_finish(runtime):
     make, spec, agent, _, factory, _ = runtime
     scheduler = make()

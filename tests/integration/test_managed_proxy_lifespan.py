@@ -71,7 +71,8 @@ async def test_disabled_start_and_enabled_restore_once(tmp_path, failed):
         manager = app.state.managed_proxy
         await manager.start()
         assert len(platform.processes) == 1
-        assert (await manager.status()).phase == ("suspended" if failed else "ready")
+        status = await manager.status()
+        assert status.phase == ("suspended" if failed else "ready"), status.error_code
         if failed:
             with pytest.raises(DomainError, match="proxy_route_failed"):
                 await app.state.agy_manager.status()

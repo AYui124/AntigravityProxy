@@ -1,6 +1,7 @@
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from types import EllipsisType
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -38,14 +39,24 @@ class ModelAliasService(ResourceService):
     def __init__(
         self,
         factory: async_sessionmaker[AsyncSession],
-        available_models: Collection[str] = (),
+        available_models: Collection[str] | Callable[[], Collection[str] | None] = (),
     ):
         super().__init__(factory)
         self.available_models = available_models
 
+    def target_status(self, target: str) -> Literal["unknown", "available", "abnormal"]:
+        catalog = (
+            self.available_models()
+            if callable(self.available_models)
+            else self.available_models
+        )
+        if catalog is None:
+            return "unknown"
+        return "available" if target in catalog else "abnormal"
+
     def _target(self, target_model: str) -> str:
         target = required_text(target_model)
-        if target not in self.available_models:
+        if self.target_status(target) != "available":
             raise ResourceError("model_unavailable", 404)
         return target
 

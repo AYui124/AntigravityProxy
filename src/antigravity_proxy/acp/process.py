@@ -377,6 +377,10 @@ class AcpProcessManager:
         self._workspaces: dict[str, ResolvedWorkspace] = {}
         self.last_exit: AcpServiceExit | None = None
 
+    @property
+    def supervising(self) -> bool:
+        return self._supervisor is not None and not self._supervisor.done()
+
     async def start(self) -> None:
         if self._stopping:
             raise AcpRuntimeError("service_stopping")
