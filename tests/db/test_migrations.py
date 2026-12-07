@@ -49,6 +49,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
         assert {
             "administrators",
             "auth_audit_events",
+            "proxy_audit_events",
             "totp_enrollments",
             "recovery_codes",
             "admin_sessions",
@@ -70,7 +71,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0004_cli_entrypoint",
+            "0005_managed_proxy_audit",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")
@@ -325,7 +326,7 @@ def test_upgrade_populated_previous_head_preserves_keys_and_links(
     command.upgrade(config, "head")
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0004_cli_entrypoint",
+            "0005_managed_proxy_audit",
         )
         assert db.execute(
             "SELECT id, prefix, key_hash, enabled, deleted_at FROM api_keys ORDER BY id"
@@ -417,3 +418,49 @@ def test_cli_entrypoint_upgrade_and_schema_parity(tmp_path, populated):
                 )
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     command.check(config)
+
+
+def test_proxy_audit_upgrade_downgrade_preserves_settings(tmp_path):
+    config = Config("alembic.ini")
+    settings = Settings(data_dir=tmp_path)
+    config.attributes["database_url"] = settings.database_url
+    database = AppPaths.from_settings(settings).database
+    command.upgrade(config, "0004_cli_entrypoint")
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("INSERT INTO system_settings VALUES ('existing', 'true')")
+        db.commit()
+    command.upgrade(config, "head")
+    with closing(sqlite3.connect(database)) as db:
+        assert {r[1] for r in db.execute("PRAGMA table_info(proxy_audit_events)")} == {
+            "id",
+            "action",
+            "outcome",
+            "changed_fields",
+            "error_code",
+            "created_at",
+        }
+        for action, outcome, code in [
+            ("private values", "success", None),
+            ("retry", "details", None),
+            ("retry", "failure", "backend traceback"),
+        ]:
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO proxy_audit_events "
+                    "(action,outcome,error_code,changed_fields) VALUES (?,?,?,'[]')",
+                    (action, outcome, code),
+                )
+        for fields in ['"exception detail"', '["alice:secret@proxy"]', '{"port": 1}']:
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO proxy_audit_events "
+                    "(action,outcome,changed_fields) "
+                    "VALUES ('config_update','success',?)",
+                    (fields,),
+                )
+    command.downgrade(config, "0004_cli_entrypoint")
+    with closing(sqlite3.connect(database)) as db:
+        assert not list(db.execute("PRAGMA table_info(proxy_audit_events)"))
+        assert db.execute("SELECT * FROM system_settings").fetchall() == [
+            ("existing", "true")
+        ]

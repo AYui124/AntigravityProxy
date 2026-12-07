@@ -16,6 +16,7 @@ dependencies = [
     "cryptography",
     "fastapi",
     "httpx",
+    "keyring>=25.7.0",
     "psutil>=7.2.2",
     "pydantic",
     "pydantic-settings",

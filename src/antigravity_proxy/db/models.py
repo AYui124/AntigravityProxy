@@ -1,11 +1,25 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, get_args
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, Index, UniqueConstraint, false, func, text
+from sqlalchemy import (
+    JSON,
+    Enum,
+    ForeignKey,
+    Index,
+    UniqueConstraint,
+    false,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from antigravity_proxy.db.base import Base
+from antigravity_proxy.managed_proxy.types import (
+    ProxyAuditAction,
+    ProxyAuditOutcome,
+    ProxyErrorCode,
+)
 
 
 class Identified:
@@ -59,6 +73,22 @@ class AuthAuditEvent(Timestamped, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     action: Mapped[str]
     outcome: Mapped[str]
+
+
+class ProxyAuditEvent(Timestamped, Base):
+    __tablename__ = "proxy_audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    action: Mapped[str] = mapped_column(
+        Enum(*get_args(ProxyAuditAction), name="proxy_action", create_constraint=True)
+    )
+    outcome: Mapped[str] = mapped_column(
+        Enum(*get_args(ProxyAuditOutcome), name="proxy_outcome", create_constraint=True)
+    )
+    changed_fields: Mapped[list[str]] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(
+        Enum(*get_args(ProxyErrorCode), name="proxy_error_code", create_constraint=True)
+    )
 
 
 class ApiKey(Identified, Timestamped, Base):
