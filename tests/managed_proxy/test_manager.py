@@ -508,19 +508,24 @@ async def test_interrupted_disable_verifies_route_restoration_on_restart(
     await reopened.manager.close()
 
 
-@pytest.mark.parametrize("resolver_answers", [False, True])
-async def test_staged_disable_provisions_before_direct_admission(
-    database, tmp_path, resolver_answers
-):
+async def stage_interrupted_disable(rig):
     from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
 
-    rig = Rig(database, tmp_path)
     transitions = ConfigTransitions(rig.settings)
     await rig.settings.update(
         config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
     )
     await transitions.set_routes_owned(True)
     await transitions.stage(config(enabled=False), "unchanged", restore_required=True)
+    return transitions
+
+
+@pytest.mark.parametrize("resolver_answers", [False, True])
+async def test_staged_disable_provisions_before_direct_admission(
+    database, tmp_path, resolver_answers
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
     calls = []
 
     async def provision():
@@ -540,6 +545,176 @@ async def test_staged_disable_provisions_before_direct_admission(
         else:
             assert (await rig.manager.status()).phase == "disabled"
             assert rig.manager.network_admission()[1] is None
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("operation", ["retry", "disable"])
+async def test_staged_disable_after_route_failure_requires_provisioning(
+    database, tmp_path, operation
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    rig.platform.faults["stop"] = "proxy_route_failed"
+    calls = []
+
+    async def reject_resolver():
+        await transitions.require_disabled()
+        calls.append(rig.manager.network_admission()[1] is not None)
+        raise ProxyError("proxy_dns_failed")
+
+    try:
+        await rig.manager.start(disabled_check=reject_resolver)
+        assert rig.manager.network_admission()[1] == "proxy_route_failed"
+        assert (await rig.settings.get_nonsecret()).enabled
+        assert await transitions.routes_owned() and await transitions.pending()
+        assert calls == []
+
+        del rig.platform.faults["stop"]
+        recover = rig.manager.retry if operation == "retry" else rig.manager.disable
+        result = await recover()
+        assert (result.phase, result.error_code, calls) == (
+            "suspended",
+            "proxy_dns_failed",
+            [True],
+        )
+        assert rig.manager.network_admission()[1] == "proxy_dns_failed"
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "automatic"])
+async def test_failed_staged_disable_retries_dns_until_admission(
+    database, tmp_path, automatic
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    answers = False
+    calls = []
+
+    async def provision():
+        await transitions.require_disabled()
+        assert rig.manager.network_admission()[1] is not None
+        calls.append(answers)
+        if not answers:
+            raise ProxyError("proxy_dns_failed")
+
+    try:
+        await rig.manager.start(disabled_check=provision)
+        assert rig.manager.network_admission()[1] == "proxy_dns_failed"
+        assert calls == [False]
+        await transitions.require_disabled()
+
+        if automatic:
+            async with asyncio.timeout(5):
+                await rig.clock.tick(30)
+                # Re-arming the same interval proves the failed retry finished.
+                next_retry = await rig.clock.waits[30].get()
+        else:
+            await rig.manager.retry()
+        assert (rig.manager.network_admission()[1], calls) == (
+            "proxy_dns_failed",
+            [False, False],
+        )
+        answers = True
+        if automatic:
+            next_retry.set()
+            await rig.phase("disabled")
+        else:
+            assert (await rig.manager.retry()).phase == "disabled"
+        async with rig.manager.acquire("acp") as direct:
+            assert direct.http_proxy_url is None
+        assert (await rig.manager.retry()).phase == "disabled"
+        assert calls == [False, False, True]
+        assert not rig.platform.processes
+        assert (await audits(database)).count(("config_update", "success", None)) == 2
+    finally:
+        await rig.manager.close()
+
+
+async def test_failed_enabled_start_rejects_unstaged_disable_on_retry(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.settings.update(
+        config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
+    )
+    rig.platform.faults["privilege"] = "proxy_privilege_required"
+    calls = []
+
+    async def provision():
+        calls.append(rig.manager.network_admission()[1])
+
+    try:
+        await rig.manager.start(disabled_check=provision)
+        assert rig.manager.network_admission()[1] == "proxy_privilege_required"
+        assert calls == []
+        # An out-of-band settings edit did not stage a manager disable.
+        await rig.settings.update({"enabled": False})
+        for _ in range(2):
+            assert (await rig.manager.retry()).error_code == "proxy_configuration_error"
+            assert calls == []
+        assert (await rig.manager.disable()).phase == "disabled"
+        assert len(calls) == 1 and calls[0] is not None
+    finally:
+        await rig.manager.close()
+
+
+async def test_staged_disable_checks_durable_intent_after_provisioning(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+
+    async def provision():
+        await transitions.require_disabled()
+        # A separate SQLite writer changes network intent while DNS is in flight.
+        await transitions.stage(config(), "unchanged", restore_required=False)
+
+    try:
+        await rig.manager.start(disabled_check=provision)
+        assert await transitions.pending() is not None
+        assert rig.manager.network_admission()[1] == "proxy_lost"
+        assert (await rig.manager.retry()).phase == "ready"
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("operation", ["retry", "disable"])
+async def test_unreadable_start_preserves_staged_route_restoration(
+    database, tmp_path, monkeypatch, operation
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    # A crash can leave the disable intent after retiring the route ownership row.
+    await transitions.set_routes_owned(False)
+    calls = []
+
+    async def unreadable(_):
+        raise OSError("temporary transition read failure")
+
+    async def provision():
+        await transitions.require_disabled()
+        calls.append(rig.manager.network_admission()[1])
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(type(transitions), "pending", unreadable)
+            await rig.manager.start(disabled_check=provision)
+        assert rig.manager.network_admission()[1] == "proxy_configuration_error"
+        rig.platform.faults["stop"] = "proxy_route_failed"
+        recover = rig.manager.retry if operation == "retry" else rig.manager.disable
+        result = await recover()
+        assert (result.phase, result.error_code, calls) == (
+            "error",
+            "proxy_route_failed",
+            [],
+        )
+        assert (await rig.settings.get_nonsecret()).enabled
+        assert await transitions.pending() is not None
+        del rig.platform.faults["stop"]
+        assert (await recover()).phase == "disabled"
+        assert len(calls) == 1 and calls[0] is not None
     finally:
         await rig.manager.close()
 

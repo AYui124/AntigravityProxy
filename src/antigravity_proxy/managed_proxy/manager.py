@@ -28,6 +28,7 @@ from antigravity_proxy.managed_proxy.sing_box import SingBoxCompiler
 from antigravity_proxy.managed_proxy.transitions import (
     ConfigTransitions,
     PasswordIntent,
+    Transition,
 )
 from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
@@ -198,6 +199,7 @@ class ManagedTunnelManager:
         self._sleep = sleep
         self._lock = asyncio.Lock()
         self._started = self._closed = False
+        self._pending_disabled_check: Callable[[], Awaitable[None]] | None = None
         self._snapshot = ManagedProxySnapshot("starting")
         self._generation = 0
         self._config = ManagedProxyConfig()
@@ -452,7 +454,9 @@ class ManagedTunnelManager:
             action, "failure" if code else "success", error_code=code
         )
 
-    async def _restore_routes(self) -> bool:
+    async def _restore_routes(self, transition: Transition | None = None) -> bool:
+        if transition is not None and transition.restore_required:
+            self._routes_owned = True
         try:
             await self._teardown()
             return True
@@ -477,37 +481,53 @@ class ManagedTunnelManager:
             self._snapshot = replace(self._snapshot, phase="suspended")
         await self._record("fail_closed", self._snapshot.error_code)
 
+    async def _publish_disabled(self, action: ProxyAuditAction | None = None) -> None:
+        if self._pending_disabled_check is not None:
+            await self._transitions.require_disabled()
+            await self._pending_disabled_check()
+        # Re-read intent after the asynchronous check, just before opening admission.
+        await self._transitions.require_disabled()
+        self._snapshot = replace(
+            self._snapshot, phase="disabled", error_code=None, checks=ProbeSummary()
+        )
+        if action is not None:
+            await self._record(action, None)
+        self._pending_disabled_check = None
+
     async def _activate(
-        self,
-        action: ProxyAuditAction,
-        *,
-        disabled_check: Callable[[], Awaitable[None]] | None = None,
+        self, action: ProxyAuditAction, *, restored_transition: Transition | None = None
     ) -> None:
         self._cancel_timer()
         self._fence("starting", None)
-        if not await self._restore_routes():
-            await self._record(action, self._snapshot.error_code)
-            return
-        self._generation += 1
         began = monotonic()
-        self._snapshot = replace(
-            self._snapshot, checks=ProbeSummary(), helper_version=None
-        )
         stage: ProxyErrorCode = "proxy_configuration_error"
         try:
-            pending = await self._transitions.pending()
-            if pending:
-                config = self._config = await self._transitions.commit(pending)
-                if not config.enabled:
-                    if disabled_check is not None:
-                        await disabled_check()
-                    self._snapshot = replace(self._snapshot, phase="disabled")
-                    await self._record(action, None)
+            pending = restored_transition
+            if pending is None:
+                pending = await self._transitions.pending()
+                if not await self._restore_routes(pending):
+                    await self._record(action, self._snapshot.error_code)
                     return
-            else:
-                config = self._config = await self.settings.get()
+            self._generation += 1
+            self._snapshot = replace(
+                self._snapshot, checks=ProbeSummary(), helper_version=None
+            )
+            if pending is not None or (
+                self._pending_disabled_check is not None and not self._config.enabled
+            ):
+                self._config = (
+                    await self._transitions.commit(pending)
+                    if pending is not None
+                    else await self.settings.get_nonsecret()
+                )
+                if not self._config.enabled:
+                    await self._publish_disabled(action)
+                    return
+            config = await self.settings.get()
             if not config.enabled:
+                # An enabled recovery needs an explicit disable transition.
                 raise ProxyError(stage)
+            self._config = config
             password = await self._secret(config)
             stage = "proxy_helper_invalid"
             version = await self.platform.preflight()
@@ -546,6 +566,8 @@ class ManagedTunnelManager:
                 return
             self._environment = environment
             self._password = password
+            # Enabled startup verified the resolvers over the managed route.
+            self._pending_disabled_check = None
             self._snapshot = replace(
                 self._snapshot,
                 phase="ready",
@@ -573,23 +595,18 @@ class ManagedTunnelManager:
             if self._started or self._closed:
                 return
             self._started = True
+            self._pending_disabled_check = disabled_check
             try:
                 pending = await self._transitions.pending()
-                if pending is not None and pending.restore_required:
-                    self._routes_owned = True
-                if not await self._restore_routes():
+                if not await self._restore_routes(pending):
                     await self._record("auto_restore", self._snapshot.error_code)
                     return
                 if self.files.directory.exists():
                     self.files.cleanup_stale()
                 if pending is not None:
-                    await self._activate("auto_restore", disabled_check=disabled_check)
+                    await self._activate("auto_restore", restored_transition=pending)
                     return
                 self._config = await self.settings.get_nonsecret()
-                if not self._config.enabled and disabled_check is not None:
-                    # One durable snapshot must permit direct traffic after native
-                    # ownership restoration and before the provisioning check.
-                    await self._transitions.require_disabled()
             except Exception as exc:
                 await self._fail(exc, "proxy_configuration_error")
                 await self._record("auto_restore", self._snapshot.error_code)
@@ -598,9 +615,7 @@ class ManagedTunnelManager:
             if self._config.enabled:
                 await self._activate("auto_restore")
             else:
-                if disabled_check is not None:
-                    await disabled_check()
-                self._snapshot = ManagedProxySnapshot("disabled")
+                await self._publish_disabled()
 
     async def close(self) -> None:
         await _finish(self._close())
@@ -710,21 +725,18 @@ class ManagedTunnelManager:
             )
             self._cancel_timer()
             self._fence("stopping", None)
-            if not await self._restore_routes():
+            if not await self._restore_routes(intent):
                 await self._record(action, self._snapshot.error_code)
                 return self._snapshot
             await self._transitions.write_credential(intent, password)
             self._config = await self._transitions.commit(intent)
+            if not candidate.enabled:
+                self._generation += 1
+                await self._publish_disabled(action)
+                return self._snapshot
         except Exception as exc:
             return await self._change_failed(action, exc)
-        if candidate.enabled:
-            await self._activate(action)
-        else:
-            self._generation += 1
-            self._snapshot = replace(
-                self._snapshot, phase="disabled", checks=ProbeSummary()
-            )
-            await self._record(action, None)
+        await self._activate(action)
         return self._snapshot
 
     async def _change_failed(
