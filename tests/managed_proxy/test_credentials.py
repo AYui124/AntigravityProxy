@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from threading import Event
 
 import pytest
@@ -198,3 +199,73 @@ async def test_recover_interrupted_keyring_commit(database, kind):
             ],
         }
         assert changes == originals + recovered[kind]
+
+
+@pytest.mark.asyncio
+async def test_read_after_absent_clear_commit_preserves_owner_success(database):
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedOwner(ManagedProxySettingsService):
+        @asynccontextmanager
+        async def writer(self):
+            async with super().writer() as db:
+                yield db
+            if not committed.is_set():
+                committed.set()
+                await resume.wait()
+
+    store = CredentialStore(MemoryBackend())
+    owner = PausedOwner(database, store)
+    reader = ManagedProxySettingsService(database, store)
+    clearing = asyncio.create_task(owner.clear_password())
+    async with asyncio.timeout(5):
+        try:
+            await committed.wait()
+            assert not (await reader.get()).password_configured
+        finally:
+            resume.set()
+        await clearing
+    async with database() as db:
+        event = (await db.scalars(select(ProxyAuditEvent))).one()
+        assert (event.action, event.outcome) == ("password_cleared", "success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True])
+async def test_explicit_disable_retains_unresolved_credential(database, locked):
+    class InterruptedBackend(MemoryBackend):
+        def set_password(self, service, username, password):
+            super().set_password(service, username, password)
+            if password == "replacement":
+                raise RuntimeError("interrupted")
+
+    backend = InterruptedBackend()
+    service = ManagedProxySettingsService(database, CredentialStore(backend))
+    await service.update(
+        {"enabled": True, "upstream_host": "example.org", "upstream_port": 8443}
+    )
+    await service.set_password("original")
+    with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+        await service.set_password("replacement")
+    async with database() as db:
+        pending = (await db.get(SystemSetting, "managed_proxy.pending_password")).value
+    backend.locked = locked
+    assert not (await service.update({"enabled": False})).enabled
+    async with database() as db:
+        assert (
+            await db.get(SystemSetting, "managed_proxy.pending_password")
+        ).value == pending
+        assert not (await db.get(SystemSetting, "managed_proxy.config")).value[
+            "enabled"
+        ]
+        events = (
+            await db.scalars(select(ProxyAuditEvent).order_by(ProxyAuditEvent.id))
+        ).all()
+        assert [(e.action, e.outcome, e.changed_fields) for e in events[2:]] == [
+            ("config_update", "success", ["enabled"])
+        ]
+    backend.locked = False
+    await service.clear_password()
+    current = await service.get()
+    assert not current.enabled and not current.password_configured

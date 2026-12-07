@@ -81,7 +81,9 @@ class ManagedProxySettingsService(ResourceService):
                 raise ProxyError("proxy_configuration_error")
             async with self.writer() as db:
                 row = await self._row(db)
-                await self._recover(db, row)
+                # Disabling must remain available while a credential needs recovery.
+                if patch.get("enabled") is not False:
+                    await self._recover(db, row)
                 before = _validate(row.value).stored_values()
                 config = _validate(before | dict(patch))
                 row.value = config.stored_values()
@@ -136,10 +138,15 @@ class ManagedProxySettingsService(ResourceService):
                 if action == "password_set" and not isinstance(password, str):
                     raise ProxyError("proxy_configuration_error")
                 await self._recover(db, row, explicit_retry=True)
+                was_present = await self.credentials.get(PASSWORD_REF) is not None
+                if action == "password_cleared" and not was_present:
+                    # No external mutation remains. Commit the reference and audit now.
+                    self._complete(db, row, action)
+                    return
                 pending = _PendingPassword(
                     operation_id=uuid4().hex,
                     action=action,
-                    was_present=await self.credentials.get(PASSWORD_REF) is not None,
+                    was_present=was_present,
                 )
                 db.add(SystemSetting(key=_PENDING_KEY, value=pending.model_dump()))
         except ProxyError as exc:
