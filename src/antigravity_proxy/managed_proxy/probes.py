@@ -238,7 +238,7 @@ class TunnelProbes:
                 checks, https=True, duration_ms=int((monotonic() - began) * 1000)
             )
         except (TimeoutError, httpx.TimeoutException):
-            timed_out = stage != "proxy_tun_failed"
+            timed_out = True
         except ProxyError as exc:
             stage = exc.code
         except (OSError, ValueError, httpx.HTTPError):

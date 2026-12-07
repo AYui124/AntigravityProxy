@@ -9,7 +9,11 @@ type IPAddress = IPv4Address | IPv6Address
 class TunnelProcess(Protocol):
     async def wait_ready(self) -> None: ...
     async def check_ready(self) -> None:
-        """Require fresh native evidence that the owned helper and TUN are ready."""
+        """Require fresh native evidence that the owned helper and TUN are ready.
+
+        Raise TimeoutError for a native deadline so the supervisor can retry.
+        Report a definite helper or interface failure with a fixed ProxyError.
+        """
         ...
 
     async def wait(self) -> int: ...
@@ -34,8 +38,10 @@ class TunnelPlatform(Protocol):
     ) -> None:
         """Hand the new process to claim synchronously before waiting for setup.
 
-        The adapter owns all provisional resources until handoff, including
-        asynchronous native creation that outlives cancellation of this call.
+        Ownership transfers when claim returns successfully on the manager's
+        event loop. The handoff closes when start exits. A late or duplicate
+        claim raises ProxyError and leaves the handle owned by the adapter.
+        stop() must join and reap creation that outlives this call.
         """
         ...
 

@@ -678,6 +678,51 @@ async def test_partial_native_launch_is_reaped_before_route_restore(
         await rig.manager.close()
 
 
+async def test_native_claim_during_stop_is_rejected_and_reaped_by_adapter(
+    database, tmp_path, monkeypatch
+):
+    from .fakes import Helper
+
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    provisional = Helper(rig.platform.events)
+    completing = asyncio.Event()
+    creation = None
+    rejected = []
+
+    async def create_native(claim):
+        await completing.wait()
+        try:
+            claim(provisional)
+        except ProxyError as exc:
+            rejected.append(exc.code)
+            await provisional.terminate()
+
+    async def start(path, upstream_ips, claim):
+        nonlocal creation
+        creation = asyncio.create_task(create_native(claim))
+        # Native creation outlives cancellation of the launcher's await.
+        await asyncio.shield(creation)
+
+    restore = rig.platform.stop
+
+    async def stop():
+        completing.set()
+        await creation
+        await restore()
+
+    monkeypatch.setattr(rig.platform, "start", start)
+    monkeypatch.setattr(rig.platform, "stop", stop)
+    try:
+        failed = await rig.enable(connect_timeout_seconds=1)
+        assert (failed.phase, failed.error_code) == ("suspended", "proxy_tun_failed")
+        assert rejected == ["proxy_tun_failed"]
+        assert provisional.exit.is_set()
+        assert rig.platform.events[-2:] == ["terminated", "restored"]
+    finally:
+        await rig.manager.close()
+
+
 @pytest.mark.parametrize("action", ["disable", "clear_password"])
 async def test_unreadable_desired_config_fences_credential_and_disable_actions(
     database, tmp_path, monkeypatch, action
@@ -703,18 +748,31 @@ async def test_unreadable_desired_config_fences_credential_and_disable_actions(
         await rig.manager.close()
 
 
-async def test_unresponsive_native_readiness_has_bounded_failure(
-    database, tmp_path, monkeypatch
+@pytest.mark.parametrize("timeout_source", ["native", "deadline"])
+async def test_native_readiness_timeout_retries_once_after_two_seconds(
+    database, tmp_path, monkeypatch, timeout_source
 ):
     rig = Rig(database, tmp_path)
     await rig.manager.start()
     await rig.enable(probe_timeout_seconds=1)
-    monkeypatch.setattr(rig.platform.processes[0], "check_ready", asyncio.Event().wait)
+    calls = []
+
+    async def check_ready():
+        calls.append(timeout_source)
+        if timeout_source == "native":
+            raise TimeoutError()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rig.platform.processes[0], "check_ready", check_ready)
     try:
         await rig.clock.tick()
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(4):
+            retry = await rig.clock.waits[2].get()
+            assert calls == [timeout_source]
+            retry.set()
             failed = await rig.phase("suspended")
         assert failed.error_code == "proxy_tun_failed" and not failed.checks.helper
+        assert calls == [timeout_source, timeout_source]
         assert rig.clock.waits[2].empty()
     finally:
         await rig.manager.close()

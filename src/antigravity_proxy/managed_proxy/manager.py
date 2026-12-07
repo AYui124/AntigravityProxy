@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, Protocol, get_args
 
@@ -317,12 +318,21 @@ class ManagedTunnelManager:
             self._fence("degraded", "proxy_lost")
             self._exit_handler = asyncio.create_task(self._helper_lost(task))
 
-    def _claim_process(self, process: TunnelProcess) -> None:
-        if self._process is not None:
-            raise ProxyError("proxy_tun_failed")
-        self._process = process
-        self._exit = asyncio.create_task(process.wait())
-        self._exit.add_done_callback(self._on_exit)
+    async def _launch(self, path: Path, addresses: tuple[IPAddress, ...]) -> None:
+        accepting = True
+
+        def claim(process: TunnelProcess) -> None:
+            if not accepting or self._process is not None:
+                raise ProxyError("proxy_tun_failed")
+            self._exit = asyncio.create_task(process.wait())
+            self._process = process
+            self._exit.add_done_callback(self._on_exit)
+
+        try:
+            await self.platform.start(path, addresses, claim)
+        finally:
+            # Native creation can finish later, even while stop() is joining it.
+            accepting = False
 
     async def _helper_lost(self, task: asyncio.Task[int]) -> None:
         async with self._lock:
@@ -437,7 +447,7 @@ class ManagedTunnelManager:
                 self._routes_owned = True
                 self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
-                    await self.platform.start(path, addresses, self._claim_process)
+                    await self._launch(path, addresses)
                     if self._process is None or self._exit is None:
                         raise ProxyError("proxy_tun_failed")
                     await self._alive(self._process.wait_ready())
