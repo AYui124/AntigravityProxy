@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psutil
@@ -63,6 +64,73 @@ async def test_reads_utf8_lines_and_writes_within_root(client, workspace):
     if sys.platform in {"linux", "win32"}:
         await client.write_text_file("test", "new.txt", "selected")
         assert (workspace.path / "new.txt").read_text(encoding="utf-8") == "selected"
+
+
+@pytest.mark.asyncio
+async def test_failed_terminal_release_reserves_session_until_sibling_reaped(
+    runtime, monkeypatch
+):
+    from antigravity_proxy.acp import workspace_client
+
+    manager = runtime.manager(client_factory=workspace_client.WorkspaceAcpClient)
+    await manager.start()
+    one, continuation = [
+        await manager.create_session(runtime.workspace) for _ in range(2)
+    ]
+    client = manager._service.client
+    stream = one.prompt("hold")
+    failed, parked, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    native_open = workspace_client._open_child
+
+    @asynccontextmanager
+    async def controlled_open(argv, **kwargs):
+        async with native_open(argv, **kwargs) as child:
+            yield child
+        if argv[-1] == "failure":
+            failed.set()
+            raise OSError("private-child-output")
+        parked.set()
+        await release.wait()
+
+    monkeypatch.setattr(workspace_client, "_open_child", controlled_open)
+    try:
+        async with asyncio.timeout(6):
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+            for name in ("failure", "parked"):
+                await client.create_terminal(
+                    one.id,
+                    sys.executable,
+                    args=["-Ic", "import time; time.sleep(30)", name],
+                )
+            retiring = asyncio.create_task(one.retire())
+            try:
+                await asyncio.gather(failed.wait(), parked.wait())
+                # A complete sibling round trip also verifies continued service
+                # while native cleanup holds this session's reservation.
+                assert (await collect(continuation, "hello"))[-1].kind == "completed"
+                with pytest.raises(AcpRuntimeError, match="session_busy"):
+                    await manager.resume_session(one.id, cwd=runtime.workspace)
+                assert not retiring.done()
+                assert not any(
+                    r["method"] == "session/close" for r in requests(runtime.home)
+                )
+            finally:
+                release.set()
+                with pytest.raises(RequestError) as caught:
+                    await retiring
+                assert "private-child-output" not in repr(caught.value)
+            assert not client._terminals and not manager._service.callbacks.loading
+            assert [
+                r["params"]["sessionId"]
+                for r in requests(runtime.home)
+                if r["method"] == "session/close"
+            ] == [one.id]
+            assert await manager.resume_session(continuation.id) is continuation
+            await manager.stop()
+    finally:
+        release.set()
+        await stream.aclose()
 
 
 @pytest.mark.asyncio

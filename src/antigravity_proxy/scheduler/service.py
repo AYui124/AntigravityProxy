@@ -262,8 +262,10 @@ class Scheduler:
         try:
             return await self._consume(handle, session)
         finally:
-            await session.retire()
-            handle._session = None
+            try:
+                await session.retire()
+            finally:
+                handle._session = None
 
     async def _consume(self, handle: TaskHandle, session: Session) -> TerminalEvent:
         def before_send() -> TerminalEvent | None:

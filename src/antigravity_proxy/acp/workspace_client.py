@@ -529,13 +529,18 @@ class WorkspaceAcpClient(AcpClient):
         return ReleaseTerminalResponse()
 
     async def release_session(self, session_id: str) -> None:
-        await asyncio.gather(
-            *(
-                self._release(key, terminal)
-                for key, terminal in self._terminals.items()
-                if terminal.owner == session_id
-            )
-        )
+        releases = [
+            asyncio.create_task(self._release(key, terminal))
+            for key, terminal in self._terminals.items()
+            if terminal.owner == session_id
+        ]
+        try:
+            await asyncio.gather(*releases)
+        except BaseException:
+            # Keep the first failure and the session reservation while sibling
+            # releases finish their native process cleanup.
+            await wait_for_cleanup(asyncio.gather(*releases, return_exceptions=True))
+            raise
 
     async def _shutdown(self) -> None:
         results = await asyncio.gather(

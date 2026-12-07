@@ -156,6 +156,24 @@ async def runtime(tmp_path, migrated_database):
         await engine.dispose()
 
 
+async def test_failed_retirement_clears_session_and_preserves_terminal_outcome(
+    runtime, monkeypatch
+):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make()
+    handle = await scheduler.submit(spec("work"))
+    await agent.prompted.get()
+
+    async def fail():
+        raise RuntimeError("private-child-output")
+
+    monkeypatch.setattr(handle._session, "retire", fail)
+    agent.turns["work"].put_nowait(TaskCompleted("end_turn"))
+    assert await handle.wait() == TaskCompleted("end_turn")
+    assert handle._session is None
+    await asyncio.wait_for(scheduler.close(), 3)
+
+
 async def test_three_slots_and_next_key_runs_after_a_flood(runtime):
     make, spec, agent, _, _, _ = runtime
     scheduler = make()
