@@ -2,7 +2,7 @@
 
 日期：2026-12-07
 
-状态：待批准
+状态：已批准
 
 关联设计：`docs/superpowers/specs/2026-12-04-antigravity-proxy-design.md`
 
