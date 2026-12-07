@@ -174,3 +174,28 @@ async def test_persisted_entrypoint_must_match_recorded_absolute_target(
         )
     assert (await locator.discover()).executable == fallback
     assert all(call[0][0] == str(fallback) for call in runtime.calls)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        (
+            "managed_proxy.config",
+            {"enabled": True, "upstream_host": "proxy.example", "upstream_port": 1080},
+        ),
+        ("managed_proxy.route_ownership", {"owned": True}),
+        ("managed_proxy.transition", {}),
+    ],
+)
+async def test_unwired_locator_refuses_persisted_managed_state(runtime, key, value):
+    from antigravity_proxy.api.errors import DomainError
+    from antigravity_proxy.db.models import SystemSetting
+
+    locator, _ = runtime.manager()
+    runtime.binary(locator.managed_executable)
+    async with runtime.sessions.begin() as db:
+        db.add(SystemSetting(key=key, value=value))
+    with pytest.raises(DomainError) as error:
+        await locator.discover()
+    assert error.value.code in {"proxy_configuration_error", "proxy_lost"}
+    assert not runtime.calls

@@ -7,8 +7,14 @@ from itertools import chain
 from pathlib import Path
 
 from antigravity_proxy.agy.commands import run_process
+from antigravity_proxy.agy.environment import (
+    AgyEnvironmentProvider,
+    DisabledNetworkGate,
+)
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.types import AgyInstallation, ProcessRunner
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
 from antigravity_proxy.paths import AppPaths, ensure_private_data_dir
 
 _VERSION = re.compile(
@@ -25,12 +31,16 @@ class AgyLocator:
         paths: AppPaths,
         repository: InstallationRepository,
         *,
+        provider: AgyEnvironmentProvider | None = None,
         runner: ProcessRunner = run_process,
         platform: str = sys.platform,
         environ: Mapping[str, str] | None = None,
     ):
         self.paths = paths
         self.repository = repository
+        self.provider = provider or AgyEnvironmentProvider(
+            DisabledNetworkGate(repository.sessions)
+        )
         self.platform = platform
         self.runner = runner
         ambient = os.environ if environ is None else environ
@@ -118,13 +128,28 @@ class AgyLocator:
         return None
 
     async def probe(self, path: Path) -> AgyInstallation | None:
+        return await self.provider.run(
+            "detect", lambda lease: self._probe_path(path, lease)
+        )
+
+    async def _probe_path(
+        self, path: Path, lease: AgyExecutionLease
+    ) -> AgyInstallation | None:
         candidate = self._resolve(path)
-        return await self._probe(candidate[0], path) if candidate else None
+        return await self._probe(candidate[0], path, lease) if candidate else None
 
     async def _probe(
-        self, executable: Path, entrypoint: Path
+        self, executable: Path, entrypoint: Path, lease: AgyExecutionLease
     ) -> AgyInstallation | None:
-        env = self.environment()
+        identity = (
+            VerifiedAgy.capture(executable)
+            if self.windows and lease.http_proxy_url
+            else None
+        )
+        env = self.environment() | lease.environment
+        await self.provider.guard_launch(
+            lease, executable, identity, windows=self.windows
+        )
         try:
             version = await self.runner(
                 (str(executable), "--version"),
@@ -135,6 +160,9 @@ class AgyLocator:
             match = _VERSION.fullmatch(version.stdout.strip())
             if version.returncode or not match:
                 return None
+            await self.provider.guard_launch(
+                lease, executable, identity, windows=self.windows
+            )
             help_text = await self.runner(
                 (str(executable), "acp", "--help"),
                 env=env,
@@ -142,7 +170,9 @@ class AgyLocator:
                 timeout=5,
             )
             if not help_text.returncode and _ACP_USAGE.search(help_text.stdout):
-                return AgyInstallation(executable, match[1], entrypoint.absolute())
+                return AgyInstallation(
+                    executable, match[1], entrypoint.absolute(), identity
+                )
         except (OSError, ValueError):
             pass
         return None
@@ -150,6 +180,14 @@ class AgyLocator:
     async def discover(
         self, explicit_path: Path | None = None
     ) -> AgyInstallation | None:
+        return await self.provider.run(
+            "detect", lambda lease: self._discover(explicit_path, lease)
+        )
+
+    async def _discover(
+        self, explicit_path: Path | None, lease: AgyExecutionLease
+    ) -> AgyInstallation | None:
+        lease.check()
         saved = await self.repository.persisted_paths()
         explicit = ((Path(explicit_path), None),) if explicit_path is not None else ()
         system = ((path, None) for path in self._system_candidates())
@@ -164,7 +202,7 @@ class AgyLocator:
             if key in seen:
                 continue
             seen.add(key)
-            installation = await self._probe(executable, candidate)
+            installation = await self._probe(executable, candidate, lease)
             if installation is not None:
                 await self.repository.save(installation)
                 return installation

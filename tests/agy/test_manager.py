@@ -59,7 +59,7 @@ async def test_explicit_install_uses_official_private_file_and_isolated_home(
 async def test_failure_discards_untrusted_output_and_cleans_temporary_file(
     runtime, stage, caplog
 ):
-    async def failing_download(url, destination):
+    async def failing_download(url, destination, *, proxy):
         runtime.downloads.append((url, destination))
         destination.write_bytes(b"partial")
         raise OSError("unlabeled-private-text")
@@ -136,10 +136,10 @@ async def test_concurrent_updates_are_serialized_and_reprobe_same_binary(
     # task runs, its first possible suspension must be the operation lock.
     from antigravity_proxy.agy.types import AgyInstallation
 
-    async def already_discovered(explicit_path):
+    async def already_discovered(explicit_path, lease):
         return AgyInstallation(path, "1.2.3")
 
-    monkeypatch.setattr(other.locator, "discover", already_discovered)
+    monkeypatch.setattr(other.locator, "_discover", already_discovered)
     second = asyncio.create_task(other.update())
     await asyncio.sleep(0)
     release.set()
@@ -339,6 +339,7 @@ async def test_production_download_total_deadline_includes_headers_and_body(
             await download_installer(
                 "https://antigravity.google/cli/install.sh",
                 tmp_path / "fixture",
+                proxy=None,
                 transport=httpx.MockTransport(handle),
                 deadline=0.05,
             )
@@ -403,7 +404,7 @@ async def test_installer_staging_checks_native_acl_under_permissive_temp(runtime
         temp,
     )
 
-    async def inspect(url, destination):
+    async def inspect(url, destination, *, proxy):
         for path in (destination.parent, destination):
             sddl = ps("(Get-Acl -LiteralPath $env:TARGET).Sddl", path)
             assert ";;;WD)" not in sddl
@@ -542,6 +543,7 @@ async def test_production_download_validates_response(
     operation = download_installer(
         "https://antigravity.google/cli/install.sh",
         dest,
+        proxy=None,
         transport=httpx.MockTransport(handle),
     )
     if valid:
@@ -705,6 +707,11 @@ async def test_group_cleanup_signals_original_pgid_until_gone_before_reaping():
             return self.returncode
 
     class EmptyTree:
+        group_drained = False
+
+        async def wait_children(self):
+            pass
+
         def observe(self):
             pass
 
@@ -753,6 +760,11 @@ async def test_reap_completes_with_saturated_default_executor():
             return self.poll()
 
     class Tree:
+        group_drained = False
+
+        async def wait_children(self):
+            pass
+
         def observe(self):
             pass
 
@@ -811,6 +823,11 @@ async def test_repeated_caller_cancellation_waits_for_one_reap_before_unlock(
             return self.returncode
 
     class Tree:
+        group_drained = False
+
+        async def wait_children(self):
+            pass
+
         def observe(self):
             events.append("observed")
 
@@ -869,12 +886,18 @@ async def test_expired_signal_deadline_allows_one_final_nonblocking_reap(monkeyp
 
     class Leader:
         pid = 123
+        returncode = None
 
         def poll(self):
             events.append("poll")
             return None
 
     class Tree:
+        group_drained = False
+
+        async def wait_children(self):
+            pass
+
         def observe(self):
             pass
 
@@ -969,3 +992,67 @@ async def test_posix_cleanup_exception_precedence(
             elif cleanup_error is not None:
                 assert caught.value.__cause__ is cleanup_error
     assert events == ["cleanup started", "cleanup settled"]
+
+
+async def test_installer_client_receives_only_explicit_proxy(tmp_path, monkeypatch):
+    import httpx
+
+    from antigravity_proxy.agy.manager import POSIX_INSTALLER, download_installer
+
+    observed = {}
+
+    def client(**options):
+        observed.update(options)
+        raise OSError("stopped at transport")
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setenv("HTTP_PROXY", "ambient-secret")
+    with pytest.raises(OSError):
+        await download_installer(
+            POSIX_INSTALLER,
+            tmp_path / "file",
+            proxy="http://test%40user@192.0.2.1:1080",
+        )
+    assert observed["trust_env"] is False
+    assert observed["proxy"] == "http://test%40user@192.0.2.1:1080"
+
+
+async def test_known_reparented_child_waits_until_exit_after_kill():
+    from antigravity_proxy.agy.commands import DescendantTracker, _stop_group
+
+    class Process:
+        pid = 10
+        returncode = None
+
+        def is_running(self):
+            return True
+
+        def children(self, recursive):
+            return []
+
+        def poll(self):
+            self.returncode = 0
+            return 0
+
+    signalled, exited = asyncio.Event(), asyncio.Event()
+
+    class Detached(Process):
+        def kill(self):
+            signalled.set()
+
+        def status(self):
+            return "zombie" if exited.is_set() else "running"
+
+    leader = Process()
+    tree = DescendantTracker(leader)
+    tree.descendants.add(Detached())
+    async with asyncio.timeout(2):
+        stop = asyncio.create_task(
+            _stop_group(leader, tree, lambda pgid: None, lambda pgid: False)
+        )
+        await signalled.wait()
+        try:
+            assert not stop.done()
+        finally:
+            exited.set()
+            await stop

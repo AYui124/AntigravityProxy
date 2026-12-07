@@ -1,9 +1,11 @@
 import asyncio
+import ctypes as c
 import json
 import re
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path, PureWindowsPath
@@ -13,7 +15,13 @@ from uuid import UUID
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.managed_proxy.platforms.base import IPAddress, canonical_ip
 from antigravity_proxy.managed_proxy.types import TUN_IPV4, TUN_IPV6, ProxyError
-from antigravity_proxy.managed_proxy.windows_job import system_directory
+from antigravity_proxy.managed_proxy.windows_job import (
+    HANDLE,
+    U32,
+    function,
+    system_directory,
+    system_library,
+)
 
 _ID = re.compile(r"AntigravityProxy-[a-f0-9]{32}")
 _PREFIX = (
@@ -247,6 +255,35 @@ class VerifiedAgy:
         except (OSError, ValueError, RuntimeError):
             pass
         raise ProxyError("proxy_helper_invalid")
+
+    @contextmanager
+    def pin_for_spawn(self) -> Iterator[None]:
+        # Freeze path components against rename/delete and the image against writes
+        # until CreateProcess has mapped the image into the suspended child.
+        kernel = system_library("kernel32")
+        open_path = function(
+            kernel,
+            "CreateFileW",
+            HANDLE,
+            c.c_wchar_p,
+            U32,
+            U32,
+            HANDLE,
+            U32,
+            U32,
+            HANDLE,
+        )
+        close = function(kernel, "CloseHandle", c.c_int, HANDLE)
+        with ExitStack() as pins:
+            for part in (*reversed(self.path.parents), self.path):
+                share = 1 if part == self.path else 3  # FILE_SHARE_READ / WRITE
+                handle = open_path(str(part), 1, share, None, 3, 0x02200000, None)
+                if handle == HANDLE(-1).value:
+                    raise ProxyError("proxy_helper_invalid")
+                pins.callback(close, handle)
+            if VerifiedAgy.capture(self.path) != self:
+                raise ProxyError("proxy_helper_invalid")
+            yield
 
 
 class WindowsGuard:

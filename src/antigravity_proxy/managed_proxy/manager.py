@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol, get_args
 
 from pydantic import ValidationError
 
+from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.managed_proxy.platforms.base import (
     GuardedTunnel,
     IPAddress,
@@ -77,11 +78,7 @@ def _public_candidate(candidate: ManagedProxyConfig) -> ManagedProxyConfig:
 
 async def _join[T](task: asyncio.Task[T]) -> T:
     # Caller disconnect/cancellation must not strand half a spawn or route switch.
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.shield(task)
-        raise
+    return await wait_for_cleanup(task)
 
 
 async def _finish[T](operation: Coroutine[Any, Any, T]) -> T:
@@ -103,6 +100,14 @@ class AgyExecutionLease:
     def revoked(self) -> bool:
         return self._code is not None
 
+    @property
+    def loss_code(self) -> ProxyErrorCode | None:
+        return self._code
+
+    def check(self) -> None:
+        if self._code:
+            raise ProxyError(self._code)
+
     def _revoke(self, code: ProxyErrorCode) -> None:
         self._code = self._code or code
 
@@ -121,6 +126,10 @@ class AgyExecutionLease:
         )
         if any(isinstance(result, BaseException) for result in results):
             raise ProxyError("proxy_lost")
+
+        if self.revoked:
+            self.environment.clear()
+            self.http_proxy_url = None
 
     @asynccontextmanager
     async def child[T](
@@ -247,13 +256,15 @@ class ManagedTunnelManager:
             await participant.proxy_lost(self._drain_code, self._drain_generation)
             self._pending.pop(key, None)
 
+        leases = self._leases.copy()
         results = await asyncio.gather(
             *(notify(key, p) for key, p in self._pending.items()),
-            *(lease._drain() for lease in self._leases),
+            *(lease._drain() for lease in leases),
             return_exceptions=True,
         )
         if any(isinstance(result, BaseException) for result in results):
             raise ProxyError("proxy_lost")
+        self._leases.difference_update(leases)
         if self._process is not None:
             exit_task, self._exit = self._exit, None
             await self._process.terminate()

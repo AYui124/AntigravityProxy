@@ -7,8 +7,9 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
+from typing import Any
 
 import psutil  # type: ignore[import-untyped]
 
@@ -44,49 +45,45 @@ def installer_argv(platform: str, script: Path, env: dict[str, str]) -> tuple[st
 
 
 if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
+    from antigravity_proxy.managed_proxy.windows_job import WindowsJob
 
-    # Start suspended, attach to an unnamed job, then resume. A short-lived
-    # parent cannot spawn an untracked descendant between launch and attachment.
-    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    async def spawn_windows_cli(
+        *argv: str, **options: Any
+    ) -> asyncio.subprocess.Process:
+        from antigravity_proxy.agy.process_registry import cli_image
 
-    def _win_function(name, restype, *argtypes):
-        fn = getattr(_kernel, name)
-        fn.argtypes = argtypes
-        fn.restype = restype
-        return fn
+        identity = cli_image(Path(argv[0]))
+        with identity.pin_for_spawn() if identity else nullcontext():
+            return await asyncio.create_subprocess_exec(*argv, **options)
 
-    _handle = wintypes.HANDLE
-    _create_job = _win_function("CreateJobObjectW", _handle, _handle, wintypes.LPCWSTR)
-    _open = _win_function(
-        "OpenProcess", _handle, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
-    )
-    _assign = _win_function("AssignProcessToJobObject", wintypes.BOOL, _handle, _handle)
-    _terminate = _win_function(
-        "TerminateJobObject", wintypes.BOOL, _handle, wintypes.UINT
-    )
-    _close = _win_function("CloseHandle", wintypes.BOOL, _handle)
+    def attach_cli(pid: int) -> WindowsJob:
+        from antigravity_proxy.agy.process_registry import check_cli_launch
 
-    def _attach(pid: int) -> int:
-        job = _create_job(None, None)
-        if not job:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            process = _open(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
-            if not process:
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                if not _assign(job, process):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                _close(process)
-            psutil.Process(pid).resume()
-            return job
-        except BaseException:
-            _terminate(job, 1)
-            _close(job)
-            raise
+        check_cli_launch()
+        return WindowsJob.attach_suspended(pid)
+
+    async def stop_windows_child(
+        spawning: asyncio.Task[asyncio.subprocess.Process], job: WindowsJob | None
+    ) -> None:
+        from antigravity_proxy.agy.process_registry import reap_owned
+
+        process = await spawning
+
+        async def reap() -> None:
+            if job is not None:
+                await asyncio.to_thread(job.terminate)
+            elif process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            if process.stdin is not None:
+                process.stdin.close()
+            assert process.stdout is not None
+            async with asyncio.timeout(CLEANUP_TIMEOUT):
+                while await process.stdout.read(8192):
+                    pass
+                await process.wait()
+
+        await reap_owned(reap)
 
 
 class DescendantTracker:
@@ -94,6 +91,7 @@ class DescendantTracker:
 
     def __init__(self, root: psutil.Process):
         self.root = root
+        self.group_drained = False
         self.descendants: set[psutil.Process] = set()
 
     def observe(self) -> None:
@@ -118,6 +116,19 @@ class DescendantTracker:
             with suppress(psutil.NoSuchProcess):
                 child.kill()
 
+    async def wait_children(self) -> None:
+        while self.descendants:
+            self.observe()
+            self.kill_children()
+            for child in tuple(self.descendants):
+                try:
+                    if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+                        self.descendants.discard(child)
+                except psutil.NoSuchProcess:
+                    self.descendants.discard(child)
+            if self.descendants:
+                await asyncio.sleep(0.01)
+
 
 async def _read_output(reader: asyncio.StreamReader) -> str:
     output = bytearray()
@@ -138,6 +149,14 @@ async def _stop_group(
     # this PID/PGID until we reap it, so it cannot identify another group.
     pgid = process.pid
     deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT
+    if process.returncode is not None:
+        # A previous cleanup reaped the leader. Its PGID can now be reused.
+        # Verify absence and known process identities without signalling that number.
+        async with asyncio.timeout_at(deadline):
+            while not tree.group_drained and has_live_members(pgid):
+                await asyncio.sleep(0.01)
+            await tree.wait_children()
+        return process.returncode
     try:
         tree.observe()
     finally:
@@ -151,9 +170,12 @@ async def _stop_group(
                     if not has_live_members(pgid):
                         break  # remaining zombies cannot execute or fork
                     await asyncio.sleep(0.01)
+                tree.group_drained = True
         finally:
             try:
                 tree.kill_children()
+                async with asyncio.timeout_at(deadline):
+                    await tree.wait_children()
             finally:
                 # Reap only after the final signal. Never signal a numeric
                 # PGID once the kernel can reuse our original leader PID.
@@ -197,9 +219,12 @@ async def _reap_posix_on_exit(
         primary = exc
 
     watcher.cancel()
-    cleanup = asyncio.create_task(
-        _stop_group(process, tree, kill_group, has_live_members)
-    )
+    from antigravity_proxy.agy.process_registry import reap_owned
+
+    async def reap() -> None:
+        await _stop_group(process, tree, kill_group, has_live_members)
+
+    cleanup = asyncio.create_task(reap_owned(reap))
     try:
         await wait_for_cleanup(asyncio.gather(cleanup, watcher, return_exceptions=True))
     except asyncio.CancelledError as exc:
@@ -281,34 +306,26 @@ async def run_process(
     if sys.platform != "win32":
         return await _run_posix(argv, env, cwd, timeout)
     else:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=cwd,
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=0x00000004,  # CREATE_SUSPENDED
+        spawning = asyncio.create_task(
+            spawn_windows_cli(
+                *argv,
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=0x00000004,  # CREATE_SUSPENDED
+            )
         )
-        reader = process.stdout
-        assert reader is not None
         job = None
         try:
-            job = _attach(process.pid)
+            process = await asyncio.shield(spawning)
+            job = attach_cli(process.pid)
+            assert process.stdout is not None
             async with asyncio.timeout(timeout):
-                output = await _read_output(reader)
+                output = await _read_output(process.stdout)
                 return CommandResult(await process.wait(), output)
         finally:
-            if job is not None:
-                try:
-                    if not _terminate(job, 1):
-                        raise ctypes.WinError(ctypes.get_last_error())
-                finally:
-                    _close(job)
-            elif process.returncode is None:
-                process.kill()
-            # A full pipe can keep asyncio's process transport from completing.
-            async with asyncio.timeout(5):
-                while await reader.read(8192):
-                    pass
-                await process.wait()
+            await wait_for_cleanup(
+                asyncio.create_task(stop_windows_child(spawning, job))
+            )

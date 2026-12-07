@@ -45,7 +45,7 @@ async def runtime(tmp_path):
             }.get(key, (0, "unlabeled-private-text"))
         return CommandResult(*reply)
 
-    async def download(url, destination):
+    async def download(url, destination, *, proxy):
         state.downloads.append((url, destination))
         destination.write_bytes(b"fixture installer")
 

@@ -254,3 +254,37 @@ async def test_unavailable_model_releases_the_new_agent_session(runtime):
         "session/new",
         "session/close",
     ]
+
+
+@pytest.mark.asyncio
+async def test_generation_loss_fails_active_session_and_does_not_restart(
+    runtime, tmp_path
+):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+
+    manager = runtime.manager()
+    locator = manager._locator
+    rig = Rig(locator.repository.sessions, tmp_path)
+    provider = AgyEnvironmentProvider(rig.manager)
+    locator.provider = provider
+    rig.manager.register(provider.registry)
+    await rig.manager.start()
+    try:
+        async with asyncio.timeout(8):
+            await manager.start()
+            session = await manager.create_session(runtime.workspace)
+            stream = session.prompt("hold")
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+            await rig.enable()
+            events = [event async for event in stream]
+            assert [event.code for event in events] == ["proxy_lost"]
+            assert manager.last_exit.reason == "proxy_lost"
+            assert [entry["method"] for entry in requests(runtime.home)].count(
+                "spawn"
+            ) == 1
+    finally:
+        await manager.stop()
+        await rig.manager.close()

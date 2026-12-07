@@ -261,6 +261,8 @@ def test_posix_launcher_executes_inherited_directory_and_passes_original_environ
 
     env = {"PATH": "/opt/café:/bin/\udcfe", "NOMé": "café\udcff"}
     argv = ("café", "text with spaces", "$literal\udcff")
+    monkeypatch.setenv("HTTP_PROXY", "ambient-secret")
+    monkeypatch.setenv("ftp_proxy", "ambient-secret")
     monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path))
     monkeypatch.setattr(
         os, "fsencode", lambda value: value.encode("latin-1", "surrogateescape")
@@ -274,7 +276,9 @@ def test_posix_launcher_executes_inherited_directory_and_passes_original_environ
         assert command[5:] == tuple(map(str, pass_fds))
         assert pass_fds[0] == 37
         assert start_new_session
-        assert env is None
+        assert env["LD_LIBRARY_PATH"] == str(tmp_path)
+        assert "HTTP_PROXY" not in env
+        assert "FTP_PROXY" not in {key.upper() for key in env}
         assert os.environ["LD_LIBRARY_PATH"] == str(tmp_path)
         payload = json.loads(os.read(pass_fds[1], 4096))
         assert [base64.b64decode(arg) for arg in payload["argv"]] == [
@@ -700,3 +704,31 @@ async def test_failed_initialize_closes_callback_client(runtime):
     with pytest.raises(AcpRuntimeError, match="protocol_version"):
         await manager.start()
     assert closed.is_set()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "HTTP_PROXY",
+        "https_proxy",
+        "All_Proxy",
+        "NO_PROXY",
+        "ftp_proxy",
+        "PROXY_PASSWORD",
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_terminal_rejects_forwarded_proxy_credentials(
+    client, key, monkeypatch
+):
+    from acp.schema import EnvVariable
+
+    from antigravity_proxy.acp.workspace_client import _terminal_environment
+
+    monkeypatch.setenv(key, "ambient-secret")
+    assert key not in _terminal_environment(None)
+    with pytest.raises(RequestError) as error:
+        await client.create_terminal(
+            "test", sys.executable, env=[EnvVariable(name=key, value="managed-secret")]
+        )
+    assert "managed-secret" not in repr(error.value)

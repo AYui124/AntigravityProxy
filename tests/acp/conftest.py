@@ -5,13 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.repository import InstallationRepository
 from antigravity_proxy.agy.types import AgyInstallation
+from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
+from antigravity_proxy.settings import Settings
 
 
 @pytest_asyncio.fixture
@@ -19,7 +20,10 @@ async def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from antigravity_proxy.acp import process
 
     paths = AppPaths.from_data_dir(tmp_path / "proxy-data")
-    locator = AgyLocator(paths, InstallationRepository(async_sessionmaker()))
+    settings = Settings(data_dir=paths.data_dir)
+    run_migrations(settings.database_url)
+    engine = create_engine(settings)
+    locator = AgyLocator(paths, InstallationRepository(session_factory(engine)))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     fake = Path(__file__).parents[1] / "fixtures" / "fake_acp_agent.py"
@@ -48,3 +52,4 @@ async def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     for instance in managers:
         await instance.stop()
+    await engine.dispose()

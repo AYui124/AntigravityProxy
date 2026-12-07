@@ -59,11 +59,21 @@ class ManagedProxySettingsService(ResourceService):
             db.add(row)
         return row
 
-    async def get_nonsecret(self) -> ManagedProxyConfig:
-        """Read desired settings without reconciling or accessing the native keyring."""
+    async def get_nonsecret(
+        self, *, require_absent: tuple[str, ...] = ()
+    ) -> ManagedProxyConfig:
+        """Read desired settings and any admission markers in one SQLite snapshot."""
         async with self.factory() as db:
-            row = await db.get(SystemSetting, _CONFIG_KEY)
-            return _validate(row.value) if row is not None else ManagedProxyConfig()
+            rows = (
+                await db.scalars(
+                    select(SystemSetting).where(
+                        SystemSetting.key.in_((_CONFIG_KEY, *require_absent))
+                    )
+                )
+            ).all()
+            if any(row.key != _CONFIG_KEY for row in rows):
+                raise ProxyError("proxy_lost")
+            return _validate(rows[0].value) if rows else ManagedProxyConfig()
 
     async def get(self) -> ManagedProxyConfig:
         async with self.factory() as db:

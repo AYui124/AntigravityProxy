@@ -91,6 +91,48 @@ class WindowsJob:
         self._process = process
         self._code: int | None = None
 
+    @staticmethod
+    def _create_job(kernel, resources: ExitStack):
+        close = function(kernel, "CloseHandle", c.c_int, HANDLE)
+        job = function(kernel, "CreateJobObjectW", HANDLE, HANDLE, c.c_wchar_p)(
+            None, None
+        )
+        if not job:
+            raise ProxyError("proxy_tun_failed")
+        resources.callback(close, job)
+        limits = _ExtendedLimits()
+        limits.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not function(
+            kernel, "SetInformationJobObject", c.c_int, HANDLE, U32, HANDLE, U32
+        )(job, 9, c.byref(limits), c.sizeof(limits)):
+            raise ProxyError("proxy_tun_failed")
+        return job
+
+    @classmethod
+    def attach_suspended(cls, pid: int) -> "WindowsJob":
+        """Claim the suspended CLI child before its first instruction can execute."""
+        import psutil  # type: ignore[import-untyped]
+
+        kernel = system_library("kernel32")
+        close = function(kernel, "CloseHandle", c.c_int, HANDLE)
+        with ExitStack() as resources:
+            job = cls._create_job(kernel, resources)
+            # SYNCHRONIZE, QUERY_LIMITED_INFORMATION, SET_QUOTA, TERMINATE.
+            process = function(kernel, "OpenProcess", HANDLE, U32, c.c_int, U32)(
+                0x101101, False, pid
+            )
+            if not process:
+                raise ProxyError("proxy_tun_failed")
+            resources.callback(close, process)
+            if not function(
+                kernel, "AssignProcessToJobObject", c.c_int, HANDLE, HANDLE
+            )(job, process):
+                raise ProxyError("proxy_tun_failed")
+            psutil.Process(pid).resume()
+            owner = cls(kernel, job, process)
+            resources.pop_all()
+            return owner
+
     @classmethod
     def launch(cls, executable: Path, arguments: list[str]) -> "WindowsJob":
         if not executable.is_absolute():
@@ -98,18 +140,7 @@ class WindowsJob:
         kernel = system_library("kernel32")
         close = function(kernel, "CloseHandle", c.c_int, HANDLE)
         with ExitStack() as resources, ExitStack() as temporary:
-            job = function(kernel, "CreateJobObjectW", HANDLE, HANDLE, c.c_wchar_p)(
-                None, None
-            )
-            if not job:
-                raise ProxyError("proxy_tun_failed")
-            resources.callback(close, job)
-            limits = _ExtendedLimits()
-            limits.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not function(
-                kernel, "SetInformationJobObject", c.c_int, HANDLE, U32, HANDLE, U32
-            )(job, 9, c.byref(limits), c.sizeof(limits)):
-                raise ProxyError("proxy_tun_failed")
+            job = cls._create_job(kernel, resources)
             size = SIZE()
             initialize = function(
                 kernel,

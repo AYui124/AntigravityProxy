@@ -43,6 +43,7 @@ from acp.schema import (
 from antigravity_proxy.acp.client import AcpClient, AcpClientContext
 from antigravity_proxy.acp.process import _open_child
 from antigravity_proxy.agy.commands import wait_for_cleanup
+from antigravity_proxy.agy.environment import is_proxy_variable
 from antigravity_proxy.security.workspace_policy import MAX_PATH_BYTES, WorkspacePolicy
 from antigravity_proxy.services.resources import ResourceError
 
@@ -141,6 +142,7 @@ def _terminal_environment(variables: list[EnvVariable] | None) -> dict[str, str]
         name, value = variable.name, variable.value
         if (
             not name
+            or is_proxy_variable(name)
             or "=" in name
             or not _fits(name, 256)
             or not _fits(value, MAX_ARGUMENT_BYTES)

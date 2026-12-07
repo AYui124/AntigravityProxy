@@ -1,7 +1,12 @@
-from collections.abc import Awaitable, Callable
+from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+if TYPE_CHECKING:
+    from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
 
 
 @dataclass(frozen=True)
@@ -9,6 +14,7 @@ class AgyInstallation:
     executable: Path
     version: str
     entrypoint: Path | None = field(default=None, repr=False, compare=False)
+    identity: VerifiedAgy | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -35,5 +41,10 @@ class ProcessRunner(Protocol):
     ) -> CommandResult: ...
 
 
-type Downloader = Callable[[str, Path], Awaitable[None]]
+class Downloader(Protocol):
+    async def __call__(
+        self, url: str, destination: Path, *, proxy: str | None
+    ) -> None: ...
+
+
 type Progress = Callable[[str], None]

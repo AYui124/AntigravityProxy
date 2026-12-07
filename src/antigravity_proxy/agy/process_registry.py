@@ -1,0 +1,138 @@
+"""Generation-owned work and native reapers, including in-flight process creation."""
+
+import asyncio
+from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+from antigravity_proxy.managed_proxy.platforms.base import AgyProcessGuard
+from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
+from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
+
+# Only the native CLI creation boundary consumes this context. Agent terminal
+# launches use a separate process opener and never consume a CLI image permit.
+_launch_lease: ContextVar[AgyExecutionLease | None] = ContextVar(
+    "agy_launch_lease", default=None
+)
+_launch_image: ContextVar[VerifiedAgy | None] = ContextVar(
+    "agy_launch_image", default=None
+)
+
+
+def check_cli_launch() -> None:
+    lease = _launch_lease.get()
+    if lease is not None:
+        lease.check()
+
+
+def cli_image(path: Path) -> VerifiedAgy | None:
+    check_cli_launch()
+    image = _launch_image.get()
+    if image is not None and image.path != path:
+        raise ProxyError("proxy_helper_invalid")
+    return image
+
+
+type Reaper = Callable[[], Awaitable[None]]
+_reapers: ContextVar[set[Reaper] | None] = ContextVar(
+    "agy_native_reapers", default=None
+)
+
+
+async def reap_owned(reap: Reaper) -> None:
+    """Retain the native owner for retry if the first cleanup cannot prove exit."""
+    pending = _reapers.get()
+    if pending is not None:
+        pending.add(reap)
+    await reap()
+    if pending is not None:
+        pending.discard(reap)
+
+
+class AgyProcessRegistry:
+    def __init__(self) -> None:
+        self._active: set[AgyExecutionLease] = set()
+        self._identity: VerifiedAgy | None = None
+        self._generation: int | None = None
+        self._guard_lock = asyncio.Lock()
+
+    def verified_executable(self) -> VerifiedAgy | None:
+        return self._identity
+
+    def descendants_reaped(self) -> bool:
+        return not self._active
+
+    async def guard_launch(
+        self,
+        lease: AgyExecutionLease,
+        path: Path,
+        identity: VerifiedAgy,
+        guard: Callable[[], AgyProcessGuard],
+    ) -> None:
+        async with self._guard_lock:
+            lease.check()
+            if VerifiedAgy.capture(path) != identity:
+                raise ProxyError("proxy_helper_invalid")
+            if self._identity is not None and (
+                self._identity != identity or self._generation != lease.generation
+            ):
+                raise ProxyError("proxy_lost")
+            self._identity = identity
+            self._generation = lease.generation
+            await guard().install(path)
+            lease.check()
+            _launch_image.set(identity)
+
+    async def run[T](
+        self, lease: AgyExecutionLease, operation: Callable[[], Coroutine[Any, Any, T]]
+    ) -> T:
+        pending: set[Reaper] = set()
+
+        async def work() -> T:
+            _reapers.set(pending)
+            _launch_lease.set(lease)
+            _launch_image.set(None)
+            lease.check()
+            return await operation()
+
+        async def launch() -> asyncio.Task[T]:
+            self._active.add(lease)
+            return asyncio.create_task(work())
+
+        async def terminate(task: asyncio.Task[T]) -> None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for reap in tuple(pending):
+                try:
+                    await reap()
+                except Exception:
+                    raise ProxyError("proxy_lost") from None
+                pending.remove(reap)
+            self._active.discard(lease)
+
+        async with lease.child(launch, terminate) as task:
+            try:
+                value = await asyncio.shield(task)
+            except (Exception, asyncio.CancelledError):
+                lease.check()
+                raise
+            lease.check()
+            return value
+
+    async def stop_generation(self, generation: int) -> None:
+        await self.proxy_lost("proxy_lost", generation)
+
+    async def proxy_lost(self, code: ProxyErrorCode, generation: int) -> None:
+        leases = [lease for lease in self._active if lease.generation == generation]
+        for lease in leases:
+            lease._revoke(code)
+        results = await asyncio.gather(
+            *(lease._drain() for lease in leases), return_exceptions=True
+        )
+        if any(isinstance(result, BaseException) for result in results):
+            raise ProxyError("proxy_lost")
+        if self._generation == generation:
+            self._identity = self._generation = None

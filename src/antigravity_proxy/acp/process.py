@@ -41,8 +41,12 @@ from antigravity_proxy.acp.client import (
 )
 from antigravity_proxy.acp.session import AcpRuntimeError, AcpSession
 from antigravity_proxy.agy import commands
+from antigravity_proxy.agy.environment import is_proxy_variable
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.types import AgyInstallation
+from antigravity_proxy.api.errors import DomainError
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
+from antigravity_proxy.managed_proxy.types import ProxyError
 from antigravity_proxy.services.resources import ResourceError
 from antigravity_proxy.services.workspaces import (
     ResolvedWorkspace,
@@ -68,7 +72,7 @@ class _Stdio:
     exit_code: Callable[[], int | None]
 
 
-# Python inherits the proxy's environment to start. Only the separate,
+# Python keeps the host loader environment with proxy settings stripped. Only the
 # parent-encoded argv and environment go to the requested command.
 _POSIX_DIRECTORY_EXEC = """\
 import base64
@@ -145,7 +149,11 @@ def _spawn_posix_at_directory(
                     str(source.fileno()),
                     str(write_fd),
                 ),
-                env=None,
+                env={
+                    key: value
+                    for key, value in os.environ.items()
+                    if not is_proxy_variable(key)
+                },
                 pass_fds=(directory, source.fileno(), write_fd),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -178,7 +186,9 @@ async def _wait_for_posix_exec(pipe: BinaryIO) -> None:
 async def _open_service(
     argv: tuple[str, ...], *, cwd: Path, env: dict[str, str]
 ) -> AsyncIterator[_Stdio]:
-    async with _open_child(argv, cwd=lambda: nullcontext(cwd), env=env) as child:
+    async with _open_child(
+        argv, cwd=lambda: nullcontext(cwd), env=env, agy_service=True
+    ) as child:
         yield child
 
 
@@ -189,13 +199,19 @@ async def _open_child(
     cwd: Callable[[], AbstractContextManager[Path | int]],
     env: dict[str, str],
     stderr: int = subprocess.DEVNULL,
+    agy_service: bool = False,
 ) -> AsyncIterator[_Stdio]:
     if sys.platform == "win32":
 
         async def spawn() -> asyncio.subprocess.Process:
             with cwd() as directory:
                 assert isinstance(directory, Path)
-                return await asyncio.create_subprocess_exec(
+                create = (
+                    commands.spawn_windows_cli
+                    if agy_service
+                    else asyncio.create_subprocess_exec
+                )
+                return await create(
                     *argv,
                     cwd=directory,
                     env=env,
@@ -209,31 +225,17 @@ async def _open_child(
         job = None
         try:
             child = await asyncio.shield(spawning)
-            job = commands._attach(child.pid)
+            job = (
+                commands.attach_cli(child.pid)
+                if agy_service
+                else commands.WindowsJob.attach_suspended(child.pid)
+            )
             assert child.stdin is not None and child.stdout is not None
             yield _Stdio(child.stdout, child.stdin, lambda: child.returncode)
         finally:
-
-            async def stop() -> None:
-                process = await spawning
-                try:
-                    if job is not None:
-                        if not commands._terminate(job, 1):
-                            raise OSError("Could not stop ACP job")
-                    elif process.returncode is None:
-                        with suppress(ProcessLookupError):
-                            process.kill()
-                finally:
-                    if job is not None:
-                        commands._close(job)
-                    assert process.stdin is not None and process.stdout is not None
-                    process.stdin.close()
-                    async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
-                        while await process.stdout.read(8192):
-                            pass
-                        await process.wait()
-
-            await commands.wait_for_cleanup(asyncio.create_task(stop()))
+            await commands.wait_for_cleanup(
+                asyncio.create_task(commands.stop_windows_child(spawning, job))
+            )
         return
 
     with ExitStack() as launch:
@@ -370,6 +372,7 @@ class AcpProcessManager:
             "--process-per-session",
             "--sandbox",
         )
+        self._installation = installation
         self._locator = locator
         self._client_factory = client_factory
         self._supervisor: asyncio.Task[None] | None = None
@@ -421,13 +424,22 @@ class AcpProcessManager:
             await self._changed.wait()
 
     async def _supervise(self) -> None:
+        try:
+            await self._locator.provider.run("acp", self._restart_loop)
+        except DomainError as exc:
+            self._failure = exc.code
+            self.last_exit = AcpServiceExit(exc.code, None)
+        finally:
+            self._changed.set()
+
+    async def _restart_loop(self, lease: AgyExecutionLease) -> None:
         retries = 0
         initialized = False
         try:
             while True:
                 started_at = asyncio.get_running_loop().time()
                 try:
-                    await self._serve()
+                    await self._serve(lease)
                 except AcpRuntimeError as exc:
                     if exc.code == "service_cleanup_failed":
                         returncode = (
@@ -456,12 +468,18 @@ class AcpProcessManager:
         finally:
             self._changed.set()
 
-    async def _serve(self) -> None:
+    async def _serve(self, lease: AgyExecutionLease) -> None:
         callbacks = _SessionCallbacks()
         available = False
         returncode = None
         try:
-            env = self._locator.environment()
+            await self._locator.provider.guard_launch(
+                lease,
+                self._installation.executable,
+                self._installation.identity,
+                windows=self._locator.windows,
+            )
+            env = self._locator.environment() | lease.environment
             async with _open_service(
                 self._argv, cwd=self._locator.paths.cli_home, env=env
             ) as child:
@@ -521,7 +539,8 @@ class AcpProcessManager:
                 finally:
                     self._service = None
                     callbacks.disconnect(
-                        "service_stopped" if self._stopping else "service_lost"
+                        lease.loss_code
+                        or ("service_stopped" if self._stopping else "service_lost")
                     )
                     if available and not self._stopping:
                         self.last_exit = AcpServiceExit("service_lost", returncode)
@@ -535,7 +554,7 @@ class AcpProcessManager:
                         await commands.wait_for_cleanup(
                             asyncio.create_task(client.close())
                         )
-        except AcpRuntimeError:
+        except (AcpRuntimeError, ProxyError):
             raise
         except Exception:
             code = "service_cleanup_failed" if available else "service_unavailable"

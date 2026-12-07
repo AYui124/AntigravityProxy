@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from antigravity_proxy.agy.commands import MAX_OUTPUT, check_timeout, wait_for_cleanup
 from antigravity_proxy.agy.login_process import Terminal, open_terminal
 from antigravity_proxy.agy.manager import AgyManager
+from antigravity_proxy.api.errors import DomainError
+from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
 
 _LINE_LIMIT = 4096
 _ANSI = re.compile(rb"\x1b\[[0-9;]*m")
@@ -192,16 +194,30 @@ class AgyLoginSession:
             )
 
     async def _run(self) -> str:
+        try:
+            return await self._slot.manager.locator.provider.run("login", self._login)
+        except DomainError as exc:
+            return exc.code if exc.code.startswith("proxy_") else "failed"
+        except Exception:
+            return "failed"
+
+    async def _login(self, lease: AgyExecutionLease) -> str:
         manager = self._slot.manager
         try:
             async with asyncio.timeout(self._slot.timeout):
-                installation = (await manager.status()).installation
+                installation = (await manager._status(lease)).installation
                 if installation is None:
                     return "unavailable"
                 argv = (str(installation.executable), "acp", "--login")
+                await manager.locator.provider.guard_launch(
+                    lease,
+                    installation.executable,
+                    installation.identity,
+                    windows=manager.locator.windows,
+                )
                 async with self._slot.opener(
                     argv,
-                    env=manager.locator.environment(),
+                    env=manager.locator.environment() | lease.environment,
                     cwd=manager.locator.paths.cli_home,
                 ) as terminal:
                     self._terminal = terminal
@@ -211,6 +227,3 @@ class AgyLoginSession:
             return "timed_out"
         except _OutputLimit:
             return "output_limit"
-        except Exception:
-            # A task retains its exception and traceback, including terminal data.
-            return "failed"

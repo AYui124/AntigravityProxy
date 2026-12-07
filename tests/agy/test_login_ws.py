@@ -32,11 +32,11 @@ def web(tmp_path, monkeypatch):
 
     calls = []
 
-    async def missing(self):
+    async def missing(self, lease):
         calls.append(True)
         return AgyStatus("missing", None)
 
-    monkeypatch.setattr(AgyManager, "status", missing)
+    monkeypatch.setattr(AgyManager, "_status", missing)
     app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
     with TestClient(
         app, base_url="https://testserver", client=("127.0.0.1", 4777)
@@ -168,7 +168,7 @@ def test_authenticated_socket_controls_only_its_child(web, action, monkeypatch, 
     pid_file = home / "pid"
     exits = []
 
-    async def ready(_manager):
+    async def ready(_manager, lease):
         return AgyStatus("ready", AgyInstallation(Path(sys.executable), "fixture"))
 
     @asynccontextmanager
@@ -192,7 +192,7 @@ sys.exit(0 if code == {PRIVATE!r} else 2)
         finally:
             exits.append(True)
 
-    monkeypatch.setattr(AgyManager, "status", ready)
+    monkeypatch.setattr(AgyManager, "_status", ready)
     slot.opener = launch
     client.cookies.set(COOKIE, TOKEN)
     with client.websocket_connect(ENDPOINT, headers=ORIGIN.copy()) as ws:
@@ -257,14 +257,14 @@ def test_lifespan_shutdown_cancels_inflight_login(tmp_path, monkeypatch):
     started = asyncio.Event()
     stopped = asyncio.Event()
 
-    async def discover(_manager):
+    async def discover(_manager, lease):
         started.set()
         try:
             await asyncio.Future()
         finally:
             stopped.set()
 
-    monkeypatch.setattr(AgyManager, "status", discover)
+    monkeypatch.setattr(AgyManager, "_status", discover)
     app = create_app(Settings(data_dir=tmp_path), output_sink=lambda _: None)
     with TestClient(app) as client:
         slot = app.state.agy_login

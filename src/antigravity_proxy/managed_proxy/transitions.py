@@ -41,6 +41,11 @@ class ConfigTransitions:
     def __init__(self, settings: ManagedProxySettingsService):
         self.settings = settings
 
+    async def require_disabled(self) -> None:
+        config = await self.settings.get_nonsecret(require_absent=(_ROUTES, _KEY))
+        if config.enabled:
+            raise ProxyError("proxy_lost")
+
     async def routes_owned(self) -> bool:
         async with self.settings.factory() as db:
             return await db.get(SystemSetting, _ROUTES) is not None

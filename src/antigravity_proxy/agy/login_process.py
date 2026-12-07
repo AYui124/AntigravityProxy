@@ -24,7 +24,6 @@ class Terminal(Protocol):
 
 
 if sys.platform == "win32":
-    import ctypes
 
     class _WindowsTerminal:
         def __init__(self, process: asyncio.subprocess.Process):
@@ -57,7 +56,7 @@ if sys.platform == "win32":
         if not Path(argv[0]).is_absolute():
             raise ValueError("absolute executable required")
         spawning = asyncio.create_task(
-            asyncio.create_subprocess_exec(
+            commands.spawn_windows_cli(
                 *argv,
                 cwd=cwd,
                 env=env,
@@ -71,31 +70,12 @@ if sys.platform == "win32":
         job = None
         try:
             process = await asyncio.shield(spawning)
-            job = commands._attach(process.pid)
+            job = commands.attach_cli(process.pid)
             yield _WindowsTerminal(process)
         finally:
-
-            async def stop() -> None:
-                # Cancellation during spawn still owns the suspended child.
-                proc = await spawning
-                try:
-                    if job is not None:
-                        if not commands._terminate(job, 1):
-                            raise ctypes.WinError(ctypes.get_last_error())
-                    elif proc.returncode is None:
-                        proc.kill()
-                finally:
-                    if job is not None:
-                        commands._close(job)
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                    assert proc.stdout is not None
-                    async with asyncio.timeout(commands.CLEANUP_TIMEOUT):
-                        while await proc.stdout.read(8192):
-                            pass
-                        await proc.wait()
-
-            await commands.wait_for_cleanup(asyncio.create_task(stop()))
+            await commands.wait_for_cleanup(
+                asyncio.create_task(commands.stop_windows_child(spawning, job))
+            )
 
 else:
     import errno

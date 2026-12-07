@@ -178,3 +178,40 @@ async def test_dedicated_keyring_bus_only(runtime):
         assert instance.environment().get("DBUS_SESSION_BUS_ADDRESS") == (
             expected if address == expected else None
         )
+
+
+async def test_loss_during_native_login_reaps_real_grandchild(runtime):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+    from antigravity_proxy.agy.login import AgyLoginSession, LoginSlot
+
+    manager = setup_manager(runtime)
+    rig = Rig(runtime.sessions, runtime.root)
+    provider = AgyEnvironmentProvider(rig.manager)
+    manager.locator.provider = provider
+    rig.manager.register(provider.registry)
+    marker = runtime.root / "identity"
+    script = f"""
+import sys, subprocess, time
+from pathlib import Path
+p=subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])
+Path({str(marker)!r}).write_text(str(p.pid))
+print('Enter code:', flush=True)
+time.sleep(30)
+"""
+    session = AgyLoginSession(LoginSlot(manager, opener=child(script, [])))
+    await rig.manager.start()
+    try:
+        async with asyncio.timeout(8):
+            assert await session.start()
+            events = session.events()
+            assert (await anext(events)).type == "prompt"
+            proc = psutil.Process(int(marker.read_text()))
+            await rig.manager.close()
+            assert (await anext(events)).value == "proxy_lost"
+            assert not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
+            assert provider.registry.descendants_reaped()
+    finally:
+        await session.cancel()
+        await rig.manager.close()
