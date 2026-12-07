@@ -1,0 +1,320 @@
+"""Single-account scheduling. ACP owns the lifetime of each underlying turn."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import suppress
+from dataclasses import asdict
+from typing import Protocol
+from uuid import uuid4
+
+from antigravity_proxy.acp.events import (
+    RuntimeEvent,
+    TaskCancelled,
+    TaskCompleted,
+    TaskError,
+    TerminalEvent,
+    UsageEvent,
+    WaitingForInput,
+)
+from antigravity_proxy.acp.session import AcpRuntimeError, ContentBlock
+from antigravity_proxy.agy.commands import wait_for_cleanup
+from antigravity_proxy.scheduler.fair_queue import FairQueue
+from antigravity_proxy.scheduler.models import (
+    SchedulerError,
+    SchedulerSnapshot,
+    TaskSpec,
+)
+from antigravity_proxy.scheduler.repository import TaskRepository, Usage
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
+
+
+class Session(Protocol):
+    def prompt(
+        self, content: str | Sequence[ContentBlock]
+    ) -> AsyncIterator[RuntimeEvent]: ...
+    async def cancel(self) -> None: ...
+
+
+class SessionManager(Protocol):
+    async def create_session(
+        self,
+        cwd: ResolvedWorkspace,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> Session: ...
+
+
+class Clock(Protocol):
+    def time(self) -> float: ...
+    async def sleep_until(self, deadline: float) -> None: ...
+
+
+class _LoopClock:
+    def time(self) -> float:
+        return asyncio.get_running_loop().time()
+
+    async def sleep_until(self, deadline: float) -> None:
+        await asyncio.sleep(deadline - self.time())
+
+
+class TaskHandle:
+    def __init__(self, scheduler: Scheduler, spec: TaskSpec, deadline: float) -> None:
+        self.id = str(uuid4())
+        self.spec = spec
+        self._scheduler = scheduler
+        self._deadline = deadline
+        self._timer: asyncio.Task[None] | None = None
+        self._turn: asyncio.Task[TerminalEvent] | None = None
+        self._worker: asyncio.Task[None] | None = None
+        self._session: Session | None = None
+        self._stop: TerminalEvent | None = None
+        self._reason: str | None = None
+        self._usage: Usage = {}
+        self._result: asyncio.Future[TerminalEvent] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._events: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
+        self._stream_opened = False
+        self._detached = False
+
+    async def wait(self) -> TerminalEvent:
+        return await asyncio.shield(self._result)
+
+    def _publish(self, event: TerminalEvent) -> None:
+        self._events.put_nowait(event)
+        self._result.set_result(event)
+
+    def _admission_stop(self) -> TaskCancelled | None:
+        if self._detached and not self.spec.background:
+            self._reason = "client_disconnected"
+            return TaskCancelled()
+        return None
+
+    async def cancel(self, reason: str) -> None:
+        await wait_for_cleanup(
+            asyncio.create_task(self._scheduler._cancel(self, reason))
+        )
+
+    async def disconnect(self) -> None:
+        if self.spec.background:
+            self._detached = True
+            while not self._events.empty():
+                self._events.get_nowait()
+            if self._result.done():
+                self._events.put_nowait(self._result.result())
+        else:
+            await self.cancel("client_disconnected")
+
+    async def events(self) -> AsyncGenerator[RuntimeEvent]:
+        """Read this handle's event stream once, disconnecting on early close."""
+        if self._stream_opened:
+            raise RuntimeError("event stream already consumed")
+        self._stream_opened = True
+        try:
+            while True:
+                event = await self._events.get()
+                yield event
+                if isinstance(
+                    event, (TaskCompleted, TaskError, TaskCancelled, WaitingForInput)
+                ):
+                    return
+        finally:
+            if not self._result.done():
+                await self.disconnect()
+
+
+class Scheduler:
+    def __init__(
+        self,
+        manager: SessionManager,
+        repository: TaskRepository,
+        *,
+        concurrency: int = 3,
+        queue_limit: int = 1000,
+        queue_timeout_seconds: float = 600,
+        clock: Clock | None = None,
+    ) -> None:
+        if concurrency < 1 or queue_limit < 0 or queue_timeout_seconds <= 0:
+            raise ValueError("invalid scheduler limits")
+        self._manager = manager
+        self._repository = repository
+        self._concurrency = concurrency
+        self._limit = queue_limit
+        self._timeout = queue_timeout_seconds
+        self._clock = clock or _LoopClock()
+        self._queue: FairQueue[TaskHandle] = FairQueue()
+        self._running: dict[str, TaskHandle] = {}
+        self._lock = asyncio.Lock()
+        self._suspended: str | None = None
+        self._closed = False
+
+    def snapshot(self) -> SchedulerSnapshot:
+        return SchedulerSnapshot(
+            tuple(self._running), tuple(h.id for h in self._queue), self._suspended
+        )
+
+    async def submit(self, spec: TaskSpec) -> TaskHandle:
+        handle = TaskHandle(self, spec, self._clock.time() + self._timeout)
+        admission = asyncio.create_task(self._submit(handle))
+        try:
+            return await asyncio.shield(admission)
+        except asyncio.CancelledError:
+            # Signal the in-flight writer immediately; it may still own a commit.
+            handle._detached = True
+            try:
+                with suppress(Exception):
+                    await wait_for_cleanup(admission)
+            finally:
+                if not admission.cancelled() and admission.exception() is None:
+                    await handle.disconnect()
+            raise
+
+    async def _submit(self, handle: TaskHandle) -> TaskHandle:
+        spec = handle.spec
+        async with self._lock:
+            if self._suspended is not None:
+                raise SchedulerError(self._suspended)
+            if (
+                len(self._running) >= self._concurrency
+                and len(self._queue) >= self._limit
+            ):
+                raise SchedulerError("queue_full")
+            await self._repository.enqueue(handle.id, spec)
+            if (stop := handle._admission_stop()) is not None:
+                await self._finish(handle, stop)
+                return handle
+            self._queue.add(spec.api_key_id, handle)
+            await self._dispatch()
+            if handle._turn is None and not handle._result.done():
+                handle._timer = asyncio.create_task(self._expire(handle))
+            return handle
+
+    async def _expire(self, handle: TaskHandle) -> None:
+        await self._clock.sleep_until(handle._deadline)
+        async with self._lock:
+            if handle._turn is None and not handle._result.done():
+                self._queue.remove(handle.spec.api_key_id, handle)
+                await self._finish(handle, TaskError("queue_timeout"))
+
+    async def _dispatch(self) -> None:
+        while self._queue and len(self._running) < self._concurrency:
+            handle = self._queue.pop()
+            if handle._timer is not None:
+                handle._timer.cancel()
+            if self._clock.time() >= handle._deadline:
+                await self._finish(handle, TaskError("queue_timeout"))
+                continue
+            if (winner := await self._repository.start(handle.id)) is not None:
+                handle._publish(winner)
+                continue
+            self._running[handle.id] = handle
+            handle._turn = asyncio.create_task(self._prompt(handle))
+            handle._worker = asyncio.create_task(self._drive(handle, handle._turn))
+
+    async def _prompt(self, handle: TaskHandle) -> TerminalEvent:
+        spec = handle.spec
+        if (stop := handle._admission_stop()) is not None:
+            return stop
+        session = await self._manager.create_session(
+            spec.workspace, spec.model, spec.effort
+        )
+        if self._suspended is not None:
+            return TaskError(self._suspended)
+        if (stop := handle._admission_stop()) is not None:
+            return stop
+        # Assignment and entry into the prompt run in one event-loop turn.
+        handle._session = session
+        async for event in session.prompt(spec.content):
+            if isinstance(
+                event, (TaskCompleted, TaskError, TaskCancelled, WaitingForInput)
+            ):
+                if handle._stop is None:
+                    handle._stop = event
+            else:
+                if isinstance(event, UsageEvent):
+                    handle._usage.update(
+                        {
+                            k: v
+                            for k, v in asdict(event).items()
+                            if k != "kind" and v is not None
+                        }
+                    )
+                if not handle._detached:
+                    handle._events.put_nowait(event)
+        return handle._stop or TaskError("prompt_failed")
+
+    async def _drive(
+        self, handle: TaskHandle, turn: asyncio.Task[TerminalEvent]
+    ) -> None:
+        try:
+            event = await turn
+        except asyncio.CancelledError:
+            event = handle._stop or TaskCancelled()
+        except AcpRuntimeError as exc:
+            event = TaskError(exc.code)
+        except Exception:
+            event = TaskError("prompt_failed")
+        async with self._lock:
+            await self._finish(handle, handle._stop or event)
+            del self._running[handle.id]
+            await self._dispatch()
+
+    async def _finish(self, handle: TaskHandle, event: TerminalEvent) -> None:
+        event = await self._repository.finish(
+            handle.id, event, handle._reason, handle._usage
+        )
+        handle._publish(event)
+
+    async def _stop_task(
+        self, handle: TaskHandle, event: TerminalEvent, reason: str
+    ) -> Session | None:
+        if handle._stop is not None or handle._result.done():
+            return None
+        handle._stop, handle._reason = event, reason
+        if handle._turn is None:
+            self._queue.remove(handle.spec.api_key_id, handle)
+            if handle._timer is not None:
+                handle._timer.cancel()
+            await self._finish(handle, event)
+        elif handle._session is None:
+            handle._turn.cancel()
+        else:
+            return handle._session
+        return None
+
+    async def _cancel(self, handle: TaskHandle, reason: str) -> None:
+        async with self._lock:
+            session = await self._stop_task(handle, TaskCancelled(), reason)
+        if session is not None:
+            await session.cancel()
+        await handle.wait()
+
+    async def set_suspended(self, reason: str | None) -> None:
+        await wait_for_cleanup(asyncio.create_task(self._suspend(reason, close=False)))
+
+    async def close(self) -> None:
+        await wait_for_cleanup(
+            asyncio.create_task(self._suspend("proxy_stopping", close=True))
+        )
+
+    async def _suspend(self, reason: str | None, *, close: bool) -> None:
+        async with self._lock:
+            if self._closed and not close:
+                raise SchedulerError("proxy_stopping")
+            self._suspended = reason
+            self._closed = close
+            if reason is None:
+                return
+            stopping = [
+                h for h in self._running.values() if close or h._session is None
+            ]
+            sessions = []
+            for handle in [*stopping, *self._queue]:
+                if (
+                    session := await self._stop_task(handle, TaskError(reason), reason)
+                ) is not None:
+                    sessions.append(session)
+        await asyncio.gather(*(session.cancel() for session in sessions))
+        await asyncio.gather(*(h.wait() for h in stopping))

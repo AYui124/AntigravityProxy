@@ -165,6 +165,10 @@ class Task(Identified, Timestamped, Base):
 
     request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), index=True)
     status: Mapped[str]
+    background: Mapped[bool] = mapped_column(server_default=false())
+    terminal_event: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     started_at: Mapped[datetime | None]
     completed_at: Mapped[datetime | None]
     error: Mapped[str | None]

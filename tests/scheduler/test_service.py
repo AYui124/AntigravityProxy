@@ -1,0 +1,419 @@
+import asyncio
+import shutil
+import sqlite3
+from collections import defaultdict
+from contextlib import aclosing, closing
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+
+from antigravity_proxy.acp.events import (
+    TaskCancelled,
+    TaskCompleted,
+    TaskError,
+    TaskStarted,
+    UsageEvent,
+    WaitingForInput,
+)
+from antigravity_proxy.db.models import ApiKey, Request, Task, TokenUsage, Workspace
+from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
+from antigravity_proxy.paths import AppPaths
+from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
+from antigravity_proxy.scheduler.repository import TaskRepository
+from antigravity_proxy.scheduler.service import Scheduler
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
+from antigravity_proxy.settings import Settings
+
+pytestmark = pytest.mark.asyncio
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+        self.sleepers = {}
+
+    def time(self):
+        return self.now
+
+    async def sleep_until(self, deadline):
+        if deadline > self.now:
+            sleeper = asyncio.get_running_loop().create_future()
+            self.sleepers[sleeper] = deadline
+            try:
+                await sleeper
+            finally:
+                del self.sleepers[sleeper]
+
+    def advance(self, seconds):
+        self.now += seconds
+        for sleeper, deadline in self.sleepers.items():
+            if deadline <= self.now and not sleeper.done():
+                sleeper.set_result(None)
+
+
+class Agent:
+    def __init__(self):
+        self.turns = defaultdict(asyncio.Queue)
+        self.prompted = asyncio.Queue()
+        self.opening = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.cancel_ready = asyncio.Event()
+        self.cancel_ready.set()
+        self.cancelling = asyncio.Event()
+
+    async def create_session(self, cwd, model=None, effort=None):
+        self.opening.set()
+        await self.ready.wait()
+
+        agent = self
+
+        class Session:
+            async def prompt(self, content):
+                self.events = agent.turns[content]
+                agent.prompted.put_nowait((content, cwd.id, model, effort))
+                yield TaskStarted("session-" + content)
+                yield UsageEvent(used=7, size=1000)
+                while True:
+                    event = await self.events.get()
+                    yield event
+                    if not isinstance(event, UsageEvent):
+                        return
+
+            async def cancel(self):
+                agent.cancelling.set()
+                await agent.cancel_ready.wait()
+                self.events.put_nowait(TaskCancelled())
+
+        return Session()
+
+
+@pytest.fixture(scope="session")
+def migrated_database(tmp_path_factory):
+    settings = Settings(data_dir=tmp_path_factory.mktemp("scheduler-schema"))
+    run_migrations(settings.database_url)
+    path = AppPaths.from_settings(settings).database
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE finishes (id TEXT)")
+        db.execute(
+            "CREATE TRIGGER audit AFTER UPDATE OF completed_at ON requests "
+            "WHEN NEW.completed_at IS NOT NULL BEGIN "
+            "INSERT INTO finishes VALUES (NEW.id); END"
+        )
+    return path
+
+
+@pytest_asyncio.fixture
+async def runtime(tmp_path, migrated_database):
+    settings = Settings(data_dir=tmp_path)
+    shutil.copyfile(migrated_database, AppPaths.from_settings(settings).database)
+    engine = create_engine(settings)
+    factory = session_factory(engine)
+    async with factory.begin() as db:
+        db.add_all(
+            [ApiKey(id=key, name=key, prefix=key, key_hash=key) for key in ("a", "b")]
+        )
+        db.add(Workspace(id="workspace", name="work", path=str(tmp_path)))
+    workspace = ResolvedWorkspace("workspace", "work", tmp_path, tmp_path)
+    agent, clock = Agent(), Clock()
+    repository = TaskRepository(factory)
+    schedulers = []
+
+    def scheduler(**options):
+        result = Scheduler(agent, repository, clock=clock, **options)
+        schedulers.append(result)
+        return result
+
+    def spec(name, key="a", **options):
+        return TaskSpec(
+            request_id=name,
+            api_key_id=key,
+            workspace=workspace,
+            protocol="responses",
+            model="actual",
+            effort="high",
+            content=name,
+            **options,
+        )
+
+    try:
+        yield scheduler, spec, agent, clock, factory, repository
+    finally:
+        for instance in schedulers:
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.create_task(instance.close())), 3
+            )
+        await engine.dispose()
+
+
+async def test_three_slots_and_next_key_runs_after_a_flood(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make()
+    active = [await scheduler.submit(spec(name)) for name in ("1", "2", "3")]
+    assert {(await agent.prompted.get())[0] for _ in active} == {"1", "2", "3"}
+    fourth = await scheduler.submit(spec("4"))
+    other = await scheduler.submit(spec("5", "b"))
+    assert set(scheduler.snapshot().running) == {h.id for h in active}
+    assert set(scheduler.snapshot().queued) == {fourth.id, other.id}
+    agent.turns["1"].put_nowait(TaskCompleted("end_turn"))
+    assert await agent.prompted.get() == ("5", "workspace", "actual", "high")
+    agent.turns["5"].put_nowait(TaskCompleted("end_turn"))
+    assert (await agent.prompted.get())[0] == "4"
+
+
+async def test_queue_expires_at_ten_minutes_without_free_slot(runtime):
+    make, spec, agent, clock, factory, _ = runtime
+    scheduler = make(concurrency=1)
+    await scheduler.submit(spec("busy"))
+    await agent.prompted.get()
+    waiting = await scheduler.submit(spec("waiting"))
+    clock.advance(599.999)
+    assert scheduler.snapshot().queued == (waiting.id,)
+    clock.advance(0.001)
+    assert [e async for e in waiting.events()] == [TaskError("queue_timeout")]
+    assert not scheduler.snapshot().queued and agent.prompted.empty()
+    async with factory() as db:
+        row = await db.get(Task, waiting.id)
+        assert (row.status, row.started_at, row.error) == (
+            "failed",
+            None,
+            "queue_timeout",
+        )
+
+
+async def test_queue_bound_and_queued_disconnect_release_capacity(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make(concurrency=1, queue_limit=1)
+    await scheduler.submit(spec("busy"))
+    await agent.prompted.get()
+    waiting = await scheduler.submit(spec("waiting"))
+    with pytest.raises(SchedulerError, match="queue_full"):
+        await scheduler.submit(spec("overflow"))
+    await waiting.disconnect()
+    assert [e async for e in waiting.events()] == [TaskCancelled()]
+    replacement = await scheduler.submit(spec("replacement"))
+    agent.turns["busy"].put_nowait(TaskCompleted("end_turn"))
+    assert (await agent.prompted.get())[0] == "replacement"
+    assert replacement.id in scheduler.snapshot().running
+
+
+@pytest.mark.parametrize("background", [True, False])
+async def test_stream_close_applies_disconnect_policy_and_records_usage(
+    runtime, background
+):
+    make, spec, agent, _, factory, _ = runtime
+    scheduler = make()
+    handle = await scheduler.submit(spec("turn", background=background))
+    async with aclosing(handle.events()) as events:
+        assert isinstance(await anext(events), TaskStarted)
+        assert isinstance(await anext(events), UsageEvent)
+    if background:
+        assert handle.id in scheduler.snapshot().running
+        agent.turns["turn"].put_nowait(TaskCompleted("end_turn"))
+    await handle.wait()
+    async with factory() as db:
+        task = await db.get(Task, handle.id)
+        request = await db.get(Request, "turn")
+        assert task.background == background
+        assert (
+            request.status
+            == task.status
+            == ("completed" if background else "cancelled")
+        )
+        assert request.error == (None if background else "client_disconnected")
+        usage = await db.get(TokenUsage, "turn")
+        assert usage.upstream_usage["used"] == 7
+
+
+async def test_background_disconnect_while_queued_survives(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make(concurrency=1)
+    await scheduler.submit(spec("busy"))
+    await agent.prompted.get()
+    handle = await scheduler.submit(spec("background", background=True))
+    await handle.disconnect()
+    agent.turns["busy"].put_nowait(TaskCompleted("end_turn"))
+    assert (await agent.prompted.get())[0] == "background"
+    agent.turns["background"].put_nowait(WaitingForInput("which file?"))
+    assert await handle.wait() == WaitingForInput("which file?")
+
+
+async def test_suspend_during_session_setup_blocks_prompt_and_drains_queue(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make(concurrency=1)
+    agent.ready.clear()
+    starting = await scheduler.submit(spec("starting"))
+    await agent.opening.wait()
+    queued = await scheduler.submit(spec("queued"))
+    await scheduler.set_suspended("insufficient_quota")
+    assert scheduler.snapshot().suspended_reason == "insufficient_quota"
+    with pytest.raises(SchedulerError, match="insufficient_quota"):
+        await scheduler.submit(spec("rejected"))
+    await scheduler.set_suspended(None)
+    agent.ready.set()
+    assert (
+        await starting.wait() == await queued.wait() == TaskError("insufficient_quota")
+    )
+    await scheduler.submit(spec("fresh"))
+    assert (await agent.prompted.get())[0] == "fresh"
+
+
+async def test_suspension_preserves_started_prompt(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make()
+    handle = await scheduler.submit(spec("active"))
+    await agent.prompted.get()
+    await scheduler.set_suspended("insufficient_quota")
+    agent.turns["active"].put_nowait(TaskCompleted("end_turn"))
+    assert await handle.wait() == TaskCompleted("end_turn")
+
+
+async def test_cancel_completion_race_has_one_event_and_one_durable_finish(runtime):
+    make, spec, agent, _, factory, _ = runtime
+    scheduler = make()
+    handle = await scheduler.submit(spec("racing"))
+    await agent.prompted.get()
+    cancellation = asyncio.create_task(handle.cancel("admin_cancelled"))
+    agent.turns["racing"].put_nowait(TaskCompleted("end_turn"))
+    await cancellation
+    events = [event async for event in handle.events()]
+    assert [e.kind for e in events if e.kind in {"completed", "cancelled"}] in (
+        ["completed"],
+        ["cancelled"],
+    )
+    await handle.cancel("late_cancel")
+    async with factory() as db:
+        task = await db.get(Task, handle.id)
+        request = await db.get(Request, "racing")
+        assert task.status == request.status == events[-1].kind
+        assert task.error == (None if task.status == "completed" else "admin_cancelled")
+        assert task.completed_at == request.completed_at
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == ["racing"]
+
+
+async def test_independent_database_writers_have_one_terminal_winner(runtime):
+    _, spec, _, _, factory, repository = runtime
+
+    await repository.enqueue("t", spec("r"))
+    outcomes = await asyncio.gather(
+        repository.finish("t", TaskCompleted("max_tokens")),
+        TaskRepository(factory).finish("t", TaskCancelled(), "disconnect"),
+    )
+    assert outcomes[0] == outcomes[1]
+    assert outcomes[0] in (TaskCompleted("max_tokens"), TaskCancelled())
+    async with factory() as db:
+        row = await db.get(Request, "r")
+        assert row.status == outcomes[0].kind
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == ["r"]
+
+
+async def test_handle_delivers_existing_durable_winner_and_releases_slot(runtime):
+    make, spec, agent, _, factory, repository = runtime
+    scheduler = make(concurrency=1)
+    handle = await scheduler.submit(spec("first"))
+    await agent.prompted.get()
+    await scheduler.submit(spec("second"))
+    assert await repository.finish(handle.id, TaskError("proxy_lost")) == TaskError(
+        "proxy_lost"
+    )
+    agent.turns["first"].put_nowait(TaskCompleted("end_turn"))
+    async with asyncio.timeout(0.5):
+        assert await handle.wait() == TaskError("proxy_lost")
+        assert (await agent.prompted.get())[0] == "second"
+    async with factory() as db:
+        assert (await db.scalars(text("SELECT id FROM finishes"))).all() == ["first"]
+
+
+async def test_close_cannot_dispatch_a_preparing_session_while_acp_cancel_drains(
+    runtime,
+):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make()
+    await scheduler.submit(spec("active"))
+    await agent.prompted.get()
+    agent.ready.clear()
+    agent.opening.clear()
+    preparing = await scheduler.submit(spec("preparing"))
+    await agent.opening.wait()
+    agent.cancel_ready.clear()
+    closing = asyncio.create_task(scheduler.close())
+    await agent.cancelling.wait()
+    agent.ready.set()
+    try:
+        await asyncio.sleep(0)
+        assert agent.prompted.empty()
+    finally:
+        agent.cancel_ready.set()
+        await closing
+    assert await preparing.wait() == TaskError("proxy_stopping")
+
+
+async def test_queued_disconnect_does_not_wait_for_an_unrelated_acp_cancel(runtime):
+    make, spec, agent, _, _, _ = runtime
+    scheduler = make(concurrency=1)
+    active = await scheduler.submit(spec("active"))
+    await agent.prompted.get()
+    waiting = await scheduler.submit(spec("waiting"))
+    agent.cancel_ready.clear()
+    cancelling = asyncio.create_task(active.cancel("admin_cancelled"))
+    await agent.cancelling.wait()
+    disconnect = asyncio.create_task(waiting.disconnect())
+    try:
+        async with asyncio.timeout(1):
+            await asyncio.shield(disconnect)
+        assert not scheduler.snapshot().queued
+    finally:
+        agent.cancel_ready.set()
+        await asyncio.gather(cancelling, disconnect)
+
+
+async def test_dequeue_skips_a_task_already_finished_by_another_writer(runtime):
+    make, spec, agent, _, _, repository = runtime
+    scheduler = make(concurrency=1)
+    await scheduler.submit(spec("busy"))
+    await agent.prompted.get()
+    queued = await scheduler.submit(spec("queued"))
+    await scheduler.submit(spec("next"))
+    await repository.finish(queued.id, TaskCancelled(), "admin_cancelled")
+    agent.turns["busy"].put_nowait(TaskCompleted("end_turn"))
+    async with asyncio.timeout(1):
+        assert await queued.wait() == TaskCancelled()
+        assert (await agent.prompted.get())[0] == "next"
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_submitter_disconnect_during_admission_does_not_launch_ordinary_prompt(
+    runtime, monkeypatch, background
+):
+    make, spec, agent, _, factory, repository = runtime
+    scheduler = make()
+    persisted, release = asyncio.Event(), asyncio.Event()
+    enqueue = repository.enqueue
+
+    async def enqueue_with_barrier(task_id, task_spec):
+        await enqueue(task_id, task_spec)
+        persisted.set()
+        await release.wait()
+
+    monkeypatch.setattr(repository, "enqueue", enqueue_with_barrier)
+    submission = asyncio.create_task(
+        scheduler.submit(spec("lost", background=background))
+    )
+    await persisted.wait()
+    submission.cancel()
+    await asyncio.sleep(0)
+    submission.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await submission
+    if background:
+        assert (await agent.prompted.get())[0] == "lost"
+    else:
+        assert agent.prompted.empty()
+        async with factory() as db:
+            request = await db.get(Request, "lost")
+            assert (request.status, request.error) == (
+                "cancelled",
+                "client_disconnected",
+            )

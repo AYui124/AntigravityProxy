@@ -38,6 +38,7 @@ from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
 from antigravity_proxy.paths import AppPaths
+from antigravity_proxy.scheduler.repository import TaskRepository
 from antigravity_proxy.security.secrets import new_token
 from antigravity_proxy.services.admin_auth import AdminAuthService, print_setup_token
 from antigravity_proxy.services.system_settings import SystemSettingsService
@@ -120,6 +121,7 @@ def create_app(
         try:
             run_migrations(config.database_url)
             factory = session_factory(engine)
+            await TaskRepository(factory).interrupt_unfinished()
             app.state.session_factory = factory
             public = await SystemSettingsService(factory, config.trusted_proxies).get()
             app.state.proxy_networks = proxy_networks(public.trusted_proxies)

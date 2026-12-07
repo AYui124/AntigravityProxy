@@ -71,7 +71,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0005_managed_proxy_audit",
+            "0006_task_lifecycle",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")
@@ -326,7 +326,7 @@ def test_upgrade_populated_previous_head_preserves_keys_and_links(
     command.upgrade(config, "head")
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0005_managed_proxy_audit",
+            "0006_task_lifecycle",
         )
         assert db.execute(
             "SELECT id, prefix, key_hash, enabled, deleted_at FROM api_keys ORDER BY id"
@@ -464,3 +464,45 @@ def test_proxy_audit_upgrade_downgrade_preserves_settings(tmp_path):
         assert db.execute("SELECT * FROM system_settings").fetchall() == [
             ("existing", "true")
         ]
+
+
+def test_restart_interrupts_legacy_active_tasks_once_without_replay(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    config = Config("alembic.ini")
+    config.attributes["database_url"] = settings.database_url
+    command.upgrade(config, "0005_managed_proxy_audit")
+    database = AppPaths.from_settings(settings).database
+    with closing(sqlite3.connect(database)) as db:
+        for state in ("queued", "running", "completed"):
+            db.execute(
+                "INSERT INTO requests(id, protocol, status) VALUES (?, 'responses', ?)",
+                (state, state),
+            )
+            db.execute(
+                "INSERT INTO tasks(id, request_id, status) VALUES (?, ?, ?)",
+                (state, state, state),
+            )
+        db.execute("CREATE TABLE finishes (id TEXT)")
+        db.execute(
+            "CREATE TRIGGER audit AFTER UPDATE OF completed_at ON requests BEGIN "
+            "INSERT INTO finishes VALUES (NEW.id); END"
+        )
+        db.commit()
+    for _ in range(2):
+        with TestClient(create_app(settings, output_sink=lambda _: None)):
+            pass
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT id,status FROM tasks ORDER BY id").fetchall() == [
+            ("completed", "completed"),
+            ("queued", "interrupted"),
+            ("running", "interrupted"),
+        ]
+        assert db.execute("SELECT id FROM finishes ORDER BY id").fetchall() == [
+            ("queued",),
+            ("running",),
+        ]
+        assert db.execute(
+            "SELECT count(*) FROM tasks t JOIN requests r ON r.id=t.request_id "
+            "WHERE t.background=0 AND t.error=r.error AND t.error='proxy_restarted' "
+            "AND t.completed_at=r.completed_at AND r.status='interrupted'"
+        ).fetchone() == (2,)
