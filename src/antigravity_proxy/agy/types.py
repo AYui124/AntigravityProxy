@@ -10,6 +10,12 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class AgyMutationImage:
+    entrypoint: Path
+    identity: VerifiedAgy | None
+
+
+@dataclass(frozen=True)
 class AgyProbeProof:
     generation: int
     identity: VerifiedAgy

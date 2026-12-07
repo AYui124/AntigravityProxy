@@ -14,7 +14,7 @@ from antigravity_proxy.agy.environment import (
     IdentityRotation,
 )
 from antigravity_proxy.agy.repository import InstallationRepository
-from antigravity_proxy.agy.types import AgyInstallation, ProcessRunner
+from antigravity_proxy.agy.types import AgyInstallation, AgyMutationImage, ProcessRunner
 from antigravity_proxy.managed_proxy.manager import AgyExecutionLease
 from antigravity_proxy.managed_proxy.types import ProxyError
 from antigravity_proxy.managed_proxy.windows_firewall import VerifiedAgy
@@ -136,10 +136,26 @@ class AgyLocator:
         )
 
     async def _probe_path(
-        self, path: Path, lease: AgyExecutionLease
+        self,
+        path: Path,
+        lease: AgyExecutionLease,
+        expected: AgyMutationImage | None = None,
     ) -> AgyInstallation | None:
         candidate = self._resolve_for_lease(path, lease)
-        return await self._probe(candidate[0], path, lease) if candidate else None
+        executable = candidate[0] if candidate else None
+        if expected is not None:
+            self._check_expected_path(expected, executable, lease)
+        return (
+            await self._probe(executable, path, lease, expected) if executable else None
+        )
+
+    @staticmethod
+    def _check_expected_path(
+        expected: AgyMutationImage, executable: Path | None, lease: AgyExecutionLease
+    ) -> None:
+        if executable != (expected.identity.path if expected.identity else None):
+            lease.guard_failed("proxy_helper_invalid")
+            raise ProxyError("proxy_helper_invalid")
 
     def _resolve_for_lease(
         self, path: Path, lease: AgyExecutionLease
@@ -154,7 +170,11 @@ class AgyLocator:
         return candidate
 
     async def _probe(
-        self, executable: Path, entrypoint: Path, lease: AgyExecutionLease
+        self,
+        executable: Path,
+        entrypoint: Path,
+        lease: AgyExecutionLease,
+        expected: AgyMutationImage | None = None,
     ) -> AgyInstallation | None:
         if self.provider.candidate_excluded(executable):
             return None
@@ -162,11 +182,15 @@ class AgyLocator:
         if self.windows and lease.http_proxy_url:
             if executable.name.casefold() != "agy.exe":
                 return None
-            try:
-                identity = VerifiedAgy.capture(executable)
-            except ProxyError as exc:
-                self.provider.registry.fence_bound_path(lease, executable, exc.code)
-                raise
+            if expected is not None:
+                # Each guard captures again and pins exactly this mutation result.
+                identity = expected.identity
+            else:
+                try:
+                    identity = VerifiedAgy.capture(executable)
+                except ProxyError as exc:
+                    self.provider.registry.fence_bound_path(lease, executable, exc.code)
+                    raise
         try:
             installation = await self._check_candidate(
                 executable, entrypoint, lease, identity
@@ -232,7 +256,10 @@ class AgyLocator:
         )
 
     async def _discover(
-        self, explicit_path: Path | None, lease: AgyExecutionLease
+        self,
+        explicit_path: Path | None,
+        lease: AgyExecutionLease,
+        mutation: AgyMutationImage | None = None,
     ) -> AgyInstallation | None:
         lease.check()
         saved = await self.repository.persisted_paths()
@@ -241,6 +268,15 @@ class AgyLocator:
         seen: set[tuple[int, int] | str] = set()
         for candidate, expected in chain(explicit, saved, system):
             resolved = self._resolve_for_lease(candidate, lease)
+            target = resolved[0] if resolved else None
+            owned = None
+            if mutation is not None and (
+                candidate == mutation.entrypoint
+                or target == mutation.entrypoint
+                or (mutation.identity is not None and target == mutation.identity.path)
+            ):
+                owned = mutation
+                self._check_expected_path(owned, target, lease)
             if resolved is None:
                 continue
             executable, key = resolved
@@ -249,7 +285,7 @@ class AgyLocator:
             if key in seen:
                 continue
             seen.add(key)
-            installation = await self._probe(executable, candidate, lease)
+            installation = await self._probe(executable, candidate, lease, owned)
             if installation is not None:
                 await self.repository.save(installation)
                 return installation

@@ -932,3 +932,90 @@ async def test_repeated_discovery_preserves_only_registry_issued_proof(lifecycle
         lambda lease: rig.agy._run((str(first.executable), "models"), 5, lease, first),
     )
     assert rig.calls[-1][0] == ("models",)
+
+
+@pytest.mark.parametrize(
+    ("mutation_result", "replace_at"),
+    [
+        ("present", "capture"),
+        ("missing", "capture"),
+        ("present", "version"),
+        ("present", "help"),
+    ],
+)
+async def test_owned_publication_never_probes_a_replacement_at_locator_capture(
+    lifecycle, monkeypatch, mutation_result, replace_at
+):
+    rig = lifecycle
+    await rig.enable()
+    path = rig.locator.managed_executable
+    run = rig.locator.runner
+
+    async def mutate(argv, **kwargs):
+        if argv[1:] == ("update",):
+            if mutation_result == "present":
+                path.write_bytes(b"image owned by update")
+            else:
+                path.unlink()
+        return await run(argv, **kwargs)
+
+    rig.locator.runner = mutate
+    rotate = rig.manager.rotate_generation
+    resolve = rig.locator._resolve
+    accept = rig.registry.accept_candidate
+    save = rig.locator.repository.save
+    events = []
+
+    async def arm_after_rotation(generation):
+        new = await rotate(generation)
+
+        def replace():
+            events.append("replace")
+            path.write_bytes(b"external replacement at locator capture")
+
+        def swap_at_resolution(requested):
+            # The publication worker has checked the result of the update.
+            if replace_at == "capture":
+                replace()
+            return resolve(requested)
+
+        async def swap_during_probe(argv, **kwargs):
+            response = await run(argv, **kwargs)
+            if (argv[1:] == ("--version",) and replace_at == "version") or (
+                argv[1:] == ("acp", "--help") and replace_at == "help"
+            ):
+                replace()
+            return response
+
+        def record_accept(*args):
+            proof = accept(*args)
+            events.append("proof")
+            return proof
+
+        async def record_save(installation):
+            events.append("save")
+            await save(installation)
+
+        monkeypatch.setattr(rig.locator, "_resolve", swap_at_resolution)
+        monkeypatch.setattr(rig.locator, "runner", swap_during_probe)
+        monkeypatch.setattr(rig.registry, "accept_candidate", record_accept)
+        monkeypatch.setattr(rig.locator.repository, "save", record_save)
+        return new
+
+    monkeypatch.setattr(rig.manager, "rotate_generation", arm_after_rotation)
+    with pytest.raises(DomainError) as caught:
+        await rig.agy.update()
+    probes = [("--version",), ("acp", "--help")]
+    completed = {"capture": 0, "version": 1, "help": 2}[replace_at]
+    assert [kind for kind, _ in rig.calls] == [
+        *probes,
+        ("update",),
+        *probes[:completed],
+    ]
+    assert events == ["replace"]
+    assert rig.registry.verified_executable() is None
+    assert caught.value.code == "proxy_helper_invalid"
+    await asyncio.wait_for(rig.phase("suspended"), 4)
+    with pytest.raises(DomainError, match="proxy_helper_invalid"):
+        await rig.agy.install()
+    assert not any(kind == "http" for kind, _ in rig.calls)

@@ -24,6 +24,7 @@ from antigravity_proxy.agy.staging import installer_staging
 from antigravity_proxy.agy.types import (
     AgyInstallation,
     AgyModel,
+    AgyMutationImage,
     AgyStatus,
     CommandResult,
     Downloader,
@@ -53,8 +54,7 @@ class _InstallationLock(asyncio.Lock):
 class _Mutation:
     lock: _InstallationLock
     token: object = field(default_factory=object)
-    path: Path | None = None
-    image: VerifiedAgy | None = None
+    result: AgyMutationImage | None = None
     next_generation: int | None = None
 
 
@@ -205,29 +205,31 @@ class AgyManager:
         self, path: Path, lease: AgyExecutionLease, mutation: _Mutation | None
     ) -> AgyInstallation | None:
         async with asyncio.timeout(30):
-            self._check_mutation_image(mutation, path, lease)
-            installation = await self.locator._probe_path(path, lease)
-            self._check_mutation_image(mutation, path, lease)
+            expected = mutation.result if mutation else None
+            self._check_mutation_image(expected, lease)
+            installation = await self.locator._probe_path(path, lease, expected)
+            self._check_mutation_image(expected, lease)
             if installation is None:
                 # Publish known loss before probing fallbacks that can time out.
                 await self.locator.repository.save(None)
-                await self.locator._discover(self.explicit_path, lease)
+                await self.locator._discover(self.explicit_path, lease, expected)
             else:
                 await self.locator.repository.save(installation)
             return installation
 
     def _check_mutation_image(
-        self, mutation: _Mutation | None, path: Path, lease: AgyExecutionLease
+        self, expected: AgyMutationImage | None, lease: AgyExecutionLease
     ) -> None:
-        if mutation is None or mutation.path is None:
+        if expected is None:
             return
+        path = expected.entrypoint
         registry = self.locator.provider.registry
         try:
             image = _installed_image(path)
         except ProxyError as exc:
             registry.fence_bound_path(lease, path, exc.code)
             raise
-        if image != mutation.image:
+        if image != expected.identity:
             if registry.guard_identity() != image:
                 registry.fence_bound_path(lease, path, "proxy_helper_invalid")
             raise DomainError("resource_conflict", 409)
@@ -263,14 +265,13 @@ class AgyManager:
             raise
 
         if self.locator.windows and lease.http_proxy_url is not None:
-            mutation.path = path
             bound = self.locator.provider.registry.guard_identity()
             try:
-                mutation.image = _installed_image(path)
+                mutation.result = AgyMutationImage(path, _installed_image(path))
             except ProxyError as exc:
                 lease.guard_failed(exc.code)
                 raise
-            if bound is not None and mutation.image != bound:
+            if bound is not None and mutation.result.identity != bound:
                 mutation.next_generation = lease.generation + 1
                 raise IdentityRotation(verify=path)
         return await self._verify_change(path, lease, progress, mutation)
@@ -287,7 +288,8 @@ class AgyManager:
             if (
                 mutation.lock.latest_mutation is not mutation.token
                 or mutation.next_generation != lease.generation
-                or mutation.path != path
+                or mutation.result is None
+                or mutation.result.entrypoint != path
             ):
                 raise DomainError("resource_conflict", 409)
             mutation.next_generation = None
