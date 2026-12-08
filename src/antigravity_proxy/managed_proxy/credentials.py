@@ -10,7 +10,12 @@ from uuid import uuid4
 import keyring
 from pydantic import BaseModel, ConfigDict, Field
 
-from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ProxyError
+from antigravity_proxy.db.session import SQLiteIdentityError
+from antigravity_proxy.managed_proxy.types import (
+    PASSWORD_REF,
+    ProxyDatabaseIdentityError,
+    ProxyError,
+)
 
 _SERVICE = "AntigravityProxy"
 
@@ -87,6 +92,8 @@ class CredentialStore:
 
         try:
             return await asyncio.to_thread(invoke)
+        except SQLiteIdentityError:
+            raise ProxyDatabaseIdentityError() from None
         except Exception:
             # Never expose messages or tracebacks from external credential backends.
             pass

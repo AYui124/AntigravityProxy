@@ -71,16 +71,51 @@ def sqlite_database_identity(
 
 
 def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
+    @event.listens_for(engine, "do_connect")
+    def before_open(
+        _: Any, record: Any, args: list[Any], options: dict[str, Any]
+    ) -> None:
+        database = args[0]
+        if database == ":memory:":
+            return
+        if options.get("uri"):
+            raise SQLiteIdentityError("SQLite file identity unavailable")
+        try:
+            path = Path(database)
+            # Reserve a physical file before the first DBAPI open too. Do not
+            # touch an existing file or follow an alias to a different target.
+            if str(path.resolve(strict=False)) != str(
+                configured_path.resolve(strict=False)
+            ):
+                raise SQLiteIdentityError("SQLite file identity changed")
+            try:
+                path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        except SQLiteIdentityError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            raise SQLiteIdentityError("SQLite file identity unavailable") from None
+        identity = SQLiteDatabaseIdentity.capture(database, configured_path)
+        identity.verify()
+        record.info[_SQLITE_IDENTITY] = identity
+
     @event.listens_for(engine, "connect")
     def on_connect(connection: Any, record: Any) -> None:
         cursor = connection.cursor()
         try:
             cursor.execute("PRAGMA database_list")
             database = next(row[2] for row in cursor.fetchall() if row[1] == "main")
+            expected = record.info.get(_SQLITE_IDENTITY)
             if database:
-                record.info[_SQLITE_IDENTITY] = SQLiteDatabaseIdentity.capture(
-                    database, configured_path
-                )
+                actual = SQLiteDatabaseIdentity.capture(database, configured_path)
+                if actual != expected:
+                    raise SQLiteIdentityError(
+                        "SQLite file identity changed during open"
+                    )
+                actual.verify()
+            elif expected is not None:
+                raise SQLiteIdentityError("SQLite file identity unavailable")
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA foreign_keys=ON")
         finally:

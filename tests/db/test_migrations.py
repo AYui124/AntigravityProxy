@@ -15,7 +15,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +30,14 @@ from antigravity_proxy.db.models import (
     UsageRollup,
     Workspace,
 )
-from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
+from antigravity_proxy.db.session import (
+    SQLiteIdentityError,
+    create_engine,
+    migration_engine,
+    run_migrations,
+    session_factory,
+    sqlite_database_identity,
+)
 from antigravity_proxy.main import create_app
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
@@ -541,3 +548,55 @@ def test_credential_binding_survives_0006_round_trip(tmp_path):
     assert UUID(binding["installation_id"]).version == 4
     expected = sha256(os.fsencode(database.parent.resolve(strict=True))).hexdigest()
     assert binding["data_dir_fingerprint"] == expected
+
+
+def test_open_capture_rejects_replaced_sqlite_path(tmp_path, windows_junction_chain):
+    source, replacement = tmp_path / "source", tmp_path / "replacement"
+    for directory, owner in ((source, "opened"), (replacement, "replacement")):
+        settings = Settings(data_dir=directory)
+        run_migrations(settings.database_url)
+        with closing(sqlite3.connect(AppPaths.from_settings(settings).database)) as db:
+            db.execute("CREATE TABLE open_owner (name TEXT NOT NULL)")
+            db.execute("INSERT INTO open_owner VALUES (?)", (owner,))
+            db.commit()
+
+    if os.name == "nt":
+        import _winapi
+
+        selected, junction = windows_junction_chain(source)
+
+        def replace_path():
+            junction.rmdir()
+            _winapi.CreateJunction(str(replacement), str(junction))
+
+    else:
+        selected = source
+        parked = tmp_path / "parked"
+
+        def replace_path():
+            source.rename(parked)
+            replacement.rename(source)
+
+    file = selected / AppPaths.from_data_dir(source).database.name
+    engine = migration_engine(f"sqlite+pysqlite:///{file.as_posix()}")
+    opened = []
+
+    @event.listens_for(engine, "connect", insert=True)
+    def after_dbapi_connect(connection, _):
+        assert connection.execute("SELECT name FROM open_owner").fetchone() == (
+            "opened",
+        )
+        replace_path()
+        with closing(sqlite3.connect(file)) as current:
+            assert current.execute("SELECT name FROM open_owner").fetchone() == (
+                "replacement",
+            )
+        opened.append(True)
+
+    try:
+        with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+            with engine.connect() as db:
+                sqlite_database_identity(db)
+        assert opened == [True]
+    finally:
+        engine.dispose()

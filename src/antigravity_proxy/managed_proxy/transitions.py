@@ -23,6 +23,11 @@ _ROUTES = "managed_proxy.route_ownership"
 PasswordIntent = Literal["unchanged", "set", "clear"]
 
 
+class StaleTransition(ProxyError):
+    def __init__(self) -> None:
+        super().__init__("proxy_secret_unavailable")
+
+
 class Transition(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
@@ -55,7 +60,13 @@ class ConfigTransitions:
 
     async def routes_owned(self) -> bool:
         async with self.settings.factory() as db:
-            return await db.get(SystemSetting, _ROUTES) is not None
+            await self.settings.verify_database(db)
+            if await db.get(SystemSetting, _ROUTES) is None:
+                return False
+            # A suspect transition cannot authorize replay of an adjacent
+            # ownership marker. Local in-memory ownership is handled separately.
+            await self._pending(db)
+            return True
 
     async def set_routes_owned(self, owned: bool) -> None:
         # The obligation survives even after a successful enable has removed
@@ -68,7 +79,12 @@ class ConfigTransitions:
                 await db.delete(row)
 
     @staticmethod
-    def _parse(row: SystemSetting) -> Transition:
+    def _bound(row: SystemSetting, binding: CredentialBinding) -> Transition:
+        if (
+            isinstance(row.value, dict)
+            and row.value.get("credential_binding") != binding.model_dump()
+        ):
+            raise StaleTransition()
         try:
             return Transition.model_validate(row.value)
         except ValidationError:
@@ -77,8 +93,14 @@ class ConfigTransitions:
 
     async def pending(self) -> Transition | None:
         async with self.settings.factory() as db:
-            row = await db.get(SystemSetting, TRANSITION_KEY)
-            return self._parse(row) if row is not None else None
+            await self.settings.verify_database(db)
+            return await self._pending(db)
+
+    async def _pending(self, db: AsyncSession) -> Transition | None:
+        row = await db.get(SystemSetting, TRANSITION_KEY)
+        if row is None:
+            return None
+        return self._bound(row, await self.settings.credential_binding(db))
 
     async def stage(
         self,
@@ -87,6 +109,7 @@ class ConfigTransitions:
         *,
         restore_required: bool,
         abandon: bool = False,
+        replaces: Transition | None = None,
     ) -> Transition:
         values = candidate.model_dump(include=set(CONFIG_FIELDS))
         await self.settings.ensure_credential_binding()
@@ -94,16 +117,30 @@ class ConfigTransitions:
             binding = await self.settings.credential_binding(db)
             if action == "clear":
                 await self.settings.require_repaired(db)
+            if replaces is not None:
+                await self._owned(db, replaces)
             row = await db.get(SystemSetting, TRANSITION_KEY)
             if row is not None:
-                previous = self._parse(row)
-                if (
-                    not abandon
-                    and action == "unchanged"
-                    and previous.password_action != "unchanged"
-                ):
-                    raise ProxyError("proxy_secret_unavailable")
-                restore_required |= previous.restore_required
+                try:
+                    previous = self._bound(row, binding)
+                except StaleTransition:
+                    # An explicit repair or disable can replace a stale intent
+                    # once no unverified durable route obligation remains.
+                    if (
+                        action != "set"
+                        and not (
+                            abandon and action == "unchanged" and not candidate.enabled
+                        )
+                    ) or await db.get(SystemSetting, _ROUTES) is not None:
+                        raise
+                else:
+                    if (
+                        not abandon
+                        and action == "unchanged"
+                        and previous.password_action != "unchanged"
+                    ):
+                        raise ProxyError("proxy_secret_unavailable")
+                    restore_required |= previous.restore_required
             intent = Transition(
                 operation_id=uuid4().hex,
                 candidate=values,
@@ -121,20 +158,23 @@ class ConfigTransitions:
         self, db: AsyncSession, intent: Transition
     ) -> tuple[SystemSetting, Transition]:
         row = await db.get(SystemSetting, TRANSITION_KEY)
-        if row is not None:
-            current = self._parse(row)
-            if (
-                current.operation_id == intent.operation_id
-                and current.password_action == intent.password_action
-            ):
-                if (
-                    current.credential_binding != intent.credential_binding
-                    or current.credential_binding
-                    != await self.settings.credential_binding(db)
-                ):
-                    raise ProxyError("proxy_secret_unavailable")
-                return row, current
-        raise SupersededTransition()
+        if (
+            row is None
+            or not isinstance(row.value, dict)
+            or row.value.get("operation_id") != intent.operation_id
+        ):
+            raise SupersededTransition()
+        current = self._bound(row, await self.settings.credential_binding(db))
+        if current.credential_binding != intent.credential_binding:
+            raise StaleTransition()
+        if current.password_action != intent.password_action:
+            raise SupersededTransition()
+        return row, current
+
+    async def verify_replay(self, intent: Transition) -> Transition:
+        async with self.settings.factory() as db:
+            _, current = await self._owned(db, intent)
+            return current
 
     async def write_credential(self, intent: Transition, password: str | None) -> None:
         if intent.password_action == "unchanged":

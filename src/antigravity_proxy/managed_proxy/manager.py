@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -28,15 +29,19 @@ from antigravity_proxy.managed_proxy.sing_box import SingBoxCompiler
 from antigravity_proxy.managed_proxy.transitions import (
     ConfigTransitions,
     PasswordIntent,
+    StaleTransition,
     Transition,
 )
 from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
     ManagedProxyConfig,
     ProxyAuditAction,
+    ProxyDatabaseIdentityError,
     ProxyError,
     ProxyErrorCode,
 )
+
+logger = logging.getLogger(__name__)
 
 AgyPurpose = Literal["detect", "install", "update", "login", "models", "usage", "acp"]
 TunnelPhase = Literal[
@@ -245,7 +250,10 @@ class ManagedTunnelManager:
     async def desired_config(self) -> ManagedProxyConfig:
         """Preserve a staged enable/credential intent during administrator repairs."""
         async with self._lock:
-            pending = await self._transitions.pending()
+            try:
+                pending = await self._transitions.pending()
+            except StaleTransition:
+                pending = None
             if pending is not None:
                 return ManagedProxyConfig.model_validate(pending.candidate)
             return await self.settings.get_nonsecret()
@@ -314,7 +322,7 @@ class ManagedTunnelManager:
         self._password = None
         self._environment.clear()
 
-    async def _teardown(self) -> None:
+    async def _teardown(self, transition: Transition | None = None) -> None:
         async def notify(key: int, participant: FailClosedParticipant) -> None:
             await participant.proxy_lost(self._drain_code, self._drain_generation)
             self._pending.pop(key, None)
@@ -334,6 +342,10 @@ class ManagedTunnelManager:
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             self._process = None
+        if transition is not None:
+            replay = await self._transitions.verify_replay(transition)
+            if replay.restore_required:
+                self._routes_owned = True
         if self._routes_owned is None:
             self._routes_owned = await self._transitions.routes_owned()
         if self._routes_owned:
@@ -349,20 +361,27 @@ class ManagedTunnelManager:
 
     def _arm_timer(self) -> None:
         self._cancel_timer()
-        if not self._closed and self._snapshot.phase in {"suspended", "ready"}:
+        phase = self._snapshot.phase
+        if not self._closed and (
+            phase in {"suspended", "ready"}
+            or (
+                phase == "error"
+                and self._snapshot.error_code == "proxy_secret_unavailable"
+            )
+        ):
             self._timer = asyncio.create_task(self._monitor())
 
     async def _monitor(self) -> None:
         interval = (
             30
-            if self._snapshot.phase == "suspended"
+            if self._snapshot.phase != "ready"
             else self._config.probe_interval_seconds
         )
         await self._sleep(interval)
         async with self._lock:
             if self._timer is not asyncio.current_task():
                 return
-            if self._snapshot.phase == "suspended":
+            if self._snapshot.phase in {"suspended", "error"}:
                 await self._activate("auto_restore")
                 return
             if self._snapshot.phase != "ready":
@@ -455,16 +474,23 @@ class ManagedTunnelManager:
 
     async def _record(
         self, action: ProxyAuditAction, code: ProxyErrorCode | None
-    ) -> None:
-        await self.settings.audit.record(
-            action, "failure" if code else "success", error_code=code
-        )
+    ) -> ProxyDatabaseIdentityError | None:
+        try:
+            await self.settings.audit.record(
+                action, "failure" if code else "success", error_code=code
+            )
+        except Exception as exc:
+            if code is None:
+                raise
+            # Failure-state cleanup and recovery must survive a broken audit sink.
+            logger.warning("Managed proxy audit unavailable")
+            if isinstance(exc, ProxyDatabaseIdentityError):
+                return exc
+        return None
 
     async def _restore_routes(self, transition: Transition | None = None) -> bool:
-        if transition is not None and transition.restore_required:
-            self._routes_owned = True
         try:
-            await self._teardown()
+            await self._teardown(transition)
             return True
         except Exception as exc:
             code = exc.code if isinstance(exc, ProxyError) else "proxy_route_failed"
@@ -493,11 +519,12 @@ class ManagedTunnelManager:
             await self._pending_disabled_check()
         # Re-read intent after the asynchronous check, just before opening admission.
         await self._transitions.require_disabled()
+        if action is not None:
+            await self._record(action, None)
+            await self._transitions.require_disabled()
         self._snapshot = replace(
             self._snapshot, phase="disabled", error_code=None, checks=ProbeSummary()
         )
-        if action is not None:
-            await self._record(action, None)
         self._pending_disabled_check = None
 
     async def _activate(
@@ -514,6 +541,7 @@ class ManagedTunnelManager:
                 pending = await self._transitions.pending()
                 if not await self._restore_routes(pending):
                     await self._record(action, self._snapshot.error_code)
+                    self._arm_timer()
                     return
             self._generation += 1
             self._snapshot = replace(
@@ -609,6 +637,7 @@ class ManagedTunnelManager:
                 pending = await self._transitions.pending()
                 if not await self._restore_routes(pending):
                     await self._record("auto_restore", self._snapshot.error_code)
+                    self._arm_timer()
                     return
                 if self.files.directory.exists():
                     self.files.cleanup_stale()
@@ -616,15 +645,14 @@ class ManagedTunnelManager:
                     await self._activate("auto_restore", restored_transition=pending)
                     return
                 self._config = await self.settings.get_nonsecret()
+                if self._config.enabled:
+                    await self._activate("auto_restore")
+                else:
+                    await self._publish_disabled()
             except Exception as exc:
                 await self._fail(exc, "proxy_configuration_error")
                 await self._record("auto_restore", self._snapshot.error_code)
                 self._arm_timer()
-                return
-            if self._config.enabled:
-                await self._activate("auto_restore")
-            else:
-                await self._publish_disabled()
 
     async def close(self) -> None:
         await _finish(self._close())
@@ -644,6 +672,7 @@ class ManagedTunnelManager:
         candidate: ManagedProxyConfig | Mapping[str, object],
         password: str | None = None,
     ) -> ProbeSummary:
+        identity_failure = None
         try:
             if isinstance(candidate, ManagedProxyConfig):
                 candidate = _public_candidate(candidate)
@@ -670,9 +699,27 @@ class ManagedTunnelManager:
             result = ProbeSummary(error_code="proxy_configuration_error")
         except ProxyError as exc:
             result = ProbeSummary(error_code=exc.code)
+            if isinstance(exc, ProxyDatabaseIdentityError):
+                identity_failure = exc
         except Exception:
             result = ProbeSummary(error_code="proxy_upstream_unreachable")
-        await self._record("upstream_test", result.error_code)
+        try:
+            audit_failure = await self._record("upstream_test", result.error_code)
+        except ProxyError as exc:
+            result = ProbeSummary(error_code=exc.code)
+            audit_failure = exc if isinstance(exc, ProxyDatabaseIdentityError) else None
+        except Exception:
+            result = ProbeSummary(error_code="proxy_configuration_error")
+            audit_failure = None
+        if (failure := identity_failure or audit_failure) is not None:
+            async with self._lock:
+                if (
+                    self._started
+                    and not self._closed
+                    and self._snapshot.phase in {"disabled", "ready"}
+                ):
+                    await self._fail(failure, failure.code)
+                    self._arm_timer()
         return result
 
     async def apply(
@@ -712,6 +759,7 @@ class ManagedTunnelManager:
         password: str | None,
         *,
         abandon: bool = False,
+        replaces: Transition | None = None,
     ) -> ManagedProxySnapshot:
         action: ProxyAuditAction = "enable" if candidate.enabled else "disable"
         try:
@@ -734,13 +782,15 @@ class ManagedTunnelManager:
             intent = await self._transitions.stage(
                 candidate,
                 mutation,
-                restore_required=self._routes_owned is not False,
+                restore_required=self._routes_owned is True,
                 abandon=abandon,
+                replaces=replaces,
             )
             self._cancel_timer()
             self._fence("stopping", None)
             if not await self._restore_routes(intent):
                 await self._record(action, self._snapshot.error_code)
+                self._arm_timer()
                 return self._snapshot
             await self._transitions.write_credential(intent, password)
             self._config = await self._transitions.commit(intent)
@@ -776,7 +826,7 @@ class ManagedTunnelManager:
                 )
             except Exception as exc:
                 return await self._change_failed("password_cleared", exc)
-            return await self._change(candidate, "clear", None)
+            return await self._change(candidate, "clear", None, replaces=pending)
 
     def _require_started(self) -> None:
         if not self._started or self._closed:
@@ -822,13 +872,16 @@ class ManagedTunnelManager:
             if not current():
                 raise ProxyError("proxy_lost")
             original, password = self._config, self._password
-            if (
-                await self._transitions.pending() is not None
-                or await self.settings.get() != original
-                or await self.settings.password_for_config(original) != password
-            ):
-                self.fence_generation(expected, "proxy_configuration_error")
-                raise ProxyError("proxy_configuration_error")
+            try:
+                if (
+                    await self._transitions.pending() is not None
+                    or await self.settings.get() != original
+                    or await self.settings.password_for_config(original) != password
+                ):
+                    raise ProxyError("proxy_configuration_error")
+            except ProxyError as exc:
+                self.fence_generation(expected, exc.code)
+                raise
             if not current():
                 raise ProxyError("proxy_lost")
             await self._activate("retry")

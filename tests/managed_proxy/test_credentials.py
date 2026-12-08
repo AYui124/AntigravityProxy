@@ -579,13 +579,16 @@ async def test_transition_rejects_fingerprint_drift_with_same_uuid(tmp_path, act
         if action == "write":
             operation = transitions.write_credential(intent, "stale credential")
         else:
-            # Simulate startup reading the stale transition from the copied DB.
-            operation = transitions.commit(await transitions.pending())
+            operation = transitions.commit(intent)
         with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
             await operation
         assert not backend.items
         assert not (await moved.get_nonsecret()).enabled
-        assert await transitions.pending() == intent
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await transitions.pending()
+        async with sessions() as db:
+            row = await db.get(SystemSetting, "managed_proxy.transition")
+            assert row.value == intent.model_dump()
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from sqlalchemy import event, select
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
 from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ProxyError
 
 from .fakes import Rig, config
@@ -1247,5 +1248,159 @@ async def test_start_retry_and_test_are_fenced_until_binding_password_reentry(
         async with database() as db:
             after = (await db.get(SystemSetting, "managed_proxy.installation")).value
         assert before == after
+    finally:
+        await rig.manager.close()
+
+
+async def stage_stale_transition(rig, database, *, restore_required=True):
+    transitions = ConfigTransitions(rig.settings)
+    staged = await transitions.stage(
+        config(upstream_host="stale.example", upstream_port=9999),
+        "set",
+        restore_required=restore_required,
+    )
+    async with database.begin() as db:
+        row = await db.get(SystemSetting, "managed_proxy.transition")
+        binding = row.value["credential_binding"]
+        different = "0" if binding["data_dir_fingerprint"] != "0" * 64 else "1"
+        row.value = row.value | {
+            "credential_binding": binding | {"data_dir_fingerprint": different * 64}
+        }
+    return staged
+
+
+@pytest.mark.parametrize("route_marker", [False, True])
+async def test_stale_transition_replay_cannot_restore_routes(
+    database, tmp_path, route_marker
+):
+    rig = Rig(database, tmp_path)
+    transitions = ConfigTransitions(rig.settings)
+    if route_marker:
+        await transitions.set_routes_owned(True)
+    await stage_stale_transition(rig, database)
+    try:
+        await rig.manager.start()
+        for snapshot in (await rig.manager.status(), await rig.manager.retry()):
+            assert snapshot.error_code == "proxy_secret_unavailable"
+            assert snapshot.phase in {"error", "suspended"}
+        assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        assert "restored" not in rig.platform.events
+        async with database() as db:
+            assert (
+                await db.get(SystemSetting, "managed_proxy.route_ownership") is not None
+            ) == route_marker
+            assert await db.get(SystemSetting, "managed_proxy.transition") is not None
+    finally:
+        await rig.manager.close()
+    assert "restored" not in rig.platform.events
+
+
+async def test_stage_does_not_carry_stale_transition_restore_claim(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    await stage_stale_transition(rig, database)
+    transitions = ConfigTransitions(rig.settings)
+    explicit = await transitions.stage(
+        config(upstream_host="explicit.example"), "set", restore_required=False
+    )
+    assert not explicit.restore_required
+    assert explicit.candidate["upstream_host"] == "explicit.example"
+
+
+async def test_clear_password_does_not_rebind_stale_transition_candidate(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    try:
+        assert (
+            await rig.manager.apply(
+                config(upstream_host="saved.example"), "retained credential", True
+            )
+        ).phase == "ready"
+        stale = await stage_stale_transition(rig, database)
+        cleared = await rig.manager.clear_password()
+        assert cleared.phase == "suspended"
+        assert cleared.error_code == "proxy_secret_unavailable"
+        assert (await rig.manager.desired_config()).upstream_host == "saved.example"
+        assert rig.keyring.value == "retained credential"
+        assert (await rig.settings.get_nonsecret()).upstream_host == "saved.example"
+        assert ("bootstrap", "stale.example") not in rig.platform.events
+        async with database() as db:
+            row = await db.get(SystemSetting, "managed_proxy.transition")
+            assert row.value["operation_id"] == stale.operation_id
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("operation", ["startup", "monitor"])
+async def test_audit_identity_failure_preserves_tunnel_recovery(
+    database, tmp_path, monkeypatch, operation
+):
+    rig = Rig(database, tmp_path)
+    manager = rig.manager
+    await rig.settings.update(config().model_dump(exclude={"password_configured"}))
+    if operation == "monitor":
+        await manager.start()
+        assert (await manager.status()).phase == "ready"
+        rig.platform.faults["dns"] = "proxy_dns_failed"
+        expected = "proxy_dns_failed"
+    else:
+        rig.platform.faults["privilege"] = "proxy_privilege_required"
+        expected = "proxy_privilege_required"
+
+    async def reject_audit(_):
+        raise ProxyError("proxy_secret_unavailable")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(rig.settings.audit, "_write_guard", reject_audit)
+            if operation == "startup":
+                await manager.start()
+            else:
+                await asyncio.wait_for(rig.clock.tick(30), 5)
+            suspended = await rig.phase("suspended")
+            assert suspended.error_code == expected
+            assert manager.network_admission()[1] == expected
+        rig.platform.faults.clear()
+        await asyncio.wait_for(rig.clock.tick(30), 1)
+        assert (await rig.phase("ready")).error_code is None
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("valid_candidate", [False, True])
+async def test_audit_identity_failure_returns_structured_upstream_result(
+    database, tmp_path, monkeypatch, valid_candidate
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    candidate = (
+        {"upstream_host": "example.org", "upstream_port": 1080}
+        if valid_candidate
+        else {"unknown": "invalid"}
+    )
+    verify_audit_connection = rig.settings.audit._write_guard
+
+    async def reject_audit(db):
+        connection = await db.connection()
+        name = "antigravity_proxy.sqlite_identity"
+        identity = connection.info.pop(name)
+        try:
+            await verify_audit_connection(db)
+        finally:
+            connection.info[name] = identity
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(rig.settings.audit, "_write_guard", reject_audit)
+            result = await rig.manager.test_upstream(candidate)
+        assert not result.upstream
+        assert result.error_code == (
+            "proxy_secret_unavailable"
+            if valid_candidate
+            else "proxy_configuration_error"
+        )
+        assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        assert (await rig.manager.status()).phase == "suspended"
     finally:
         await rig.manager.close()

@@ -26,6 +26,7 @@ from antigravity_proxy.managed_proxy.types import (
     ManagedProxyConfig,
     PasswordAction,
     ProxyCredentialRetryRequired,
+    ProxyDatabaseIdentityError,
     ProxyError,
     SupersededTransition,
 )
@@ -64,9 +65,9 @@ class ManagedProxySettingsService(ResourceService):
         factory: async_sessionmaker[AsyncSession],
         credentials: CredentialStore | None = None,
     ):
-        super().__init__(factory, write_guard=self._check_writer)
+        super().__init__(factory, write_guard=self.verify_database)
         self.credentials = credentials if credentials is not None else CredentialStore()
-        self.audit = ProxyAudit(factory, write_guard=self._check_writer)
+        self.audit = ProxyAudit(factory, write_guard=self.verify_database)
 
     @staticmethod
     async def _database_identity(db: AsyncSession) -> SQLiteDatabaseIdentity:
@@ -74,9 +75,9 @@ class ManagedProxySettingsService(ResourceService):
             return sqlite_database_identity(await db.connection())
         except SQLiteIdentityError:
             pass
-        raise ProxyError("proxy_secret_unavailable")
+        raise ProxyDatabaseIdentityError()
 
-    async def _check_writer(self, db: AsyncSession) -> None:
+    async def verify_database(self, db: AsyncSession) -> None:
         await self._database_identity(db)
 
     @staticmethod

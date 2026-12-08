@@ -53,6 +53,11 @@ class ProxyError(Exception):
         super().__init__(code)
 
 
+class ProxyDatabaseIdentityError(ProxyError):
+    def __init__(self) -> None:
+        super().__init__("proxy_secret_unavailable")
+
+
 class SupersededTransition(ProxyError):
     def __init__(self) -> None:
         super().__init__("proxy_configuration_error")
