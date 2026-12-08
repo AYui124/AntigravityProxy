@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +50,11 @@ def check_cli_launch() -> None:
     lease = _launch_lease.get()
     if lease is not None:
         lease.check()
+
+
+def hold_cli_launch() -> AbstractAsyncContextManager[None]:
+    lease = _launch_lease.get()
+    return lease.hold_authority() if lease is not None else nullcontext()
 
 
 @contextmanager

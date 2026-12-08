@@ -5,7 +5,12 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import asdict
 from functools import partial
 from typing import Protocol, get_args
@@ -152,6 +157,8 @@ class Scheduler:
         clock: Clock | None = None,
         network_admission: Callable[[], tuple[int, str | None]] = lambda: (0, None),
         verify_network_admission: Callable[[], Awaitable[int]] | None = None,
+        hold_network_admission: Callable[[int], AbstractAsyncContextManager[None]]
+        | None = None,
     ) -> None:
         if concurrency < 1 or queue_limit < 0 or queue_timeout_seconds <= 0:
             raise ValueError("invalid scheduler limits")
@@ -170,6 +177,7 @@ class Scheduler:
         self._closed = False
         self._network_admission = network_admission
         self._verify_network_admission = verify_network_admission
+        self._hold_network_admission = hold_network_admission
         self._outage_generation: int | None = None
 
     @property
@@ -318,15 +326,23 @@ class Scheduler:
                 handle._session = None
 
     async def _consume(self, handle: TaskHandle, session: Session) -> TerminalEvent:
-        def before_send() -> TerminalEvent | None:
+        def decide() -> TerminalEvent | None:
             if handle._stop is not None:
                 return handle._stop
-            if self._suspended is not None:
-                return TaskError(self._suspended)
+            if (denial := self._suspended) is not None:
+                return TaskError(denial)
+            if self._network_admission()[0] != handle.generation:
+                return TaskError("proxy_lost")
             if (stop := handle._admission_stop()) is not None:
                 return stop
             handle._sent = True
             return None
+
+        @asynccontextmanager
+        async def before_send() -> AsyncIterator[Callable[[], TerminalEvent | None]]:
+            hold = self._hold_network_admission
+            async with hold(handle.generation) if hold is not None else nullcontext():
+                yield decide
 
         async for event in session.prompt(handle.spec.content, before_send=before_send):
             if isinstance(

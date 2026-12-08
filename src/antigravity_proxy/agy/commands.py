@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import (
     AbstractContextManager,
+    AsyncExitStack,
     ExitStack,
     asynccontextmanager,
     nullcontext,
@@ -63,6 +64,7 @@ if sys.platform == "win32":
     ) -> AsyncIterator[asyncio.subprocess.Process]:
         from antigravity_proxy.agy.process_registry import (
             check_cli_launch,
+            hold_cli_launch,
             pin_cli_image,
         )
 
@@ -77,23 +79,26 @@ if sys.platform == "win32":
                 )
 
         with ExitStack() as pins:
-            if cli:
-                pins.enter_context(pin_cli_image(Path(argv[0])))
-            spawning = asyncio.create_task(spawn())
+            spawning = None
             job = None
             try:
-                child = await asyncio.shield(spawning)
-                if cli:
-                    check_cli_launch()
-                job = WindowsJob.attach_suspended(child.pid)
-                pins.close()  # The job now owns the resumed process.
+                async with hold_cli_launch() if cli else nullcontext():
+                    if cli:
+                        pins.enter_context(pin_cli_image(Path(argv[0])))
+                    spawning = asyncio.create_task(spawn())
+                    child = await wait_for_cleanup(spawning)
+                    if cli:
+                        check_cli_launch()
+                    job = WindowsJob.attach_suspended(child.pid)
+                    pins.close()  # The job now owns the resumed process.
                 yield child
             finally:
                 # A cancelled or failed attachment still owns the suspended child.
                 # Retain its pins while creation and the native cleanup settle.
-                await wait_for_cleanup(
-                    asyncio.create_task(stop_windows_child(spawning, job))
-                )
+                if spawning is not None:
+                    await wait_for_cleanup(
+                        asyncio.create_task(stop_windows_child(spawning, job))
+                    )
 
     async def stop_windows_child(
         spawning: asyncio.Task[asyncio.subprocess.Process], job: WindowsJob | None
@@ -286,28 +291,34 @@ if sys.platform != "win32":
     async def _run_posix(
         argv: tuple[str, ...], env: dict[str, str], cwd: Path, timeout: float
     ) -> CommandResult:
+        from antigravity_proxy.agy.process_registry import hold_cli_launch
+
         # asyncio's child watcher reaps an exited launcher before its helpers
         # necessarily close stdout. Own waitpid so PGID ownership spans cleanup.
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            shell=False,
-        )
-        assert process.stdout is not None
-        tree = DescendantTracker(psutil.Process(process.pid))
-        watcher = asyncio.create_task(tree.watch())
-        async with _reap_posix_on_exit(
-            process,
-            tree,
-            lambda pgid: os.killpg(pgid, signal.SIGKILL),
-            _group_has_live_members,
-            watcher,
-        ):
+        async with AsyncExitStack() as cleanup:
+            async with hold_cli_launch():
+                process = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    shell=False,
+                )
+                assert process.stdout is not None
+                tree = DescendantTracker(psutil.Process(process.pid))
+                watcher = asyncio.create_task(tree.watch())
+                await cleanup.enter_async_context(
+                    _reap_posix_on_exit(
+                        process,
+                        tree,
+                        lambda pgid: os.killpg(pgid, signal.SIGKILL),
+                        _group_has_live_members,
+                        watcher,
+                    )
+                )
             transport = None
             try:
                 async with asyncio.timeout(timeout):

@@ -78,6 +78,40 @@ async def test_transition_retirement_failure_rolls_back_configuration_and_audit(
     assert await transitions.pending() is None
 
 
+@pytest.mark.parametrize(
+    "missing_fields",
+    [("base_config",), ("base_generation",), ("base_config", "base_generation")],
+)
+async def test_preupgrade_transition_needs_explicit_restaging(database, missing_fields):
+    settings = ManagedProxySettingsService(database)
+    transitions = ConfigTransitions(settings)
+    original = await transitions.stage(
+        config(upstream_host="old-intent.example"), "unchanged", restore_required=True
+    )
+    assert original.base_generation is None
+    async with database.begin() as db:
+        row = await db.get(SystemSetting, "managed_proxy.transition")
+        row.value = {
+            key: value for key, value in row.value.items() if key not in missing_fields
+        }
+    legacy = await transitions.pending()
+    before = await stored_state(database)
+
+    async def stop():
+        pytest.fail("an unbound baseline cannot authorize restoration")
+
+    with pytest.raises(ProxyError, match="^proxy_configuration_error$"):
+        await transitions.restore_routes(legacy, None, stop)
+    with pytest.raises(ProxyError, match="^proxy_configuration_error$"):
+        await transitions.commit(legacy)
+    assert await stored_state(database) == before
+
+    intent = await transitions.stage(
+        config(upstream_host="explicit.example"), "unchanged", restore_required=False
+    )
+    assert (await transitions.commit(intent)).config.upstream_host == "explicit.example"
+
+
 @pytest.mark.parametrize("action", ["set", "clear"])
 async def test_superseded_password_write_preserves_keyring_and_journals(
     database, action

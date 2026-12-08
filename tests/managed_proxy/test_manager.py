@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from sqlalchemy import event, select
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
 from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ProxyError
 
@@ -107,6 +109,70 @@ async def test_disabled_generation_change_drains_existing_direct_children(
         await rig.manager.close()
 
 
+async def test_retained_lease_cannot_launch_after_durable_generation_changes(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+
+    async def launch():
+        pytest.fail("a superseded retained lease launched a child")
+
+    async def terminate(_):
+        pytest.fail("no child was admitted")
+
+    try:
+        async with rig.manager.acquire("acp") as lease:
+            await rig.settings.update({"upstream_host": "replacement.example"})
+            with pytest.raises(ProxyError, match="^proxy_lost$"):
+                async with lease.child(launch, terminate):
+                    pytest.fail("a superseded retained lease was admitted")
+    finally:
+        await rig.manager.close()
+
+
+async def test_child_launch_excludes_config_write_and_registers_reap(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    launching, release = asyncio.Event(), asyncio.Event()
+    child = object()
+    reaped = []
+
+    async def launch():
+        launching.set()
+        await release.wait()
+        return child
+
+    async def terminate(process):
+        reaped.append(process)
+
+    async def create(lease):
+        async with lease.child(launch, terminate):
+            pytest.fail("the cancelled caller must not receive the child")
+
+    try:
+        async with rig.manager.acquire("acp") as lease, asyncio.timeout(5):
+            call = asyncio.create_task(create(lease))
+            await launching.wait()
+            writer = asyncio.create_task(
+                rig.settings.update({"upstream_host": "replacement.example"})
+            )
+            try:
+                done, _ = await asyncio.wait([writer], timeout=0.15)
+                assert not done, "a writer committed while the child was starting"
+            finally:
+                call.cancel()
+                release.set()
+                await asyncio.gather(call, writer, return_exceptions=True)
+            assert call.cancelled()
+            assert writer.result().upstream_host == "replacement.example"
+            assert reaped == [child]
+    finally:
+        await rig.manager.close()
+
+
 async def test_direct_write_after_route_retirement_supersedes_pending_disable(
     database, tmp_path, monkeypatch
 ):
@@ -136,6 +202,98 @@ async def test_direct_write_after_route_retirement_supersedes_pending_disable(
             await rig.settings.get_nonsecret()
         ).upstream_host == "replacement.example"
     finally:
+        await rig.manager.close()
+
+
+async def test_disable_derives_candidate_after_entering_stage_writer(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    await rig.enable()
+    staging, resume = asyncio.Event(), asyncio.Event()
+    writer = rig.settings.writer
+    other = ManagedProxySettingsService(database, rig.settings.credentials)
+
+    @asynccontextmanager
+    async def wait_before_stage():
+        if not staging.is_set():
+            staging.set()
+            await resume.wait()
+        async with writer() as db:
+            yield db
+
+    monkeypatch.setattr(rig.settings, "writer", wait_before_stage)
+    disable = asyncio.create_task(rig.manager.disable())
+    try:
+        async with asyncio.timeout(5):
+            await staging.wait()
+            latest = await other.update(
+                {
+                    "upstream_host": "replacement.example",
+                    "upstream_port": 4280,
+                    "probe_interval_seconds": 72,
+                }
+            )
+            resume.set()
+            assert (await disable).phase == "disabled"
+        assert await other.get() == latest.model_copy(update={"enabled": False})
+    finally:
+        resume.set()
+        await asyncio.gather(disable, return_exceptions=True)
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("action", ["enable", "disable"])
+async def test_superseded_publication_has_no_success_audit(
+    database, tmp_path, monkeypatch, action
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    if action == "disable":
+        await rig.enable()
+    publishing, resume = asyncio.Event(), asyncio.Event()
+    admission = rig.manager._transitions.admission
+    other = ManagedProxySettingsService(database, rig.settings.credentials)
+    attempts = 0
+
+    @asynccontextmanager
+    async def wait_before_publication(state, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == (2 if action == "enable" else 1):
+            publishing.set()
+            await resume.wait()
+        async with admission(state, **kwargs):
+            yield
+
+    monkeypatch.setattr(rig.manager._transitions, "admission", wait_before_publication)
+    attempt = asyncio.create_task(
+        rig.enable() if action == "enable" else rig.manager.disable()
+    )
+    try:
+        async with asyncio.timeout(5):
+            await publishing.wait()
+            newer = await other.update({"upstream_host": "replacement.example"})
+            resume.set()
+            result = await attempt
+        assert result.phase in {"error", "suspended"}
+        assert rig.manager.network_admission()[1] is not None
+        assert await other.get() == newer
+        outcomes = [
+            (outcome, code)
+            for name, outcome, code in await audits(database)
+            if name == action
+        ]
+        assert outcomes == [
+            (
+                "failure",
+                "proxy_configuration_error" if action == "enable" else "proxy_lost",
+            )
+        ]
+    finally:
+        resume.set()
+        await asyncio.gather(attempt, return_exceptions=True)
         await rig.manager.close()
 
 
@@ -1073,26 +1231,34 @@ async def test_verified_generation_waits_for_success_audit_before_admitting_work
     rig = Rig(database, tmp_path)
     await rig.manager.start()
     entered, resume = asyncio.Event(), asyncio.Event()
-    record = rig.settings.audit.record
+    writer = rig.settings.writer
 
-    async def slow_audit(action, outcome, **fields):
-        if (action, outcome) == ("enable", "success"):
-            entered.set()
-            await resume.wait()
-        await record(action, outcome, **fields)
+    @asynccontextmanager
+    async def slow_audit_commit():
+        async with writer() as db:
+            yield db
+            if not entered.is_set() and await db.scalar(
+                select(ProxyAuditEvent.id).where(
+                    ProxyAuditEvent.action == "enable",
+                    ProxyAuditEvent.outcome == "success",
+                )
+            ):
+                entered.set()
+                await resume.wait()
 
-    monkeypatch.setattr(rig.settings.audit, "record", slow_audit)
+    monkeypatch.setattr(rig.settings, "writer", slow_audit_commit)
     enabling = asyncio.create_task(rig.enable())
     try:
         async with asyncio.timeout(5):
             await entered.wait()
             assert (await rig.manager.status()).phase == "verifying"
+            assert ("enable", "success", None) not in await audits(database)
             with pytest.raises(ProxyError):
                 async with rig.manager.acquire("install"):
                     pytest.fail("unaudited generation was admitted")
     finally:
         resume.set()
-        await enabling
+        assert (await enabling).phase == "ready"
         await rig.manager.close()
 
 
@@ -1347,12 +1513,21 @@ async def test_unreadable_desired_config_fences_credential_and_disable_actions(
     await rig.manager.start()
     await rig.manager.apply(config(), "preserved", True)
 
-    async def unreadable():
+    async def unreadable(*args):
         raise ProxyError("proxy_configuration_error")
 
-    monkeypatch.setattr(rig.settings, "get_nonsecret", unreadable)
     try:
         async with rig.manager.acquire("usage") as lease:
+            if action == "disable":
+                read = rig.settings.config_generation
+
+                async def fail_stage(db):
+                    monkeypatch.setattr(rig.settings, "config_generation", read)
+                    await unreadable()
+
+                monkeypatch.setattr(rig.settings, "config_generation", fail_stage)
+            else:
+                monkeypatch.setattr(rig.settings, "get_nonsecret", unreadable)
             failed = await getattr(rig.manager, action)()
             assert failed.phase == "suspended" and lease.revoked
             assert (
@@ -1910,9 +2085,6 @@ async def test_disabled_intent_recovers_after_audit_identity_failure(
     await rig.manager.start()
     assert rig.manager.network_admission()[1] is None
     guard = rig.settings.audit._write_guard
-    record = rig.settings.audit.record
-    completed = asyncio.Event()
-    audited = []
     keyring_reads = []
     get_password = rig.keyring.get_password
 
@@ -1929,27 +2101,27 @@ async def test_disabled_intent_recovers_after_audit_identity_failure(
         finally:
             connection.info[key] = identity
 
-    async def observe(action, outcome, **fields):
-        await record(action, outcome, **fields)
-        if action in {"auto_restore", "retry"}:
-            audited.append(outcome)
-            completed.set()
-
     try:
         with monkeypatch.context() as fault:
             fault.setattr(rig.settings.audit, "_write_guard", unavailable_identity)
             probe = await rig.manager.test_upstream(config(), "test credential")
         assert probe.error_code == "proxy_secret_unavailable"
         assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
-        monkeypatch.setattr(rig.settings.audit, "record", observe)
         monkeypatch.setattr(rig.keyring, "get_password", observe_keyring)
         if recovery == "timer":
             await asyncio.wait_for(rig.clock.tick(30), 5)
-            await asyncio.wait_for(completed.wait(), 5)
         else:
             await rig.manager.retry()
-        assert audited == ["success"]
-        snapshot = await rig.phase("disabled")
+        async with asyncio.timeout(5):
+            while rig.manager.network_admission()[1] is not None:
+                await asyncio.sleep(0.001)
+        snapshot = await rig.manager.status()
+        assert snapshot.phase == "disabled"
+        assert [
+            event
+            for event in await audits(database)
+            if event[0] == ("auto_restore" if recovery == "timer" else "retry")
+        ] == [("auto_restore" if recovery == "timer" else "retry", "success", None)]
         assert snapshot.error_code is None
         assert rig.manager.network_admission()[1] is None
         assert not rig.platform.processes

@@ -6,13 +6,14 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Protocol
 
 import psutil  # type: ignore[import-untyped]
 
 from antigravity_proxy.agy import commands
+from antigravity_proxy.agy.process_registry import hold_cli_launch
 
 
 class Terminal(Protocol):
@@ -130,27 +131,31 @@ else:
             attributes[3] &= ~(termios.ECHO | termios.ECHONL)
             termios.tcsetattr(slave, termios.TCSANOW, attributes)
             os.set_blocking(master, False)
-            process = subprocess.Popen(
-                argv,
-                cwd=cwd,
-                env=env,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                shell=False,
-                start_new_session=True,
-            )
-            os.close(slave)
-            slave = -1
-            tree = commands.DescendantTracker(psutil.Process(process.pid))
-            watcher = asyncio.create_task(tree.watch())
-            async with commands._reap_posix_on_exit(
-                process,
-                tree,
-                lambda pgid: os.killpg(pgid, signal.SIGKILL),
-                commands._group_has_live_members,
-                watcher,
-            ):
+            async with AsyncExitStack() as cleanup:
+                async with hold_cli_launch():
+                    process = subprocess.Popen(
+                        argv,
+                        cwd=cwd,
+                        env=env,
+                        stdin=slave,
+                        stdout=slave,
+                        stderr=slave,
+                        shell=False,
+                        start_new_session=True,
+                    )
+                    os.close(slave)
+                    slave = -1
+                    tree = commands.DescendantTracker(psutil.Process(process.pid))
+                    watcher = asyncio.create_task(tree.watch())
+                    await cleanup.enter_async_context(
+                        commands._reap_posix_on_exit(
+                            process,
+                            tree,
+                            lambda pgid: os.killpg(pgid, signal.SIGKILL),
+                            commands._group_has_live_members,
+                            watcher,
+                        )
+                    )
                 yield _PosixTerminal(process, master)
         finally:
             if slave != -1:

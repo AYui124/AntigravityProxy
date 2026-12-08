@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -108,30 +109,35 @@ class PromptNotAdmitted(Exception):
 
 @dataclass
 class _PromptFrame:
-    session_id: str
+    admit: Callable[[], bool]
+    authority: AsyncExitStack
     written: bool = False
 
 
 class _AdmittingWriter:
     """The SDK calls write synchronously under its own MessageSender lock."""
 
-    def __init__(self, writer: asyncio.StreamWriter, admit: Callable[[str], bool]):
+    def __init__(self, writer: asyncio.StreamWriter):
         self.writer = writer
-        self.admit = admit
         self.frame: ContextVar[_PromptFrame | None] = ContextVar(
             "prompt_frame", default=None
         )
 
     def write(self, data: bytes) -> None:
         frame = self.frame.get()
-        if frame is not None:
-            if not self.admit(frame.session_id):
-                return
-            frame.written = True
+        if frame is not None and not frame.admit():
+            return
         self.writer.write(data)
+        if frame is not None:
+            frame.written = True
 
     async def drain(self) -> None:
-        if (frame := self.frame.get()) is None or frame.written:
+        frame = self.frame.get()
+        if frame is not None:
+            # The SDK has written or discarded the complete frame synchronously.
+            # Release durable authority before waiting on stream backpressure.
+            await frame.authority.aclose()
+        if frame is None or frame.written:
             await self.writer.drain()
 
 
@@ -145,9 +151,12 @@ class SessionUpdateTransport(NdjsonTransport):
         on_update: Callable[[SessionNotification], None],
         on_invalid_update: Callable[[str], None],
         on_prompt_response: Callable[[str], None],
-        admit_prompt: Callable[[str], bool] = lambda _: True,
+        hold_prompt: Callable[
+            [str], AbstractAsyncContextManager[Callable[[], bool]]
+        ] = lambda _: nullcontext(lambda: True),
     ):
-        self._writer = _AdmittingWriter(writer, admit_prompt)
+        self._writer = _AdmittingWriter(writer)
+        self._hold_prompt = hold_prompt
         # MessageSender consumes the write/drain interface of StreamWriter.
         super().__init__(
             reader, MessageSender(cast(asyncio.StreamWriter, self._writer))
@@ -193,26 +202,37 @@ class SessionUpdateTransport(NdjsonTransport):
                 message["error"] = RequestError.invalid_params().to_error_obj()
         method = message.get("method")
         if method == AGENT_METHODS["session_prompt"]:
-            frame = _PromptFrame(message["params"]["sessionId"])
-            self._prompt_requests[message["id"]] = frame.session_id
-            token = self._writer.frame.set(frame)
-            try:
-                await super().send(message)
-            except asyncio.CancelledError:
-                if frame.written:
-                    raise
-            finally:
-                self._writer.frame.reset(token)
-                if not frame.written:
-                    self._prompt_requests.pop(message["id"], None)
-            if not frame.written:
-                # Raise outside the SDK sender so the connection stays usable.
-                # Its request registry drops this ID without a wire cancel.
-                raise PromptNotAdmitted()
+            await self._send_prompt(message)
             return
         elif method == PROTOCOL_METHODS["cancel_request"]:
             self._prompt_requests.pop(message["params"]["requestId"], None)
         await super().send(message)
+
+    async def _send_prompt(self, message: dict[str, Any]) -> None:
+        session_id = message["params"]["sessionId"]
+        frame = None
+        try:
+            async with AsyncExitStack() as authority:
+                admit = await authority.enter_async_context(
+                    self._hold_prompt(session_id)
+                )
+                frame = _PromptFrame(admit, authority)
+                self._prompt_requests[message["id"]] = session_id
+                token = self._writer.frame.set(frame)
+                try:
+                    await super().send(message)
+                finally:
+                    self._writer.frame.reset(token)
+        except asyncio.CancelledError:
+            if frame is not None and frame.written:
+                raise
+        finally:
+            if frame is None or not frame.written:
+                self._prompt_requests.pop(message["id"], None)
+        if frame is None or not frame.written:
+            # Raise outside the SDK sender so the connection stays usable.
+            # Its request registry drops this ID without a wire cancel.
+            raise PromptNotAdmitted()
 
     async def receive(self) -> dict[str, Any] | None:
         # The SDK logs and drops malformed session notifications before calling

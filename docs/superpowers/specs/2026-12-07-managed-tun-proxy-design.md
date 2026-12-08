@@ -335,6 +335,7 @@ Task 12 的五轮修复证明，仅在任务入队、ACP session 分配或 lease
 - durable authority snapshot 由完整安装绑定、全部非秘密配置字段及其 generation、完整 transition（或明确不存在）、route owner 和内存服务 generation 共同组成；任一部分变化都撤销旧 snapshot。
 - ACP prompt 在等待 SDK sender lock、执行最终 admission 和写出首个 prompt frame 的整个区间内必须持有同一个 SQLite writer authority。检查完成后再释放 writer、随后写帧不符合要求。被 supersede 的 prompt 必须在产生 wire side effect 前以固定代理错误终止。
 - 已取得的 `AgyExecutionLease` 每次创建子进程都必须重新取得其原 snapshot 的 durable authority，并一直持有到子进程启动且 terminate/reap 回调注册完成。仅检查 lease 的内存 revoked 标志不符合要求。
+- 受管 CLI worker 的注册与实际 OS 进程创建分别取得同一 snapshot 的 authority。ACP 服务、登录和一次性 CLI 命令在注册 native 清理后释放 writer。ACP 工作区内由代理工具创建的普通终端进程仍使用独立的终端策略。
 - scheduler 的入队、持久化、ACP 分配检查仍作为早期拒绝，但不能替代 wire-send authority；复用已有 ACP 服务同样经过最终 authority。
 - disable 的 candidate 与 base config/generation 必须在同一个 SQLite writer 中生成并 stage。若 direct settings writer 已提交更新，disable 必须基于新值构造 candidate；若更新发生在预期 generation 之后，旧操作失败并保留新值，不能把旧字段写回。
 - enable/disable/restore 的 success audit、最终 durable authority 校验和内存 admission 发布必须属于同一个 writer checkpoint。同一 superseded 操作不得先记录 success、随后返回 failure；失败审计仍保留固定错误码与既有 fail-closed 语义。

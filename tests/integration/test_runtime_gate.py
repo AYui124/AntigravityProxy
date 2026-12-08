@@ -134,10 +134,14 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
             else:
                 events_two = events
         arrived, release, draining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        enter_sender, waiting_for_sender = asyncio.Event(), asyncio.Event()
+        usage_observed, publish_usage = asyncio.Event(), asyncio.Event()
         acp = scheduler._manager.process
         transport = acp._service.transport
         sender = transport._sender
         drain = sender._writer.drain
+        send = sender.send
+        observe_usage = monitor._usage
 
         async def backpressure():
             if block is asyncio.current_task():
@@ -145,8 +149,20 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
                 await release.wait()
             await drain()
 
+        async def waiting(message):
+            if message.get("method") == "session/prompt":
+                waiting_for_sender.set()
+            await send(message)
+
+        async def delay_usage(state):
+            await observe_usage(state)
+            usage_observed.set()
+            await publish_usage.wait()
+
         block = None
         monkeypatch.setattr(sender._writer, "drain", backpressure)
+        monkeypatch.setattr(sender, "send", waiting)
+        monkeypatch.setattr(monitor, "_usage", delay_usage)
         original = SessionUpdateTransport.send
 
         async def pause(self, message):
@@ -158,18 +174,29 @@ async def test_fake_acp_quota_at_wire_boundary_and_only_new_work_resumes(
                 await draining.wait()
                 assert sender._lock.locked()
                 arrived.set()
+                await enter_sender.wait()
             return await original(self, message)
 
         monkeypatch.setattr(SessionUpdateTransport, "send", pause)
         third = await scheduler.submit(spec("three", "unsent"))
-        await arrived.wait()
-        queued = await scheduler.submit(spec("four", "queued"))
-        assert scheduler.snapshot().queued == (queued.id,)
-        replies[USAGE] = (FIXTURES / "agy/exhausted.json").read_text()
-        refresh = asyncio.create_task(monitor.probe())
-        while scheduler.snapshot().suspended_reason is None:
-            await asyncio.sleep(0.001)
-        release.set()
+        try:
+            await arrived.wait()
+            queued = await scheduler.submit(spec("four", "queued"))
+            assert scheduler.snapshot().queued == (queued.id,)
+            replies[USAGE] = (FIXTURES / "agy/exhausted.json").read_text()
+            refresh = asyncio.create_task(monitor.probe())
+            # Complete the usage read before the prompt holds the writer, then
+            # publish the resulting hold while the prompt waits for the sender.
+            await usage_observed.wait()
+            enter_sender.set()
+            await waiting_for_sender.wait()
+            publish_usage.set()
+            while scheduler.snapshot().suspended_reason is None:
+                await asyncio.sleep(0.001)
+        finally:
+            enter_sender.set()
+            publish_usage.set()
+            release.set()
         await refresh
         await block
         assert (

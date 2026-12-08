@@ -2,7 +2,12 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    suppress,
+)
 
 from acp import RequestError
 from acp.client import ClientSideConnection
@@ -38,12 +43,15 @@ from antigravity_proxy.acp.events import (
     final_usage,
 )
 from antigravity_proxy.agy.commands import wait_for_cleanup
+from antigravity_proxy.managed_proxy.types import ProxyError
 from antigravity_proxy.services.workspaces import ResolvedWorkspace
 
 CANCEL_TIMEOUT = 1.0
 TERMINAL_KINDS = {"waiting", "error", "cancelled", "completed"}
 TOOL_RESULTS = {"completed", "failed"}
-type PromptAdmission = Callable[[], TerminalEvent | None]
+type PromptAdmission = Callable[
+    [], AbstractAsyncContextManager[Callable[[], TerminalEvent | None]]
+]
 type ContentBlock = (
     TextContentBlock
     | ImageContentBlock
@@ -305,17 +313,33 @@ class AcpSession:
         except PromptNotAdmitted:
             return None
 
-    def admit_prompt(self) -> bool:
+    @asynccontextmanager
+    async def hold_prompt(self) -> AsyncIterator[Callable[[], bool]]:
         turn = self._turn
+        if turn is None:
+            raise PromptNotAdmitted()
+        async with AsyncExitStack() as authority:
+            decide = None
+            if turn.before_send is not None:
+                try:
+                    decide = await authority.enter_async_context(turn.before_send())
+                except ProxyError as exc:
+                    turn.finish(TaskError(exc.code))
+                    raise PromptNotAdmitted() from None
+            yield lambda: self._admit_prompt(turn, decide)
+
+    def _admit_prompt(
+        self, turn: _Turn, decide: Callable[[], TerminalEvent | None] | None
+    ) -> bool:
         if (
-            turn is None
+            self._turn is not turn
             or turn.terminal
             or turn.cancel_requested
             or turn.dispatched
             or not self.usable
         ):
             return False
-        if turn.before_send is not None and (denial := turn.before_send()) is not None:
+        if decide is not None and (denial := decide()) is not None:
             turn.finish(denial)
             return False
         turn.dispatched = True

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from ipaddress import ip_address
 from uuid import uuid4
@@ -6,12 +7,16 @@ from uuid import uuid4
 import pytest
 from api.test_admin_managed_proxy import proxy_app
 from managed_proxy.fakes import Keyring, Network, Platform, config
+from sqlalchemy import select
+from test_runtime_gate import runtime_app  # noqa: F401
 
+from antigravity_proxy.acp.events import TaskError
 from antigravity_proxy.acp.session import AcpRuntimeError
+from antigravity_proxy.agy.commands import run_process
 from antigravity_proxy.agy.process_registry import AgyLaunchImage
 from antigravity_proxy.agy.types import AgyInstallation
 from antigravity_proxy.api.errors import DomainError
-from antigravity_proxy.db.models import ApiKey, Workspace
+from antigravity_proxy.db.models import ApiKey, Request, Workspace
 from antigravity_proxy.main import create_app
 from antigravity_proxy.managed_proxy import credentials
 from antigravity_proxy.managed_proxy.windows_firewall import (
@@ -46,6 +51,118 @@ async def test_scheduler_rejects_work_after_out_of_band_config_commit(tmp_path):
         with pytest.raises(SchedulerError, match="^proxy_configuration_error$"):
             await scheduler.submit(spec)
         assert not scheduler.snapshot().queued and not scheduler.snapshot().running
+
+
+@pytest.mark.asyncio
+async def test_managed_cli_worker_cannot_spawn_after_durable_supersession(
+    tmp_path,
+):
+    platform = Platform()
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), [])
+    async with app.router.lifespan_context(app), asyncio.timeout(8):
+        manager = app.state.managed_proxy
+        provider = app.state.agy_manager.locator.provider
+        staged, resume = asyncio.Event(), asyncio.Event()
+        output_file = tmp_path / "child-launch.txt"
+
+        async def operation(lease):
+            staged.set()
+            await resume.wait()
+            return await run_process(
+                (
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "from pathlib import Path; import sys; "
+                    "Path(sys.argv[1]).write_text('launched')",
+                    str(output_file),
+                ),
+                cwd=tmp_path,
+                env=app.state.agy_manager.locator.environment(),
+                timeout=5,
+            )
+
+        worker = asyncio.create_task(provider.run("models", operation))
+        await staged.wait()
+        try:
+            await manager.settings.update({"upstream_host": "replacement.example"})
+        finally:
+            resume.set()
+        with pytest.raises(DomainError, match="^proxy_lost$"):
+            await worker
+        assert not output_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_reused_acp_service_discards_superseded_prompt_after_allocation(
+    runtime_app,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    app, _, _ = runtime_app
+    async with app.router.lifespan_context(app), asyncio.timeout(12):
+        scheduler, tunnel = app.state.scheduler, app.state.managed_proxy
+        workspace = ResolvedWorkspace("work", "work", tmp_path, tmp_path)
+        async with app.state.session_factory.begin() as db:
+            db.add(ApiKey(id="key", name="key", prefix="key", key_hash="key"))
+            db.add(Workspace(id="work", name="work", path=str(tmp_path)))
+
+        def spec(name, content):
+            return TaskSpec(name, "key", workspace, "responses", content, "gemini")
+
+        occupied = [await scheduler.submit(spec(i, "hold")) for i in ("one", "two")]
+        streams = [handle.events() for handle in occupied]
+        for stream in streams:
+            assert (await anext(stream)).kind == "started"
+            assert (await anext(stream)).text == "ready"
+
+        transport = scheduler._manager.process._service.transport
+        sender_lock = transport._sender._lock
+        reached, resume = asyncio.Event(), asyncio.Event()
+        send = transport.send
+
+        async def pause_after_allocation(message):
+            if message.get("method") == "session/prompt":
+                reached.set()
+                await resume.wait()
+            await send(message)
+
+        monkeypatch.setattr(transport, "send", pause_after_allocation)
+        obsolete = await scheduler.submit(spec("obsolete", "never-send"))
+        await reached.wait()
+        queued = await scheduler.submit(spec("queued", "never-send-queued"))
+        assert scheduler.snapshot().queued == (queued.id,)
+        async with sender_lock:
+            await tunnel.settings.update({"upstream_host": "replacement.example"})
+            resume.set()
+        assert await obsolete.wait() == TaskError("proxy_lost")
+        assert await queued.wait() == TaskError("proxy_lost")
+        assert [await handle.wait() for handle in occupied] == [
+            TaskError("proxy_lost"),
+            TaskError("proxy_lost"),
+        ]
+        for stream in streams:
+            terminal = [event async for event in stream]
+            assert terminal == [TaskError("proxy_lost")]
+        for handle in (obsolete, queued):
+            events = [event async for event in handle.events()]
+            assert events[-1] == TaskError("proxy_lost")
+            assert sum(isinstance(event, TaskError) for event in events) == 1
+        async with app.state.session_factory() as db:
+            rows = (await db.scalars(select(Request))).all()
+        assert len(rows) == 4
+        assert all(row.completed_at is not None for row in rows)
+        frames = [
+            json.loads(line)
+            for line in (app.state.paths.cli_home / "requests.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        assert [
+            frame["params"]["prompt"][0]["text"]
+            for frame in frames
+            if frame["method"] == "session/prompt"
+        ] == ["hold", "hold"]
 
 
 @pytest.mark.asyncio

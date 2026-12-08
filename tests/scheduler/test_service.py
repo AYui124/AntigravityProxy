@@ -74,9 +74,12 @@ class Agent:
 
         class Session:
             async def prompt(self, content, *, before_send=None):
-                if before_send is not None and (denial := before_send()) is not None:
-                    yield denial
-                    return
+                if before_send is not None:
+                    async with before_send() as decide:
+                        denial = decide()
+                    if denial is not None:
+                        yield denial
+                        return
                 self.events = agent.turns[content]
                 agent.prompted.put_nowait((content, cwd.id, model, effort))
                 yield TaskStarted("session-" + content)
@@ -497,12 +500,13 @@ async def test_suspension_at_acp_send_boundary(
 
     class Client:
         async def prompt(self, **params):
-            if not session.admit_prompt():
-                from antigravity_proxy.acp.client import PromptNotAdmitted
+            async with session.hold_prompt() as admit:
+                if not admit():
+                    from antigravity_proxy.acp.client import PromptNotAdmitted
 
-                raise PromptNotAdmitted()
-            observed.append(("prompt", scheduler.snapshot().suspended_reason))
-            sent.set()
+                    raise PromptNotAdmitted()
+                observed.append(("prompt", scheduler.snapshot().suspended_reason))
+                sent.set()
             await complete.wait()
             return PromptResponse(stopReason="end_turn")
 

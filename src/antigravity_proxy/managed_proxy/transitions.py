@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from json import dumps
 from typing import Literal, Self
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.db.models import SystemSetting
+from antigravity_proxy.managed_proxy.audit import add_event
 from antigravity_proxy.managed_proxy.credentials import CredentialBinding
 from antigravity_proxy.managed_proxy.settings import (
     TRANSITION_KEY,
@@ -21,6 +22,7 @@ from antigravity_proxy.managed_proxy.settings import (
 from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
     ManagedProxyConfig,
+    ProxyAuditAction,
     ProxyError,
     SupersededTransition,
 )
@@ -158,12 +160,22 @@ class ConfigTransitions:
             pass
 
     @asynccontextmanager
-    async def admission(self, state: RouteState) -> AsyncIterator[None]:
+    async def admission(
+        self, state: RouteState, *, action: ProxyAuditAction | None = None
+    ) -> AsyncIterator[None]:
         async with self.settings.writer() as db:
             await self._require_state(db, state)
             if state.config.enabled:
                 await self.settings.require_launch_credentials(db)
+            if action is not None:
+                add_event(db, action, "success")
+                await db.flush()
             yield
+
+    def publication(
+        self, state: RouteState, action: ProxyAuditAction | None
+    ) -> AbstractAsyncContextManager[None]:
+        return self.admission(state, action=action)
 
     @staticmethod
     async def _route_owner(
@@ -274,10 +286,28 @@ class ConfigTransitions:
         abandon: bool = False,
         replaces: Transition | None = None,
     ) -> Transition:
-        values = candidate.model_dump(include=set(CONFIG_FIELDS))
+        return await self._stage(
+            candidate, action, restore_required, abandon=abandon, replaces=replaces
+        )
+
+    async def stage_disable(self, *, restore_required: bool = False) -> Transition:
+        return await self._stage(None, "unchanged", restore_required, abandon=True)
+
+    async def _stage(
+        self,
+        candidate: ManagedProxyConfig | None,
+        action: PasswordIntent,
+        restore_required: bool,
+        *,
+        abandon: bool,
+        replaces: Transition | None = None,
+    ) -> Transition:
         await self.settings.ensure_credential_binding()
         async with self.settings.writer() as db:
             binding = await self.settings.credential_binding(db)
+            base, generation = await self.settings.config_generation(db)
+            if candidate is None:
+                candidate = base.model_copy(update={"enabled": False})
             if action == "clear":
                 await self.settings.require_repaired(db)
             if replaces is not None:
@@ -305,10 +335,9 @@ class ConfigTransitions:
                         raise ProxyError("proxy_secret_unavailable")
                     restore_required |= previous.restore_required
             restore_required |= await self._route_owner(db, binding) is not None
-            base, generation = await self.settings.config_generation(db)
             intent = Transition(
                 operation_id=uuid4().hex,
-                candidate=values,
+                candidate=candidate.model_dump(include=set(CONFIG_FIELDS)),
                 password_action=action,
                 credential_binding=binding,
                 base_config=base.model_dump(),
@@ -343,7 +372,10 @@ class ConfigTransitions:
     def _require_base(
         intent: Transition, config: ManagedProxyConfig, generation: str | None
     ) -> None:
-        if intent.base_config is not None:
+        if (
+            intent.base_config is not None
+            and "base_generation" in intent.model_fields_set
+        ):
             if (
                 generation == intent.base_generation
                 and config.model_dump() == intent.base_config

@@ -1,9 +1,10 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, Protocol, get_args
@@ -102,6 +103,9 @@ class AgyExecutionLease:
     _invalidate: Callable[[int, ProxyErrorCode], None] | None = field(
         default=None, repr=False
     )
+    _authority: Callable[[], AbstractAsyncContextManager[None]] = field(
+        default=nullcontext, repr=False
+    )
     _code: ProxyErrorCode | None = field(default=None, init=False, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _children: dict[object, Callable[[], Awaitable[None]]] = field(
@@ -150,6 +154,13 @@ class AgyExecutionLease:
             self._invalidate = None
 
     @asynccontextmanager
+    async def hold_authority(self) -> AsyncIterator[None]:
+        self.check()
+        async with self._authority():
+            self.check()
+            yield
+
+    @asynccontextmanager
     async def child[T](
         self,
         launch: Callable[[], Awaitable[T]],
@@ -159,13 +170,10 @@ class AgyExecutionLease:
         key = object()
 
         async def spawn() -> T:
-            async with self._lock:
-                if self._code:
-                    raise ProxyError(self._code)
+            async with self._lock, self.hold_authority():
                 child = await launch()
                 self._children[key] = lambda: terminate(child)
-                if self._code:
-                    raise ProxyError(self._code)
+                self.check()
                 return child
 
         try:
@@ -211,6 +219,7 @@ class ManagedTunnelManager:
         self._snapshot = ManagedProxySnapshot("starting")
         self._generation = 0
         self._admitted: RouteState | None = None
+        self._before_publication: ManagedProxySnapshot | None = None
         self._config = ManagedProxyConfig()
         self._intended_enabled: bool | None = None
         self._password: str | None = None
@@ -238,11 +247,17 @@ class ManagedTunnelManager:
         return unregister
 
     async def status(self) -> ManagedProxySnapshot:
-        if self._snapshot.interface_id is not None and (
-            self._snapshot.phase != "ready" or self._exit is None or self._exit.done()
+        snapshot = self._snapshot
+        if self._before_publication is not None and snapshot.phase in {
+            "ready",
+            "disabled",
+        }:
+            snapshot = self._before_publication
+        if snapshot.interface_id is not None and (
+            snapshot.phase != "ready" or self._exit is None or self._exit.done()
         ):
-            return replace(self._snapshot, interface_id=None)
-        return self._snapshot
+            return replace(snapshot, interface_id=None)
+        return snapshot
 
     def _interface_id(self) -> str | None:
         # Linux ifindex or Windows NET_LUID from the verified process. Keep the
@@ -262,10 +277,11 @@ class ManagedTunnelManager:
             return await self.settings.get_nonsecret()
 
     def network_admission(self) -> tuple[int, ProxyErrorCode | None]:
-        """One synchronous decision for leases, scheduler admission and wire writes."""
+        """Reject work early using the current in-memory generation."""
         if (
             not self._started
             or self._closed
+            or self._before_publication is not None
             or self._snapshot.phase not in {"ready", "disabled"}
             or (self._exit is not None and self._exit.done())
         ):
@@ -279,11 +295,14 @@ class ManagedTunnelManager:
         lease: AgyExecutionLease | None = None
         try:
             async with self._durable_admission() as generation:
+                state = self._admitted
+                assert state is not None
                 lease = AgyExecutionLease(
                     generation,
                     self._environment.copy(),
                     self._environment.get("HTTP_PROXY"),
                     self.fence_generation,
+                    partial(self._hold_admission, generation, state),
                 )
                 self._leases.add(lease)
             lease.check()
@@ -304,12 +323,33 @@ class ManagedTunnelManager:
         async with self._durable_admission() as generation:
             return generation
 
+    def hold_admission(
+        self, expected_generation: int
+    ) -> AbstractAsyncContextManager[None]:
+        return self._hold_admission(expected_generation, self._admitted)
+
     @asynccontextmanager
-    async def _durable_admission(self) -> AsyncIterator[int]:
+    async def _hold_admission(
+        self, generation: int, state: RouteState | None
+    ) -> AsyncIterator[None]:
+        async with self._durable_admission(generation, state):
+            yield
+
+    @asynccontextmanager
+    async def _durable_admission(
+        self,
+        expected_generation: int | None = None,
+        expected_state: RouteState | None = None,
+    ) -> AsyncIterator[int]:
         state = self._admitted
         generation, denial = self.network_admission()
+        if expected_generation is not None and (
+            generation != expected_generation or state is not expected_state
+        ):
+            raise ProxyError("proxy_lost")
         if denial is not None or state is None:
             raise ProxyError(denial or "proxy_lost")
+        caller_error = None
         try:
             async with self._transitions.admission(state):
                 if self._admitted is not state or self.network_admission() != (
@@ -317,9 +357,19 @@ class ManagedTunnelManager:
                     None,
                 ):
                     raise ProxyError("proxy_lost")
-                yield generation
+                try:
+                    yield generation
+                except BaseException as exc:
+                    caller_error = exc
+                    raise
         except Exception as exc:
+            if exc is caller_error:
+                raise
             code = exc.code if isinstance(exc, ProxyError) else "proxy_lost"
+            if expected_generation is not None and isinstance(
+                exc, SupersededTransition
+            ):
+                code = "proxy_lost"
             if self._admitted is state:
                 self.fence_generation(generation, code, expected_routes=state)
             raise ProxyError(code) from None
@@ -615,10 +665,8 @@ class ManagedTunnelManager:
             async with self._transitions.admission(state):
                 pass
             await self._pending_disabled_check()
-        if action is not None:
-            await self._record(action, None)
         try:
-            async with self._transitions.admission(state):
+            async with self._publication(state, action):
                 self._snapshot = replace(
                     self._snapshot,
                     phase="disabled",
@@ -629,6 +677,21 @@ class ManagedTunnelManager:
                 self._pending_disabled_check = None
         except SupersededTransition:
             raise ProxyError("proxy_lost") from None
+
+    @asynccontextmanager
+    async def _publication(
+        self, state: RouteState, action: ProxyAuditAction | None
+    ) -> AsyncIterator[None]:
+        # Keep public readiness closed until the writer commits the success event.
+        self._before_publication = self._snapshot
+        try:
+            async with self._transitions.publication(state, action):
+                yield
+        except BaseException:
+            self._admitted = None
+            raise
+        finally:
+            self._before_publication = None
 
     async def _activate(
         self, action: ProxyAuditAction, *, restored_transition: Transition | None = None
@@ -707,8 +770,7 @@ class ManagedTunnelManager:
             if self._exit.done():
                 raise ProxyError("proxy_lost")
             await self._transitions.verify_launch(state)
-            await self._record(action, None)
-            async with self._transitions.admission(state):
+            async with self._publication(state, action):
                 if self._exit.done():
                     raise ProxyError("proxy_lost")
                 self._environment = environment
@@ -872,18 +934,20 @@ class ManagedTunnelManager:
 
     async def _change(
         self,
-        candidate: ManagedProxyConfig,
+        candidate: ManagedProxyConfig | None,
         mutation: PasswordIntent,
         password: str | None,
         *,
-        abandon: bool = False,
         replaces: Transition | None = None,
     ) -> ManagedProxySnapshot:
-        action: ProxyAuditAction = "enable" if candidate.enabled else "disable"
+        enabled = candidate is not None and candidate.enabled
+        action: ProxyAuditAction = "enable" if enabled else "disable"
         try:
-            await self.settings.ensure_credential_binding()
+            if candidate is not None:
+                await self.settings.ensure_credential_binding()
             if (
-                mutation == "unchanged"
+                candidate is not None
+                and mutation == "unchanged"
                 and self._snapshot.phase in {"disabled", "ready"}
                 and candidate.model_dump(include=set(CONFIG_FIELDS))
                 == self._config.model_dump(include=set(CONFIG_FIELDS))
@@ -897,12 +961,12 @@ class ManagedTunnelManager:
                 ):
                     raise ProxyError("proxy_secret_unavailable")
                 return self._snapshot
-            intent = await self._transitions.stage(
-                candidate,
-                mutation,
-                restore_required=False,
-                abandon=abandon,
-                replaces=replaces,
+            intent = (
+                await self._transitions.stage_disable()
+                if candidate is None
+                else await self._transitions.stage(
+                    candidate, mutation, restore_required=False, replaces=replaces
+                )
             )
             self._cancel_timer()
             self._fence("stopping", None)
@@ -911,7 +975,7 @@ class ManagedTunnelManager:
                 self._arm_timer()
                 return self._snapshot
             intent = await self._transitions.write_credential(intent, password)
-            if not candidate.enabled:
+            if not enabled:
                 state = await self._transitions.commit(intent)
                 self._config = state.config
                 self._intended_enabled = False
@@ -960,18 +1024,15 @@ class ManagedTunnelManager:
     async def _disable(self) -> ManagedProxySnapshot:
         async with self._lock:
             self._require_started()
-            try:
-                if (
-                    self._snapshot.phase == "disabled"
-                    and await self._transitions.pending() is None
-                ):
-                    return self._snapshot
-                candidate = (await self.settings.get_nonsecret()).model_copy(
-                    update={"enabled": False}
-                )
-            except Exception as exc:
-                return await self._change_failed("disable", exc)
-            return await self._change(candidate, "unchanged", None, abandon=True)
+            if self._snapshot.phase == "disabled" and self._admitted is not None:
+                try:
+                    async with self._transitions.admission(self._admitted):
+                        return self._snapshot
+                except (SupersededTransition, StaleTransition):
+                    pass
+                except Exception as exc:
+                    return await self._change_failed("disable", exc)
+            return await self._change(None, "unchanged", None)
 
     async def rotate_generation(self, expected: int) -> int:
         """Replace an immutable program guard only if its source is still current."""

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
 import psutil
@@ -255,6 +256,90 @@ async def test_cancel_before_dispatch_sends_no_prompt(runtime):
 
 
 @pytest.mark.asyncio
+async def test_cancelling_a_sender_wait_releases_admission_without_a_frame(
+    runtime, monkeypatch
+):
+    manager = runtime.manager()
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    sender = manager._service.transport._sender
+    waiting = asyncio.Event()
+    held = False
+    held_at_sender = []
+    send = sender.send
+
+    @asynccontextmanager
+    async def hold_admission():
+        nonlocal held
+        held = True
+        try:
+            yield lambda: None
+        finally:
+            held = False
+
+    async def observe(message):
+        held_at_sender.append(held)
+        waiting.set()
+        await send(message)
+
+    monkeypatch.setattr(sender, "send", observe)
+    async with asyncio.timeout(5), sender._lock:
+        stream = session.prompt("never send", before_send=hold_admission)
+        assert (await anext(stream)).kind == "started"
+        await waiting.wait()
+        await session.cancel()
+        assert [event.kind async for event in stream] == ["cancelled"]
+    assert held_at_sender == [True]
+    assert not held
+    assert [entry["method"] for entry in requests(runtime.home)] == [
+        "spawn",
+        "initialize",
+        "session/new",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reused_session_holds_admission_through_write_and_releases_before_drain(
+    runtime, monkeypatch
+):
+    manager = runtime.manager()
+    await manager.start()
+    session = await manager.create_session(runtime.workspace)
+    assert (await collect(session, "warmup"))[-1].kind == "completed"
+    writer = manager._service.transport._writer.writer
+    original_write, original_drain = writer.write, writer.drain
+    checkpoints = []
+    held = False
+
+    @asynccontextmanager
+    async def hold_admission():
+        nonlocal held
+        held = True
+        try:
+            yield lambda: None
+        finally:
+            held = False
+
+    def write(data):
+        if json.loads(data).get("method") == "session/prompt":
+            checkpoints.append(("write", held))
+        original_write(data)
+
+    async def drain():
+        checkpoints.append(("drain", held))
+        await original_drain()
+
+    monkeypatch.setattr(writer, "write", write)
+    monkeypatch.setattr(writer, "drain", drain)
+    async with asyncio.timeout(5):
+        events = [
+            event async for event in session.prompt("again", before_send=hold_admission)
+        ]
+    assert events[-1].kind == "completed"
+    assert checkpoints == [("write", True), ("drain", False)]
+
+
+@pytest.mark.asyncio
 async def test_admission_change_after_session_start_reaches_wire_send_boundary(runtime):
     from antigravity_proxy.acp.events import TaskError
 
@@ -262,7 +347,12 @@ async def test_admission_change_after_session_start_reaches_wire_send_boundary(r
     await manager.start()
     session = await manager.create_session(runtime.workspace)
     denial = None
-    stream = session.prompt("never send", before_send=lambda: denial)
+
+    @asynccontextmanager
+    async def hold_admission():
+        yield lambda: denial
+
+    stream = session.prompt("never send", before_send=hold_admission)
     async with asyncio.timeout(5):
         assert (await anext(stream)).kind == "started"
         denial = TaskError("insufficient_quota")
