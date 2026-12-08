@@ -9,7 +9,7 @@ param(
     [Parameter(Mandatory)][string]$ProxyExe,
     [Parameter(Mandatory)][string]$DataDirectory,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
-    [string]$AdminOrigin
+    [string]$ProxyPort = '8000'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,22 +17,115 @@ $ProgressPreference = 'SilentlyContinue'
 if (-not $RunDestructiveGate) { throw 'This disposable VM gate requires -RunDestructiveGate.' }
 if ($env:OS -ne 'Windows_NT') { throw 'This gate requires Windows.' }
 
-function Get-OrdinaryExecutable([string]$Path, [string]$Name) {
+function Get-LocalPath([string]$Path) {
     if ($Path -notmatch '^[a-zA-Z]:\\' -or $Path -ne [IO.Path]::GetFullPath($Path)) {
-        throw 'A canonical local executable path is required.'
+        throw 'A canonical local path is required.'
     }
-    $file = Get-Item -LiteralPath $Path
+    for ($part = $Path; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        $entry = Get-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Reparse points are not permitted in a trial path.'
+        }
+    }
+    return $Path
+}
+
+function Get-OrdinaryExecutable([string]$Path, [string]$Name) {
+    $file = Get-Item -LiteralPath (Get-LocalPath $Path)
     if ($file -isnot [IO.FileInfo] -or $file.Name -ne $Name -or $file.FullName -ne $Path) {
         throw 'Unexpected executable identity.'
     }
-    $entry = $file
-    while ($null -ne $entry) {
-        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'Reparse points are not permitted in an executable path.'
-        }
-        $entry = if ($entry -is [IO.FileInfo]) { $entry.Directory } else { $entry.Parent }
-    }
     return $file
+}
+
+function Get-TrialListener([int]$Port) {
+    Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $Port
+}
+
+function Get-VerifiedProxyProcess([int]$Port, [string]$Executable, [string]$DataPath) {
+    $listeners = @(Get-TrialListener $Port)
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') {
+        throw 'Expected one verified release listener on direct IPv4 loopback.'
+    }
+    $ownerId = [int]$listeners[0].OwningProcess
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerId"
+    $exeArg = [regex]::Escape($Executable)
+    $dataArg = [regex]::Escape($DataPath)
+    $expected = "^(?:`"$exeArg`"|$exeArg)[ \t]+serve[ \t]+--data-dir[ \t]+(?:`"$dataArg`"|$dataArg)[ \t]+--port[ \t]+$Port$"
+    if ($ownerId -le 0 -or $process.ProcessId -ne $ownerId -or -not $process.CreationDate -or
+        $process.ExecutablePath -ne $Executable -or $process.CommandLine -notmatch $expected) {
+        throw 'Expected the verified release listener with the declared serve data directory.'
+    }
+    return [ordered]@{
+        pid = $ownerId
+        started = ([datetime]$process.CreationDate).ToUniversalTime().ToString('o')
+    }
+}
+
+function Assert-ProcessTransition([string]$Name, $Previous, $Current) {
+    if (-not $Previous) { return }
+    $same = $Previous.pid -eq $Current.pid -and $Previous.started -ceq $Current.started
+    if ($Name -in @('Ready', 'ProxyRestart', 'WindowsRestart')) {
+        if ($same) { throw 'Proxy restart was not observed.' }
+    } elseif (-not $same) {
+        throw 'The verified Proxy process changed outside a restart checkpoint.'
+    }
+}
+
+function ConvertTo-UpstreamHost([string]$Name) {
+    $address = $null
+    if ([Net.IPAddress]::TryParse($Name, [ref]$address)) { return $address.ToString() }
+    return $Name.TrimEnd('.').ToLowerInvariant()
+}
+
+function Assert-TrialBinding($Saved, $Binding) {
+    foreach ($key in $Binding.Keys) {
+        if ($Saved.$key -ne $Binding[$key]) { throw 'Trial binding changed.' }
+    }
+}
+
+function Read-CheckpointState([string]$Name, [string]$EvidencePath, [string]$StatePath) {
+    $record = Get-Content -LiteralPath (Join-Path $EvidencePath "$Name.json") -Raw | ConvertFrom-Json
+    if ($record.checkpoint -cne $Name -or $record.result -cne 'PASS' -or
+        $record.trial_id -cnotmatch '^[a-f0-9]{32}$' -or $record.checkpoint_id -cnotmatch '^[a-f0-9]{32}$') {
+        throw 'The prior checkpoint does not belong to the trial.'
+    }
+    $sealed = [IO.File]::ReadAllBytes((Get-LocalPath (Join-Path $StatePath "$($record.checkpoint_id).dpapi")))
+    $bytes = [Security.Cryptography.ProtectedData]::Unprotect(
+        $sealed, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $state = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+    if ($state.checkpoint -cne $Name -or $state.trial_id -cne $record.trial_id -or
+        $state.checkpoint_id -cne $record.checkpoint_id) {
+        throw 'The saved checkpoint does not match its evidence.'
+    }
+    return $state
+}
+
+function Write-CheckpointFile([string]$Path, [byte[]]$Bytes) {
+    $pending = Join-Path (Split-Path -Path $Path -Parent) ('.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllBytes($pending, $Bytes)
+        [IO.File]::Move($pending, $Path)
+    } finally { [IO.File]::Delete($pending) }
+}
+
+function Assert-GoogleProbe($View) {
+    if ($View.config.probe_url -cne 'https://www.google.com/generate_204') {
+        throw 'Expected the release Google probe URL.'
+    }
+    foreach ($check in @('helper', 'route', 'dns', 'https')) {
+        if ($View.snapshot.checks.$check -ne $true) { throw 'A managed network probe did not pass.' }
+    }
+}
+
+function Assert-BaselineNetwork($Network, $Baseline, [switch]$RequireUnchangedDrivers) {
+    if ($Network.tunnel_indexes.Count -or $Network.route_fingerprint -cne $Baseline.route_fingerprint) {
+        throw 'Physical routes or metrics changed or the managed adapter remains.'
+    }
+    if ($RequireUnchangedDrivers -and
+        $Network.wintun_inventory_fingerprint -cne $Baseline.wintun_inventory_fingerprint) {
+        throw 'Wintun inventory changed.'
+    }
 }
 
 function Confirm-Observation([string]$Observation) {
@@ -49,22 +142,42 @@ function Read-PacketCount([string]$Prompt) {
     return $count
 }
 
+function Get-ObservationFingerprint([string[]]$Lines) {
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($Lines | Sort-Object) -join "`n")
+        return [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+}
+
 function Get-NetworkObservation {
     $routes = @(Get-NetRoute -PolicyStore ActiveStore)
     $adapters = @(Get-NetAdapter -IncludeHidden)
-    $lines = @($routes | ForEach-Object {
-        '{0}|{1}|{2}|{3}' -f $_.InterfaceIndex, $_.DestinationPrefix, $_.NextHop, $_.RouteMetric
+    $physical = @{}
+    foreach ($adapter in $adapters | Where-Object { $_.Status -eq 'Up' -and $_.Name -ne 'AntigravityProxy' }) {
+        $physical[[int]$adapter.ifIndex] = ([guid]$adapter.InterfaceGuid).ToString('D')
+    }
+    $lines = @(foreach ($route in $routes) {
+        $guid = $physical[[int]$route.InterfaceIndex]
+        if ($guid) {
+            $destination, $prefix = $route.DestinationPrefix.Split('/')
+            'r|{0}|{1}/{2}|{3}|{4}' -f $guid, ([ipaddress]$destination), $prefix,
+                ([ipaddress]$route.NextHop.Split('%')[0]), $route.RouteMetric
+        }
     })
-    $lines += @(Get-NetIPInterface -PolicyStore ActiveStore | ForEach-Object {
-        '{0}|{1}|{2}' -f $_.InterfaceIndex, $_.AddressFamily, $_.InterfaceMetric
+    $lines += @(foreach ($interface in Get-NetIPInterface -PolicyStore ActiveStore) {
+        $guid = $physical[[int]$interface.InterfaceIndex]
+        if ($guid) {
+            'm|{0}|{1}|{2}|{3}' -f $guid, $interface.AddressFamily, $interface.AutomaticMetric, $interface.InterfaceMetric
+        }
     })
-    $hasher = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes(($lines | Sort-Object) -join "`n")
-        $fingerprint = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
-    } finally { $hasher.Dispose() }
+    $drivers = @(Get-CimInstance Win32_SystemDriver -Filter "Name LIKE '%wintun%' OR DisplayName LIKE '%wintun%' OR PathName LIKE '%wintun%'" |
+        ForEach-Object { 's|{0}|{1}|{2}|{3}|{4}' -f $_.Name, $_.PathName, $_.State, $_.Started, $_.StartMode })
+    $drivers += @(Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceName LIKE '%wintun%' OR DriverProviderName LIKE '%wintun%'" |
+        ForEach-Object { 'p|{0}|{1}|{2}|{3}' -f $_.DeviceID, $_.InfName, $_.DriverVersion, $_.DriverProviderName })
     return [ordered]@{
-        route_fingerprint = $fingerprint
+        route_fingerprint = Get-ObservationFingerprint $lines
+        wintun_inventory_fingerprint = Get-ObservationFingerprint $drivers
         default_route_indexes = @($routes | Where-Object {
             $_.DestinationPrefix -in @('0.0.0.0/0', '::/0')
         } | ForEach-Object { [int]$_.InterfaceIndex } | Sort-Object -Unique)
@@ -95,8 +208,10 @@ try {
     # Parameter binding diagnostics can quote rejected values. Validate within
     # the fixed-error boundary, including a mistakenly supplied credential URI.
     [int]$port = 0
+    [int]$listenPort = 0
     if (-not $Checkpoint -or $UpstreamHost -notmatch '^[a-zA-Z0-9.:-]{1,253}$' -or
         -not [int]::TryParse($UpstreamPort, [ref]$port) -or $port -lt 1 -or $port -gt 65535 -or
+        -not [int]::TryParse($ProxyPort, [ref]$listenPort) -or $listenPort -lt 1 -or $listenPort -gt 65535 -or
         $AgySha256 -notmatch '^[a-fA-F0-9]{64}$') {
         throw 'Invalid checkpoint, upstream or executable digest.'
     }
@@ -107,22 +222,43 @@ try {
     $agyHash = (Get-FileHash -InputStream $agyLock).Hash
     $proxyHash = (Get-FileHash -InputStream $proxyLock).Hash
     if ($agyHash -ne $AgySha256) { throw 'agy.exe does not match the trusted digest.' }
-    foreach ($path in @($DataDirectory, $EvidenceDirectory)) {
-        if ($path -notmatch '^[a-zA-Z]:\\' -or $path -ne [IO.Path]::GetFullPath($path)) {
-            throw 'A canonical local directory path is required.'
-        }
+    $stage = 'trial binding'
+    $DataDirectory = Get-LocalPath $DataDirectory
+    $EvidenceDirectory = Get-LocalPath $EvidenceDirectory
+    $dataRoot = $DataDirectory.TrimEnd('\') + '\'
+    $evidenceRoot = $EvidenceDirectory.TrimEnd('\') + '\'
+    if (-not [IO.Directory]::Exists($DataDirectory) -or
+        $dataRoot.StartsWith($evidenceRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        $evidenceRoot.StartsWith($dataRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The private data directory and shareable evidence directory must be separate.'
     }
+    $statePath = Get-LocalPath (Join-Path $DataDirectory 'vm-gate-state')
+    $binding = [ordered]@{
+        proxy_path = $proxy.FullName
+        agy_path = $agy.FullName
+        data_path = $DataDirectory
+        evidence_path = $EvidenceDirectory
+        proxy_port = $listenPort
+        upstream_host = ConvertTo-UpstreamHost $UpstreamHost
+        upstream_port = $port
+        proxy_sha256 = $proxyHash.ToLowerInvariant()
+        agy_sha256 = $agyHash.ToLowerInvariant()
+    }
+    Add-Type -AssemblyName System.Security
     $evidence = Join-Path $EvidenceDirectory "$Checkpoint.json"
     if (Test-Path -LiteralPath $evidence) { throw 'This checkpoint has already been recorded.' }
     $previous = $null
+    $baseline = $null
+    $trialId = [guid]::NewGuid().ToString('N')
     $index = [array]::IndexOf($order, $Checkpoint)
     if ($index -gt 0) {
-        $previous = Get-Content -LiteralPath (Join-Path $EvidenceDirectory "$($order[$index - 1]).json") -Raw |
-            ConvertFrom-Json
-        if ($previous.checkpoint -cne $order[$index - 1] -or $previous.result -cne 'PASS' -or
-            $previous.proxy_sha256 -ne $proxyHash -or $previous.agy_sha256 -ne $agyHash) {
-            throw 'The prior checkpoint needs the same verified executables.'
-        }
+        $baseline = Read-CheckpointState 'Baseline' $EvidenceDirectory $statePath
+        $previous = if ($index -eq 1) { $baseline }
+                    else { Read-CheckpointState $order[$index - 1] $EvidenceDirectory $statePath }
+        $trialId = $baseline.trial_id
+        if ($previous.trial_id -cne $trialId) { throw 'The prior checkpoint is from another trial.' }
+        Assert-TrialBinding $baseline.binding $binding
+        Assert-TrialBinding $previous.binding $binding
     }
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -136,6 +272,8 @@ try {
     $boot = ([datetime]$os.LastBootUpTime).ToUniversalTime().ToString('o')
     $data = [ordered]@{
         checkpoint = $Checkpoint
+        trial_id = $trialId
+        checkpoint_id = [guid]::NewGuid().ToString('N')
         result = 'PASS'
         utc = [datetime]::UtcNow.ToString('o')
         windows_version = ([version]$os.Version).ToString()
@@ -145,24 +283,30 @@ try {
         elevated = $elevated
         network = $net
     }
+    $verifiedProcess = $null
     if ($Checkpoint -eq 'Baseline') {
-        if ($net.tunnel_indexes.Count) { throw 'An existing tunnel occupies the VM baseline.' }
+        if ($net.tunnel_indexes.Count -or @(Get-TrialListener $listenPort).Count) {
+            throw 'The baseline requires the declared loopback port and managed adapter to be unused.'
+        }
         Confirm-Observation 'Clean disposable VM snapshot captured and Proxy stopped.'
     } else {
-        $stage = 'authenticated local admin observation'
-        $origin = $null
-        if (-not [uri]::TryCreate($AdminOrigin, [UriKind]::Absolute, [ref]$origin) -or
-            $origin.Scheme -ne 'https' -or -not $origin.IsLoopback -or
-            $origin.PathAndQuery -ne '/' -or $origin.UserInfo -or $origin.Fragment) {
-            throw 'Use a trusted HTTPS loopback origin with no credentials or path.'
+        $stage = 'verified Proxy listener'
+        $verifiedProcess = Get-VerifiedProxyProcess $listenPort $proxy.FullName $DataDirectory
+        Assert-ProcessTransition $Checkpoint $previous.process $verifiedProcess
+        $rebooted = $boot -cne $previous.boot
+        if ($rebooted -ne ($Checkpoint -eq 'WindowsRestart')) {
+            throw 'Windows boot identity changed outside the reboot checkpoint or remained unchanged during it.'
         }
+        $stage = 'authenticated local admin observation'
         Add-Type -AssemblyName System.Net.Http
         $handler = [Net.Http.HttpClientHandler]::new()
         $handler.AllowAutoRedirect = $false
         $handler.UseProxy = $false
         $handler.UseCookies = $false
         $client = [Net.Http.HttpClient]::new($handler)
-        $client.BaseAddress = $origin
+        # The browser obtains the Secure session through HTTPS. This read-only
+        # client sends it straight to the verified kernel listener on loopback.
+        $client.BaseAddress = [uri]"http://127.0.0.1:$listenPort/"
         $client.Timeout = [TimeSpan]::FromSeconds(15)
         $cookie = Read-Host 'Enter only the local admin session cookie value' -AsSecureString
         $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($cookie)
@@ -176,6 +320,8 @@ try {
             $value = $null
         }
 
+        $processBeforeRequests = Get-VerifiedProxyProcess $listenPort $proxy.FullName $DataDirectory
+        Assert-ProcessTransition 'same listener' $verifiedProcess $processBeforeRequests
         $health = Get-AdminJson '/health/live'
         $view = Get-AdminJson '/admin/api/managed-proxy'
         if ($health.status -cne 'ok' -or $view.platform -cne 'win32') { throw 'Proxy health check failed.' }
@@ -187,16 +333,13 @@ try {
         }
         if ($view.snapshot.phase -cne $data.phase) { throw 'Unexpected managed proxy phase.' }
         if ($Checkpoint -ne 'Disabled') {
-            $configuredAddress = $suppliedAddress = $null
-            $suppliedIsIp = [Net.IPAddress]::TryParse($UpstreamHost, [ref]$suppliedAddress)
-            $configuredIsIp = [Net.IPAddress]::TryParse($view.config.upstream_host, [ref]$configuredAddress)
-            $matches = $view.config.upstream_host -eq $UpstreamHost -or (
-                $configuredIsIp -and $suppliedIsIp -and $configuredAddress.Equals($suppliedAddress))
-            if (-not $matches -or $view.config.upstream_port -ne $port) {
+            if ((ConvertTo-UpstreamHost $view.config.upstream_host) -cne $binding.upstream_host -or
+                $view.config.upstream_port -ne $port) {
                 throw 'Proxy is not using the declared mixed upstream.'
             }
         }
         if ($data.phase -eq 'ready') {
+            Assert-GoogleProbe $view
             $installation = Get-AdminJson '/admin/api/agy/status'
             if ($installation.path -ne $agy.FullName -or $installation.state -cne 'ready' -or
                 $installation.acp -ne $true -or $installation.version -cnotmatch '^\d{1,6}\.\d{1,6}\.\d{1,6}$') {
@@ -205,9 +348,6 @@ try {
             if ($view.config.enabled -ne $true -or $view.config.password_configured -ne $true -or
                 $view.snapshot.helper_version -cne '1.14.8' -or $net.tunnel_indexes.Count -ne 1) {
                 throw 'Verified TUN or saved upstream credential is missing.'
-            }
-            foreach ($check in @('helper', 'route', 'dns', 'https')) {
-                if ($view.snapshot.checks.$check -ne $true) { throw 'A managed network probe did not pass.' }
             }
             $account = Get-AdminJson '/admin/api/agy/readiness'
             if ($account.runtime_ready -ne $true -or $account.auth -cne 'authenticated' -or
@@ -223,16 +363,16 @@ try {
     $stage = "$Checkpoint checks"
     switch ($Checkpoint) {
         'Disabled' {
-            if ($view.config.enabled -ne $false -or $net.tunnel_indexes.Count -or
-                $net.route_fingerprint -cne $previous.network.route_fingerprint -or
+            Assert-BaselineNetwork $net $baseline.network -RequireUnchangedDrivers
+            if ($view.config.enabled -ne $false -or
                 (Test-Path -LiteralPath (Join-Path $DataDirectory 'managed-proxy-assets'))) {
                 throw 'Disabled startup changed networking or extracted managed assets.'
             }
             Confirm-Observation 'Unelevated Proxy served admin setup/login without a UAC prompt or route or driver changes.'
         }
         'PrivilegeRequired' {
-            if ($view.snapshot.error_code -cne 'proxy_privilege_required' -or $net.tunnel_indexes.Count -or
-                $net.route_fingerprint -cne $previous.network.route_fingerprint -or
+            Assert-BaselineNetwork $net $baseline.network -RequireUnchangedDrivers
+            if ($view.snapshot.error_code -cne 'proxy_privilege_required' -or
                 (Test-Path -LiteralPath (Join-Path $DataDirectory 'managed-proxy-assets'))) {
                 throw 'Unelevated enable did not preserve route and asset state.'
             }
@@ -267,11 +407,9 @@ try {
             Confirm-Observation 'Restored only the upstream. A new task and internal network request passed, and old tasks stayed failed without replay.'
         }
         'ProxyRestart' {
-            if ($boot -cne $previous.windows_boot_utc) { throw 'Windows restarted during the Proxy-only trial.' }
             Confirm-Observation 'Proxy restarted and recovered its enabled config, saved upstream password, CLI login and fresh /usage without re-entry.'
         }
         'WindowsRestart' {
-            if ($boot -ceq $previous.windows_boot_utc) { throw 'A Windows reboot was not observed.' }
             Confirm-Observation 'After Windows reboot, sign-in and elevated Proxy start, enabled config, saved upstream password, CLI login and fresh /usage recovered without re-entry.'
         }
         'RouteRestoreError' {
@@ -280,19 +418,31 @@ try {
             Confirm-Observation 'A deliberate physical route mismatch left managed networking in error, blocked new agy work and preserved the restoration obligation.'
         }
         'Restored' {
-            if ($view.config.enabled -ne $false -or $net.tunnel_indexes.Count) { throw 'Tunnel teardown remains incomplete.' }
+            Assert-BaselineNetwork $net $baseline.network
+            if ($view.config.enabled -ne $false) { throw 'Tunnel teardown remains incomplete.' }
             Confirm-Observation 'Baseline physical route and DNS settings were restored, owned firewall rules cleared, and ordinary apps have connectivity.'
             Confirm-Observation 'Private secret scan of the executable, its unpacked contents and extracted support output found no release-test credential.'
         }
     }
+    if ($verifiedProcess) {
+        $stage = 'verified Proxy listener'
+        $processAfterObservation = Get-VerifiedProxyProcess $listenPort $proxy.FullName $DataDirectory
+        Assert-ProcessTransition 'same listener' $verifiedProcess $processAfterObservation
+    }
     $stage = 'evidence write'
     [IO.Directory]::CreateDirectory($EvidenceDirectory) | Out-Null
+    [IO.Directory]::CreateDirectory($statePath) | Out-Null
+    $state = [ordered]@{
+        checkpoint = $Checkpoint; trial_id = $trialId; checkpoint_id = $data.checkpoint_id
+        binding = $binding; boot = $boot; process = $verifiedProcess; network = $net
+    }
+    $stateBytes = [Text.Encoding]::UTF8.GetBytes(($state | ConvertTo-Json -Depth 6))
+    $sealed = [Security.Cryptography.ProtectedData]::Protect(
+        $stateBytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    # Published evidence references an already written immutable private record.
+    Write-CheckpointFile (Join-Path $statePath "$($data.checkpoint_id).dpapi") $sealed
     $json = [Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Depth 5) + "`n")
-    $pending = Join-Path $EvidenceDirectory ('.' + [guid]::NewGuid().ToString('N') + '.tmp')
-    try {
-        [IO.File]::WriteAllBytes($pending, $json)
-        [IO.File]::Move($pending, $evidence)
-    } finally { [IO.File]::Delete($pending) }
+    Write-CheckpointFile $evidence $json
     Write-Output "$Checkpoint PASS"
 } catch {
     throw "Managed tunnel gate failed during $stage. See the Windows runbook."

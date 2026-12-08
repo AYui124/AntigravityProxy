@@ -1,5 +1,6 @@
 """Exercise the Windows archive contract without contacting release servers."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -268,6 +269,255 @@ def test_vm_gate_rejects_upstream_userinfo_without_echo(tmp_path):
     )
     assert result.returncode != 0
     assert marker not in result.stdout + result.stderr
+
+
+def run_gate_observation(tmp_path, commands):
+    # Load the gate's actual functions without running a destructive checkpoint.
+    harness = tmp_path / "observe.ps1"
+    harness.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        "$env:GATE_SCRIPT, [ref]$null, [ref]$null)\n"
+        "foreach ($fn in $ast.FindAll({param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst]"
+        "}, $false)) { . ([scriptblock]::Create($fn.Extent.Text)) }\n" + commands,
+        encoding="utf-8",
+    )
+    return run_windows_script(
+        harness,
+        cwd=tmp_path,
+        env=os.environ | {"GATE_SCRIPT": str(WINDOWS / "Test-ManagedTunnel.ps1")},
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+@pytest.mark.parametrize("owner", ["expected", "wrong_exe", "wrong_data", "ipv6"])
+def test_vm_gate_proves_listener_owner_and_explicit_data_path(tmp_path, owner):
+    result = run_gate_observation(
+        tmp_path,
+        f"$testOwner = '{owner}'\n"
+        + r"""
+$exe = 'C:\Program Files\AntigravityProxy.exe'
+$data = 'C:\Trial Data'
+function Get-NetTCPConnection {
+    param($State)
+    $address = if ($testOwner -eq 'ipv6') { '::1' } else { '127.0.0.1' }
+    [pscustomobject]@{ LocalAddress = $address; LocalPort = 8123; OwningProcess = 123 }
+}
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($ClassName -ne 'Win32_Process' -or $Filter -ne 'ProcessId = 123') {
+        throw 'Unexpected CIM process query.'
+    }
+    $location = if ($testOwner -eq 'wrong_exe') { 'C:\Other\AntigravityProxy.exe' }
+                else { $exe }
+    $db = if ($testOwner -eq 'wrong_data') { 'C:\Another Data' } else { $data }
+    [pscustomobject]@{
+        ProcessId = 123; CreationDate = [datetime]'2026-12-08T01:02:03Z'
+        ExecutablePath = $location
+        CommandLine = ('"{0}" serve --data-dir "{1}" --port 8123' -f $location, $db)
+    }
+}
+Get-VerifiedProxyProcess 8123 $exe $data | ConvertTo-Json -Compress
+""",
+    )
+    if owner == "expected":
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {
+            "pid": 123,
+            "started": "2026-12-08T01:02:03.0000000Z",
+        }
+    else:
+        assert result.returncode != 0
+        assert "verified release listener" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+@pytest.mark.parametrize("changed", ["upstream_host", "upstream_port", "data_path"])
+def test_vm_gate_rejects_changes_to_bound_trial_settings(tmp_path, changed):
+    result = run_gate_observation(
+        tmp_path,
+        f"$changed = '{changed}'\n"
+        + r"""
+$binding = @{
+    upstream_host = '192.0.2.5'; upstream_port = 1080; proxy_port = 8123
+    data_path = 'C:\Trial Data'; proxy_path = 'C:\Trial\AntigravityProxy.exe'
+    agy_path = 'C:\Trial\agy.exe'; proxy_sha256 = 'abc'; agy_sha256 = 'def'
+}
+$saved = $binding | ConvertTo-Json | ConvertFrom-Json
+Assert-TrialBinding $saved $binding
+$binding[$changed] = 'changed'
+Assert-TrialBinding $saved $binding
+""",
+    )
+    assert result.returncode != 0
+    assert "Trial binding changed" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+@pytest.mark.parametrize("restart", ["same_process", "pid_reused"])
+def test_vm_gate_distinguishes_restart_from_pid_reuse(tmp_path, restart):
+    result = run_gate_observation(
+        tmp_path,
+        f"$restart = '{restart}'\n"
+        + """
+$previous = @{ pid = 123; started = '2026-12-08T01:02:03.0000000Z' }
+$current = if ($restart -eq 'same_process') { $previous }
+           else { @{ pid = 123; started = '2026-12-08T01:03:04.0000000Z' } }
+Assert-ProcessTransition 'ProxyRestart' $previous $current
+'restart observed'
+""",
+    )
+    if restart == "pid_reused":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "restart observed"
+    else:
+        assert result.returncode != 0
+        assert "Proxy restart was not observed" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+def test_vm_gate_rejects_non_google_https_probe_even_when_all_flags_pass(tmp_path):
+    result = run_gate_observation(
+        tmp_path,
+        """
+$view = @{
+    config = @{ probe_url = 'https://www.google.com/generate_204' }
+    snapshot = @{ checks = @{
+        helper = $true; route = $true; dns = $true; https = $true
+    } }
+}
+Assert-GoogleProbe $view
+$view.config.probe_url = 'https://example.com/generate_204'
+Assert-GoogleProbe $view
+""",
+    )
+    assert result.returncode != 0
+    assert "Expected the release Google probe URL" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+def test_vm_gate_normalizes_routes_and_rejects_changed_metric_or_wintun(tmp_path):
+    result = run_gate_observation(
+        tmp_path,
+        """
+$observedIndex = 10
+$observedMetric = 20
+$driverState = 'Stopped'
+function Get-NetRoute {
+    param($PolicyStore)
+    [pscustomobject]@{ InterfaceIndex = $observedIndex; DestinationPrefix = '0.0.0.0/0'
+        NextHop = '192.0.2.1'; RouteMetric = 5 }
+}
+function Get-NetAdapter {
+    param([switch]$IncludeHidden)
+    [pscustomobject]@{ ifIndex = $observedIndex; Name = 'Ethernet'; Status = 'Up'
+        InterfaceGuid = '{00000000-0000-0000-0000-000000000010}' }
+}
+function Get-NetIPInterface {
+    param($PolicyStore)
+    [pscustomobject]@{ InterfaceIndex = $observedIndex; AddressFamily = 'IPv4'
+        InterfaceMetric = $observedMetric; AutomaticMetric = 'Disabled' }
+}
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($ClassName -eq 'Win32_SystemDriver') {
+        [pscustomobject]@{
+            Name = 'wintun'; PathName = 'wintun.sys'; State = $driverState
+            Started = ($driverState -eq 'Running'); StartMode = 'Manual'
+        }
+    }
+}
+$baseline = Get-NetworkObservation
+$observedIndex = 60
+$reindexed = Get-NetworkObservation
+if ($baseline.route_fingerprint -ne $reindexed.route_fingerprint) {
+    throw 'Interface reassignment changed the normalized route fingerprint.'
+}
+Assert-BaselineNetwork $reindexed $baseline -RequireUnchangedDrivers
+$driverState = 'Running'
+$runningDriver = Get-NetworkObservation
+try { Assert-BaselineNetwork $runningDriver $baseline -RequireUnchangedDrivers }
+catch {
+    if ($_ -match 'Wintun inventory changed') { 'driver change rejected' }
+    else { throw }
+}
+$observedMetric = 21
+$mismatchedRoutes = Get-NetworkObservation
+try { Assert-BaselineNetwork $mismatchedRoutes $baseline }
+catch {
+    if ($_ -match 'Physical routes or metrics changed') { 'route change rejected' }
+    else { throw }
+}
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "driver change rejected",
+        "route change rejected",
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+def test_vm_gate_records_private_trial_state_and_rejects_upstream_change(tmp_path):
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        pytest.skip("the trial baseline requires an unelevated Windows user")
+    data = tmp_path / "private data"
+    data.mkdir()
+    agy = tmp_path / "agy.exe"
+    agy.write_bytes(b"verified fixture")
+    (tmp_path / "AntigravityProxy.exe").touch()
+    evidence = tmp_path / "evidence"
+    harness = tmp_path / "checkpoint.ps1"
+    harness.write_text(
+        """
+param($Checkpoint, $MixedHost)
+function Read-Host { 'PASS' }
+function Get-NetRoute {}
+function Get-NetAdapter {}
+function Get-NetIPInterface {}
+function Get-NetTCPConnection {}
+function Get-CimInstance {
+    param($ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') {
+        [pscustomobject]@{
+            Version = '10.0.26100'; LastBootUpTime = [datetime]'2026-12-08'
+        }
+    }
+}
+$arguments = @{
+    RunDestructiveGate = $true; Checkpoint = $Checkpoint
+    UpstreamHost = $MixedHost; UpstreamPort = 1080
+    AgyExe = (Join-Path $PSScriptRoot 'agy.exe'); AgySha256 = $env:GATE_FIXTURE_DIGEST
+    ProxyExe = (Join-Path $PSScriptRoot 'AntigravityProxy.exe')
+    DataDirectory = (Join-Path $PSScriptRoot 'private data')
+    EvidenceDirectory = (Join-Path $PSScriptRoot 'evidence')
+}
+& $env:GATE_SCRIPT @arguments
+""",
+        encoding="utf-8",
+    )
+    env = os.environ | {
+        "GATE_SCRIPT": str(WINDOWS / "Test-ManagedTunnel.ps1"),
+        "GATE_FIXTURE_DIGEST": hashlib.sha256(agy.read_bytes()).hexdigest(),
+    }
+    upstream = "192.0.2.5"
+    baseline = run_windows_script(harness, "Baseline", upstream, cwd=tmp_path, env=env)
+    assert baseline.returncode == 0, baseline.stderr
+    assert baseline.stdout.strip() == "Baseline PASS"
+    published = (evidence / "Baseline.json").read_text(encoding="utf-8")
+    assert upstream not in published
+    assert "private data" not in published
+    checkpoint_id = json.loads(published)["checkpoint_id"]
+    sealed = (data / "vm-gate-state" / f"{checkpoint_id}.dpapi").read_bytes()
+    assert upstream.encode() not in sealed
+    assert list(evidence.iterdir()) == [evidence / "Baseline.json"]
+    switched = run_windows_script(
+        harness, "Disabled", "192.0.2.6", cwd=tmp_path, env=env
+    )
+    assert switched.returncode != 0
+    assert "failed during trial binding" in switched.stderr
+    assert not (evidence / "Disabled.json").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows frozen runtime")

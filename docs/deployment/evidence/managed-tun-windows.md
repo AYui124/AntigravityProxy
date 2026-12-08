@@ -23,5 +23,5 @@ Fill this sheet after the disposable Windows VM trial in the [Windows runbook](.
 | Restored upstream accepted new work. Previously failed tasks stayed failed without replay | PENDING |
 | Proxy restart recovered enabled configuration, proxy credential, CLI login and fresh authenticated `/usage` | PENDING |
 | Windows reboot, user sign-in and elevated start recovered enabled configuration, proxy credential, CLI login and fresh authenticated `/usage` | PENDING |
-| Deliberate restoration failure left `error` with `proxy_route_failed` and blocked admission. Manual repair followed by Retry and Disable cleared owned rules and returned routes to baseline | PENDING |
+| Deliberate restoration failure left `error` with `proxy_route_failed` and blocked admission. After manual repair and Retry, verify disabled state, clear owned rules through Proxy, and confirm physical routes and metrics match baseline. Use Disable only if the configuration remains enabled | PENDING |
 | Secret scan of release EXE, expanded bundle and extracted support output returned zero matches | PENDING |
