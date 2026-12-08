@@ -177,6 +177,21 @@ async def test_readiness_requires_same_live_interface_and_each_pin_direct(tmp_pa
         await process.check_ready()
 
 
+async def test_watcher_detects_loss_of_verified_route_while_helper_lives(tmp_path):
+    rig = Rig(tmp_path)
+    process = await rig.launch()
+    try:
+        await process.wait_ready()
+        await rig.adapter.route_probe(TARGET, 443)
+        rig.kernel.interfaces[TARGET] = 2  # Still has a usable physical route.
+        async with asyncio.timeout(0.5):
+            await process.wait()
+        assert rig.children[0].status() is None
+    finally:
+        await process.terminate()
+        await rig.adapter.stop()
+
+
 async def test_new_launch_replaces_pins_after_hostname_answer_changes(tmp_path):
     rig = Rig(tmp_path)
     process = await rig.launch()
@@ -412,6 +427,7 @@ async def test_preflight_rejects_existing_helper_rule_range():
             {"attrs": [("FRA_PRIORITY", 9007), ("FRA_TABLE", 254)]}
         ],
         get_addr=lambda: [],
+        link_lookup=lambda **kw: [],
     )
     with patch.object(linux, "_netlink", lambda: nullcontext(ipr)):
         with pytest.raises(ProxyError, match="proxy_route_failed"):

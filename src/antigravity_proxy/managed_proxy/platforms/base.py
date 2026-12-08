@@ -37,6 +37,13 @@ class GuardedTunnel(Protocol):
         ...
 
 
+@runtime_checkable
+class RouteSupervisedTunnel(Protocol):
+    async def check_route_admission(self) -> None:
+        """Check the native routes used for the latest tunnel verification."""
+        ...
+
+
 class TunnelPlatform(Protocol):
     @property
     def name(self) -> Literal["linux", "win32"]: ...
@@ -76,6 +83,10 @@ class TunnelPlatform(Protocol):
 
         This must also reconcile durable native ownership after a process crash.
         """
+        ...
+
+    async def prove_no_route_ownership(self) -> None:
+        """Inspect native state without restoring or changing routes."""
         ...
 
 

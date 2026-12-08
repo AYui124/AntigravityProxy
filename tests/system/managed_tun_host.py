@@ -234,12 +234,12 @@ class Gate:
             ),
             f"add chain {table} outage",
             f"add chain {table} dnscheck "
-            "{ type filter hook output priority raw; policy accept; }",
+            "{ type filter hook output priority 20; policy accept; }",
             f"add rule {table} dnscheck {upstream} return",
             f'add rule {table} dnscheck oifname != "{interface}" '
             "meta l4proto { tcp, udp } th dport 53 counter name direct_dns",
             f"add chain {table} out "
-            "{ type filter hook output priority filter; policy accept; }",
+            "{ type filter hook output priority 20; policy accept; }",
         ]
         chain = f"add rule {table} out"
         rules.extend(
@@ -303,6 +303,13 @@ class Gate:
                         )
                 (self.control / ("induce-" + fault)).touch()
                 self.observe("fault-observed", 15)
+                if fault == "route-loss":
+                    # The client continues TCP and DNS attempts with a usable
+                    # physical route while its drain barrier retains the helper.
+                    time.sleep(1)
+                    during_drain = self.counters()
+                    assert during_drain["direct"] == during_drain["direct_dns"] == 0
+                    (self.control / "route-loss-release").touch()
                 self.observe("suspended", 30)
                 elapsed_ms = round((time.monotonic() - started) * 1000)
                 time.sleep(2)

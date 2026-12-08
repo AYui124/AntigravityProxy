@@ -208,6 +208,100 @@ async def test_transferred_database_cannot_use_or_mutate_source_item(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_online_backup_of_ready_tunnel_requires_route_recovery_and_password(
+    tmp_path,
+):
+    source_dir, target_dir = tmp_path / "source", tmp_path / "target"
+    target_dir.mkdir()
+    attempts = []
+
+    class TracedBackend(MemoryBackend):
+        def get_password(self, service, username):
+            attempts.append((service, username))
+            return super().get_password(service, username)
+
+        def set_password(self, service, username, password):
+            attempts.append((service, username))
+            return super().set_password(service, username, password)
+
+        def delete_password(self, service, username):
+            attempts.append((service, username))
+            return super().delete_password(service, username)
+
+    backend = TracedBackend()
+    async with deployment(source_dir) as source_sessions:
+        source = Rig(source_sessions, source_dir)
+        source.settings.credentials = CredentialStore(backend)
+        await source.manager.start()
+        try:
+            ready = await source.manager.apply(config(), "source credential", True)
+            assert ready.phase == "ready"
+            (source_slot,) = backend.items
+            with (
+                closing(
+                    sqlite3.connect(AppPaths.from_data_dir(source_dir).database)
+                ) as live,
+                closing(
+                    sqlite3.connect(AppPaths.from_data_dir(target_dir).database)
+                ) as copy,
+            ):
+                live.backup(copy)
+            attempts.clear()
+            async with deployment(target_dir) as target_sessions:
+                target = Rig(target_sessions, target_dir)
+                target.settings.credentials = CredentialStore(backend)
+                # The native namespace boundary is covered by platform adapter tests.
+                native_state_absent = False
+
+                async def prove_absence():
+                    if not native_state_absent:
+                        raise ProxyError("proxy_route_failed")
+
+                target.platform.prove_no_route_ownership = prove_absence
+                await target.manager.start()
+                try:
+                    assert (
+                        await target.manager.status()
+                    ).copied_route_recovery_required
+                    assert not target.platform.preflight_started.is_set()
+                    assert (await target.manager.retry()).phase != "ready"
+                    assert (
+                        await target.manager.apply(config(), "premature password", True)
+                    ).phase != "ready"
+                    with pytest.raises(ProxyError, match="^proxy_configuration_error$"):
+                        await target.manager.recover_copied_routes(confirmed=False)
+                    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+                        await target.manager.recover_copied_routes(confirmed=True)
+                    native_state_absent = True
+                    recovered = await target.manager.recover_copied_routes(
+                        confirmed=True
+                    )
+                    assert recovered.phase == "suspended"
+                    assert not recovered.copied_route_recovery_required
+                    assert (
+                        await target.manager.disable()
+                    ).error_code == "proxy_secret_unavailable"
+                    assert (
+                        await target.manager.retry()
+                    ).error_code == "proxy_secret_unavailable"
+                    with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+                        async with target.manager.acquire("models"):
+                            pytest.fail("clone admitted before explicit password")
+                    ready = await target.manager.apply(
+                        config(), "target credential", True
+                    )
+                    assert ready.phase == "ready"
+                finally:
+                    await target.manager.close()
+            assert source_slot not in attempts
+            assert backend.items[source_slot] == "source credential"
+            assert (await source.manager.status()).phase == "ready"
+            assert await source.manager.verify_admission() > 0
+        finally:
+            await source.manager.close()
+
+
+@pytest.mark.asyncio
 async def test_directory_aliases_and_restart_use_full_binding(
     tmp_path, windows_junction_chain
 ):

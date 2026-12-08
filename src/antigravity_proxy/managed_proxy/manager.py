@@ -8,13 +8,16 @@ from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, Protocol, get_args
+from uuid import uuid4
 
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.managed_proxy.platforms.base import (
     GuardedTunnel,
     IPAddress,
+    RouteSupervisedTunnel,
     TunnelPlatform,
     TunnelProcess,
 )
@@ -29,6 +32,7 @@ from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.sing_box import SingBoxCompiler
 from antigravity_proxy.managed_proxy.transitions import (
     ConfigTransitions,
+    CopiedRouteOwnership,
     PasswordIntent,
     RouteState,
     StaleTransition,
@@ -73,6 +77,7 @@ class ManagedProxySnapshot:
     helper_version: str | None = None
     checks: ProbeSummary = ProbeSummary()
     interface_id: str | None = None
+    copied_route_recovery_required: bool = False
 
 
 def _public_candidate(candidate: ManagedProxyConfig) -> ManagedProxyConfig:
@@ -271,6 +276,71 @@ class ManagedTunnelManager:
                 return ManagedProxyConfig.model_validate(pending.candidate)
             return await self.settings.get_nonsecret()
 
+    async def edit_disabled(
+        self,
+        *,
+        patch: Mapping[str, object] | None = None,
+        password: str | None = None,
+    ) -> None:
+        await _finish(self._edit_disabled(patch, password))
+
+    async def _edit_disabled(
+        self, patch: Mapping[str, object] | None, password: str | None
+    ) -> None:
+        async with self._lock:
+            self._require_started()
+            state = self._admitted
+            if self._snapshot.phase != "disabled" or state is None:
+                raise ProxyError("proxy_lost")
+            generation = uuid4().hex
+
+            async def guard(db: AsyncSession) -> str:
+                if self._admitted is not state:
+                    raise SupersededTransition()
+                await self._transitions.guard_disabled_edit(db, state)
+                if self._admitted is not state:
+                    raise SupersededTransition()
+                return generation
+
+            def install(current: RouteState) -> None:
+                if self._admitted is state:
+                    # Existing direct work can finish. Retained leases carry
+                    # the old exact snapshot and cannot dispatch new work.
+                    self._config = current.config
+                    self._admitted = current
+
+            async def publish(db: AsyncSession) -> None:
+                if self._admitted is not state:
+                    raise SupersededTransition()
+                await self._transitions.publish_disabled_edit(
+                    db, state, generation, install
+                )
+
+            try:
+                if patch is not None:
+                    if "enabled" in patch:
+                        raise ProxyError("proxy_configuration_error")
+                    async with self.settings.writer() as db:
+                        await guard(db)
+                        await self.settings.update_in_transaction(
+                            db, patch, operation_id=generation
+                        )
+                        await publish(db)
+                elif password is not None:
+                    await self.settings.set_password(
+                        password, guard=guard, publish=publish
+                    )
+                else:
+                    await self.settings.clear_password(guard=guard, publish=publish)
+            except SupersededTransition:
+                raise ProxyError("proxy_lost") from None
+            except ProxyError as exc:
+                if patch is not None:
+                    await self.settings.audit.record(
+                        "config_update", "failure", error_code=exc.code
+                    )
+                raise
+
     def network_admission(self) -> tuple[int, ProxyErrorCode | None]:
         """Reject work early using the current in-memory generation."""
         if (
@@ -346,6 +416,8 @@ class ManagedTunnelManager:
         caller_error = None
         try:
             async with self._transitions.admission(state):
+                if isinstance(self._process, RouteSupervisedTunnel):
+                    await self._process.check_route_admission()
                 if self._admitted is not state or self.network_admission() != (
                     generation,
                     None,
@@ -625,6 +697,10 @@ class ManagedTunnelManager:
             return True
         except Exception as exc:
             code = exc.code if isinstance(exc, ProxyError) else "proxy_route_failed"
+            if isinstance(exc, CopiedRouteOwnership):
+                self._snapshot = replace(
+                    self._snapshot, copied_route_recovery_required=True
+                )
         self._fence("error", code)
         self._snapshot = replace(self._snapshot, last_failure_at=datetime.now(UTC))
         return False
@@ -1093,6 +1169,35 @@ class ManagedTunnelManager:
         if self._retrying is None or self._retrying.done():
             self._retrying = asyncio.create_task(self._retry(self._generation))
         return await _join(self._retrying)
+
+    async def recover_copied_routes(self, *, confirmed: bool) -> ManagedProxySnapshot:
+        if confirmed is not True:
+            raise ProxyError("proxy_configuration_error")
+        return await _finish(self._recover_copied_routes())
+
+    async def _recover_copied_routes(self) -> ManagedProxySnapshot:
+        async with self._lock:
+            self._require_started()
+            if (
+                self._snapshot.phase not in {"error", "suspended"}
+                or self._process is not None
+                or self._pending
+                or self._leases
+            ):
+                raise ProxyError("proxy_route_failed")
+            try:
+                await self._transitions.recover_copied_routes(
+                    self.platform.prove_no_route_ownership
+                )
+            except ProxyError as exc:
+                await self._record("retry", exc.code)
+                raise
+            self._fence("suspended", "proxy_secret_unavailable")
+            self._snapshot = replace(
+                self._snapshot, copied_route_recovery_required=False
+            )
+            self._arm_timer()
+            return self._snapshot
 
     async def _retry(self, generation: int) -> ManagedProxySnapshot:
         async with self._lock:

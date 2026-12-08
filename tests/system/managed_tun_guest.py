@@ -22,7 +22,7 @@ from antigravity_proxy.acp.events import (
 from antigravity_proxy.db.models import ApiKey, Task
 from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
 from antigravity_proxy.managed_proxy.probes import lookup_managed_dns, probe_https
-from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
+from antigravity_proxy.managed_proxy.types import ManagedProxyConfig, ProxyError
 from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
 from antigravity_proxy.services.api_keys import ApiKeyPrincipal
 from antigravity_proxy.services.workspaces import WorkspaceService
@@ -171,6 +171,59 @@ async def verify_reaped(before, proc=Path("/proc"), timeout=2):
         await asyncio.sleep(0.05)
 
 
+@asynccontextmanager
+async def route_loss_window(fault, manager, resolver):
+    if fault != "route-loss":
+        yield None
+        return
+
+    target = ip_address((CONTROL / "google-target").read_text())
+    release, sending = asyncio.Event(), asyncio.Event()
+
+    class DrainBarrier:
+        async def proxy_lost(self, code, generation):
+            await release.wait()
+
+    unregister = manager.register(DrainBarrier())
+
+    async def send_tcp(address, port):
+        with suppress(OSError, TimeoutError):
+            async with asyncio.timeout(0.25):
+                _, writer = await asyncio.open_connection(str(address), port)
+                writer.close()
+                await writer.wait_closed()
+
+    async def send_probes():
+        family = socket.AF_INET if resolver.version == 4 else socket.AF_INET6
+        with socket.socket(family, socket.SOCK_DGRAM) as udp:
+            while True:
+                with suppress(OSError):
+                    # A syntactically valid A query for the reserved .invalid name.
+                    udp.sendto(
+                        bytes.fromhex(
+                            "00010100000100000000000007696e76616c69640000010001"
+                        ),
+                        (str(resolver), 53),
+                    )
+                sending.set()
+                await asyncio.gather(send_tcp(target, 443), send_tcp(resolver, 53))
+                await asyncio.sleep(0.02)
+
+    attempts = asyncio.create_task(send_probes())
+
+    async def finish():
+        attempts.cancel()
+        await asyncio.gather(attempts, return_exceptions=True)
+        release.set()
+
+    try:
+        await sending.wait()
+        yield finish
+    finally:
+        await finish()
+        unregister()
+
+
 async def exercise(state, before):
     inputs = json.loads((CONTROL / "inputs").read_text())
     address, port = ip_address(inputs["address"]), inputs["port"]
@@ -242,13 +295,16 @@ async def exercise(state, before):
     queued = await state.scheduler.submit(
         await task_spec(state, "Reply with the word ready.")
     )
-    async with active_fetch(running):
+    fault = inputs["fault"]
+    async with (
+        active_fetch(running),
+        route_loss_window(fault, manager, kernel.nameservers()[0]) as finish_attempts,
+    ):
         assert (
             running.id in state.scheduler.snapshot().running
             and queued.id in state.scheduler.snapshot().queued
         )
         record("running-queued")
-        fault = inputs["fault"]
         if fault != "upstream":
             async with asyncio.timeout(10):
                 await wait_for("induce-" + fault)
@@ -258,11 +314,26 @@ async def exercise(state, before):
                         await asyncio.sleep(0.05)
                 else:
                     google = ip_address((CONTROL / "google-target").read_text())
-                    route = await asyncio.to_thread(
-                        kernel.route, google, protocol=socket.IPPROTO_TCP, port=443
-                    )
-                    assert route != tunnel
+                    resolver = kernel.nameservers()[0]
+                    for target, protocol, port in (
+                        (google, socket.IPPROTO_TCP, 443),
+                        (resolver, socket.IPPROTO_TCP, 53),
+                        (resolver, socket.IPPROTO_UDP, 53),
+                    ):
+                        route = await asyncio.to_thread(
+                            kernel.route, target, protocol=protocol, port=port
+                        )
+                        assert route not in (None, tunnel, socket.if_nametoindex("lo"))
+                    assert helpers[0].is_running() and helpers[0].status() != "zombie"
+                    try:
+                        async with manager.acquire("models"):
+                            raise AssertionError("Route loss admitted new work")
+                    except ProxyError:
+                        pass
             record("fault-observed")
+            if finish_attempts is not None:
+                await wait_for("route-loss-release")
+                await finish_attempts()
         async with asyncio.timeout(30):
             terminal_phases = (
                 {"suspended"} if fault == "upstream" else {"suspended", "error"}

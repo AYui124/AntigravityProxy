@@ -13,7 +13,11 @@ from antigravity_proxy.db.session import run_migrations
 from antigravity_proxy.main import create_app
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
 from antigravity_proxy.managed_proxy.probes import TunnelProbes
-from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ManagedProxyConfig
+from antigravity_proxy.managed_proxy.types import (
+    PASSWORD_REF,
+    ManagedProxyConfig,
+    ProxyError,
+)
 from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
 
@@ -26,6 +30,7 @@ MUTATIONS = (
     ("POST", "/enable", {"confirm_global_route": True}),
     ("POST", "/disable", {}),
     ("POST", "/retry", {}),
+    ("POST", "/recover-copied-routes", {"confirm_copied_database": True}),
 )
 
 
@@ -176,31 +181,50 @@ def test_status_returns_only_bounded_numeric_tunnel_identity(tmp_path, native_id
         assert client.post(ROOT + "/disable").json()["snapshot"]["interface_id"] is None
 
 
-def test_disabled_edits_preserve_existing_direct_work(tmp_path):
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("PATCH", "/config", {"upstream_port": 1081}),
+        ("PUT", "/password", {"password": "one-use"}),
+        ("DELETE", "/password", {}),
+    ],
+)
+def test_disabled_edits_preserve_existing_and_fresh_direct_work(
+    tmp_path, method, path, body
+):
     import asyncio
 
     platform, tokens = Platform(), []
     app = proxy_app(tmp_path, platform, Network(platform), Keyring(), tokens)
     with TestClient(app, base_url="https://testserver") as client:
         client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        if method == "DELETE":
+            assert client.put(
+                ROOT + "/password", json={"password": "one-use"}
+            ).is_success
         provider = app.state.agy_manager.locator.provider
         entered, finished = asyncio.Event(), asyncio.Event()
 
         async def child(lease):
             entered.set()
             await finished.wait()
+            lease.check()
+            with pytest.raises(ProxyError, match="^proxy_lost$"):
+                async with lease.hold_authority():
+                    pytest.fail("retained direct snapshot authorized another dispatch")
             return "completed"
+
+        async def fresh(lease):
+            async with lease.hold_authority():
+                return lease.http_proxy_url
 
         running = client.portal.start_task_soon(provider.run, "models", child)
         try:
             client.portal.call(entered.wait)
-            assert client.patch(
-                ROOT + "/config", json={"upstream_port": 1081}
-            ).is_success
-            assert client.put(
-                ROOT + "/password", json={"password": "one-use"}
-            ).is_success
-            assert client.delete(ROOT + "/password").is_success
+            response = client.request(method, ROOT + path, json=body)
+            assert response.is_success
+            assert client.portal.call(provider.run, "models", fresh) is None
+            assert client.get(ROOT).json()["snapshot"]["phase"] == "disabled"
             assert not running.done()
         finally:
             client.portal.call(finished.set)

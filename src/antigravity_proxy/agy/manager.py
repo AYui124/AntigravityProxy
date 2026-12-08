@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
@@ -74,6 +75,59 @@ _operation_locks: WeakValueDictionary[
 ] = WeakValueDictionary()
 
 
+@asynccontextmanager
+async def _installer_response(
+    client: httpx.AsyncClient, url: str, lease: AgyExecutionLease | None
+) -> AsyncIterator[httpx.Response]:
+    if lease is None:
+        async with client.stream("GET", url) as response:
+            yield response
+        return
+
+    async with AsyncExitStack() as handoff, asyncio.timeout(None) as deadline:
+        loop = asyncio.get_running_loop()
+        held = False
+
+        async def begin() -> None:
+            nonlocal held
+            await handoff.enter_async_context(lease.hold_authority())
+            held = True
+            deadline.reschedule(loop.time() + 4)
+
+        async def trace(name: str, _: dict[str, object]) -> None:
+            nonlocal held
+            # A proxy's CONNECT response releases its authority. Reacquire
+            # before the TLS handshake and retain it through the tunneled GET.
+            if name in (
+                "connection.connect_tcp.started",
+                "connection.start_tls.started",
+                "proxy.start_tls.started",
+                "http11.send_request_headers.started",
+            ):
+                if not held:
+                    await begin()
+                lease.check()
+            elif name == "http11.receive_response_headers.started" and held:
+                lease.check()
+                deadline.reschedule(None)
+                await handoff.aclose()
+                held = False
+
+        await begin()
+        try:
+            async with client.stream(
+                "GET", url, extensions={"trace": trace}
+            ) as response:
+                if held:
+                    raise ProxyError("proxy_lost")
+                yield response
+        finally:
+            # This request runs in the registry-owned worker. On cancellation
+            # its transport exits before the outstanding authority is released.
+            if not deadline.expired():
+                deadline.reschedule(None)
+
+
 async def download_installer(
     url: str,
     destination: Path,
@@ -81,6 +135,7 @@ async def download_installer(
     proxy: str | None,
     transport: httpx.AsyncBaseTransport | None = None,
     deadline: float = 30,
+    lease: AgyExecutionLease | None = None,
 ) -> None:
     if url not in {WINDOWS_INSTALLER, POSIX_INSTALLER}:
         raise ValueError("unknown installer")
@@ -97,7 +152,7 @@ async def download_installer(
                 headers={"Accept-Encoding": "identity"},
             ) as client,
         ):
-            async with client.stream("GET", url) as response:
+            async with _installer_response(client, url, lease) as response:
                 if (
                     response.status_code != 200
                     or response.headers.get("content-encoding", "identity").lower()
@@ -340,11 +395,18 @@ class AgyManager:
                 )
 
     async def _download(self, url: str, script: Path, lease: AgyExecutionLease) -> None:
-        lease.check()
         try:
-            await self.downloader(url, script, proxy=lease.http_proxy_url)
+            if self.downloader is download_installer:
+                await download_installer(
+                    url, script, proxy=lease.http_proxy_url, lease=lease
+                )
+            else:
+                # Injected downloaders have no HTTP transport checkpoint.
+                async with lease.hold_authority():
+                    async with asyncio.timeout(4):
+                        await self.downloader(url, script, proxy=lease.http_proxy_url)
             return
-        except (OSError, ValueError, httpx.HTTPError):
+        except (OSError, ValueError, httpx.HTTPError, TimeoutError):
             pass
         raise DomainError("request_failed", 502)
 

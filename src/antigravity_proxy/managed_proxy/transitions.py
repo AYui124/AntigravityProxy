@@ -18,6 +18,8 @@ from antigravity_proxy.db.models import SystemSetting
 from antigravity_proxy.managed_proxy.audit import add_event
 from antigravity_proxy.managed_proxy.credentials import CredentialBinding
 from antigravity_proxy.managed_proxy.settings import (
+    COPIED_ROUTES_REPAIRED,
+    REPAIR_KEY,
     TRANSITION_KEY,
     ManagedProxySettingsService,
 )
@@ -36,6 +38,10 @@ PasswordIntent = Literal["unchanged", "set", "clear"]
 class StaleTransition(ProxyError):
     def __init__(self) -> None:
         super().__init__("proxy_secret_unavailable")
+
+
+class CopiedRouteOwnership(StaleTransition):
+    pass
 
 
 class Transition(BaseModel):
@@ -106,6 +112,7 @@ class ConfigTransitions:
             if state.transition is not None or state.owner is not None:
                 raise SupersededTransition()
             if not state.config.enabled:
+                await self.settings.require_copied_route_credential(db)
                 return state
             await self.settings.recover_config(db)
             config, generation = await self.settings.config_generation(db)
@@ -206,6 +213,36 @@ class ConfigTransitions:
     ) -> AbstractAsyncContextManager[None]:
         return self.admission(state, action=action, commit=(prepare, publish))
 
+    async def guard_disabled_edit(self, db: AsyncSession, state: RouteState) -> None:
+        if (
+            state.config.enabled
+            or state.transition is not None
+            or state.owner is not None
+        ):
+            raise SupersededTransition()
+        await self._require_state(db, state)
+
+    async def publish_disabled_edit(
+        self,
+        db: AsyncSession,
+        previous: RouteState,
+        generation: str,
+        publish: Callable[[RouteState], None],
+    ) -> None:
+        await db.flush()
+        current = await self._route_state(db)
+        if (
+            current.binding != previous.binding
+            or current.generation != generation
+            or current.config.enabled
+            or current.transition is not None
+            or current.owner is not None
+        ):
+            raise SupersededTransition()
+        event.listen(
+            db.sync_session, "after_commit", lambda _: publish(current), once=True
+        )
+
     @staticmethod
     async def _route_owner(
         db: AsyncSession, binding: CredentialBinding
@@ -219,7 +256,46 @@ class ConfigTransitions:
                 return owner
         except ValidationError:
             pass
+        else:
+            if (
+                owner.credential_binding.data_dir_fingerprint
+                != binding.data_dir_fingerprint
+            ):
+                raise CopiedRouteOwnership()
         raise StaleTransition()
+
+    async def recover_copied_routes(
+        self, prove_absence: Callable[[], Awaitable[None]]
+    ) -> None:
+        await self.settings.ensure_credential_binding()
+        async with self.settings.writer() as db:
+            binding = await self.settings.credential_binding(db)
+            row = await db.get(SystemSetting, _ROUTES)
+            if row is None:
+                raise ProxyError("proxy_configuration_error")
+            try:
+                owner = _RouteOwner.model_validate(row.value)
+            except ValidationError:
+                raise ProxyError("proxy_route_failed") from None
+            if (
+                owner.credential_binding.data_dir_fingerprint
+                == binding.data_dir_fingerprint
+            ):
+                raise ProxyError("proxy_route_failed")
+            intent = await db.get(SystemSetting, TRANSITION_KEY)
+            if intent is not None:
+                # A local or unrecognized intent may have acquired native state.
+                self._bound(intent, owner.credential_binding)
+            await prove_absence()
+            await db.delete(row)
+            if intent is not None:
+                await db.delete(intent)
+            repair = await db.get(SystemSetting, REPAIR_KEY)
+            if repair is None:
+                db.add(SystemSetting(key=REPAIR_KEY, value=COPIED_ROUTES_REPAIRED))
+            else:
+                repair.value = COPIED_ROUTES_REPAIRED
+            add_event(db, "retry", "success")
 
     async def restore_routes(
         self,
@@ -260,6 +336,7 @@ class ConfigTransitions:
 
     async def _route_state(self, db: AsyncSession) -> RouteState:
         binding = await self.settings.credential_binding(db)
+        owner = await self._route_owner(db, binding)
         row = await db.get(SystemSetting, TRANSITION_KEY)
         if row is not None:
             self._bound(row, binding)
@@ -269,7 +346,7 @@ class ConfigTransitions:
             config,
             generation,
             dumps(row.value, sort_keys=True) if row is not None else None,
-            await self._route_owner(db, binding),
+            owner,
         )
 
     @staticmethod
@@ -335,6 +412,8 @@ class ConfigTransitions:
         async with self.settings.writer() as db:
             binding = await self.settings.credential_binding(db)
             base, generation = await self.settings.config_generation(db)
+            if action != "set":
+                await self.settings.require_copied_route_credential(db)
             if candidate is None:
                 candidate = base.model_copy(update={"enabled": False})
             if action == "clear":

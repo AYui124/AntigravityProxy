@@ -145,12 +145,16 @@ def _tunnel_platform(
             descendants_reaped=registry.descendants_reaped,
             archives=assets,
         )
-    from antigravity_proxy.managed_proxy.platforms.linux import LinuxTunnelPlatform
+    from antigravity_proxy.managed_proxy.platforms.linux import (
+        LinuxEgressGuard,
+        LinuxTunnelPlatform,
+    )
 
     return LinuxTunnelPlatform(
         assets / "sing-box",
         paths.managed_proxy_state,
         docker_profile=os.environ.get("ANTIGRAVITY_DOCKER_MANAGED_TUN") == "1",
+        egress=LinuxEgressGuard(assets / "managed-egress"),
     )
 
 

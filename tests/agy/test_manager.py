@@ -55,6 +55,169 @@ async def test_explicit_install_uses_official_private_file_and_isolated_home(
         assert 0 < timeout <= 300
 
 
+async def test_install_waiting_on_lock_cannot_connect_after_enable_intent(
+    runtime, monkeypatch
+):
+    from managed_proxy.fakes import Rig, config
+
+    from antigravity_proxy.agy import manager as installer
+    from antigravity_proxy.agy.environment import AgyEnvironmentProvider
+    from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+    from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
+
+    rig = Rig(runtime.sessions, runtime.paths.data_dir)
+    locator, manager = runtime.manager(downloader=installer.download_installer)
+    locator.provider = AgyEnvironmentProvider(rig.manager)
+    waiting = asyncio.Event()
+    connections = []
+
+    async def accept(reader, writer):
+        connections.append(writer.get_extra_info("peername"))
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    class Lock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    lock = Lock()
+    monkeypatch.setattr(manager, "_operation_lock", lambda: lock)
+    await rig.manager.start()
+    try:
+        async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(
+                installer, "POSIX_INSTALLER", f"http://127.0.0.1:{port}/"
+            )
+            async with lock:
+                work = asyncio.create_task(manager.install())
+                await asyncio.wait_for(waiting.wait(), 5)
+                independent = ConfigTransitions(
+                    ManagedProxySettingsService(runtime.sessions)
+                )
+                await independent.stage(config(), "unchanged", restore_required=False)
+            with pytest.raises(DomainError) as error:
+                await asyncio.wait_for(work, 5)
+        assert connections == []
+        assert runtime.calls == []
+        assert error.value.code == "proxy_lost"
+    finally:
+        await rig.manager.close()
+
+
+async def test_installer_releases_durable_writer_before_response_headers(
+    runtime, monkeypatch, tmp_path
+):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.agy import manager as installer
+    from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+
+    rig = Rig(runtime.sessions, runtime.paths.data_dir)
+    request_received, respond = asyncio.Event(), asyncio.Event()
+
+    async def accept(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            request_received.set()
+            await respond.wait()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    await rig.manager.start()
+    try:
+        async with (
+            await asyncio.start_server(accept, "127.0.0.1", 0) as server,
+            rig.manager.acquire("install") as lease,
+        ):
+            port = server.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/"
+            monkeypatch.setattr(installer, "POSIX_INSTALLER", url)
+            script = tmp_path / "installer.sh"
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(
+                    installer.download_installer(url, script, proxy=None, lease=lease)
+                )
+                try:
+                    await asyncio.wait_for(request_received.wait(), 5)
+                    independent = ManagedProxySettingsService(runtime.sessions)
+                    await asyncio.wait_for(
+                        independent.update({"upstream_port": 1081}), 1
+                    )
+                finally:
+                    respond.set()
+            assert script.read_bytes() == b"x"
+    finally:
+        await rig.manager.close()
+
+
+async def test_installer_cannot_start_tls_after_proxy_connect_is_superseded(
+    runtime, tmp_path
+):
+    from managed_proxy.fakes import Rig
+
+    from antigravity_proxy.agy import manager as installer
+    from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+    from antigravity_proxy.managed_proxy.types import ProxyError
+
+    rig = Rig(runtime.sessions, runtime.paths.data_dir)
+    connected, respond = asyncio.Event(), asyncio.Event()
+    tunneled = asyncio.Queue()
+
+    async def accept(reader, writer):
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            assert request.startswith(b"CONNECT ")
+            connected.set()
+            await respond.wait()
+            writer.write(b"HTTP/1.1 200 OK\r\n\r\n")
+            await writer.drain()
+            tunneled.put_nowait(await reader.read(1))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    await rig.manager.start()
+    try:
+        async with (
+            await asyncio.start_server(accept, "127.0.0.1", 0) as server,
+            rig.manager.acquire("install") as lease,
+        ):
+            port = server.sockets[0].getsockname()[1]
+            worker = asyncio.create_task(
+                installer.download_installer(
+                    installer.POSIX_INSTALLER,
+                    tmp_path / "installer.sh",
+                    proxy=f"http://127.0.0.1:{port}",
+                    lease=lease,
+                )
+            )
+            try:
+                await asyncio.wait_for(connected.wait(), 5)
+                await ManagedProxySettingsService(runtime.sessions).update(
+                    {"upstream_port": 1081}
+                )
+                respond.set()
+                assert await asyncio.wait_for(tunneled.get(), 5) == b""
+                with pytest.raises(ProxyError, match="^proxy_lost$"):
+                    await worker
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+    finally:
+        await rig.manager.close()
+
+
 @pytest.mark.parametrize("stage", ["download", "install", "verification", "update"])
 async def test_failure_discards_untrusted_output_and_cleans_temporary_file(
     runtime, stage, caplog

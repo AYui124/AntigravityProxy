@@ -37,8 +37,10 @@ _CONFIG_GENERATION_KEY = "managed_proxy.config_generation"
 _PENDING_KEY = "managed_proxy.pending_password"
 _INSTALLATION_KEY = "managed_proxy.installation"
 REPAIR_KEY = "managed_proxy.credential_repair_required"
+COPIED_ROUTES_REPAIRED = "copied_routes_repaired"
 TRANSITION_KEY = "managed_proxy.transition"
 PasswordGuard = Callable[[AsyncSession], Awaitable[str]]
+PasswordPublication = Callable[[AsyncSession], Awaitable[None]]
 
 
 class _PendingPassword(BaseModel):
@@ -140,6 +142,11 @@ class ManagedProxySettingsService(ResourceService):
         with db.no_autoflush:
             if await db.get(SystemSetting, REPAIR_KEY) is not None:
                 raise ProxyError("proxy_secret_unavailable")
+
+    async def require_copied_route_credential(self, db: AsyncSession) -> None:
+        repair = await db.get(SystemSetting, REPAIR_KEY)
+        if repair is not None and repair.value == COPIED_ROUTES_REPAIRED:
+            raise ProxyError("proxy_secret_unavailable")
 
     async def _row(self, db: AsyncSession) -> SystemSetting:
         row = await db.get(SystemSetting, _CONFIG_KEY)
@@ -359,7 +366,11 @@ class ManagedProxySettingsService(ResourceService):
         await db.flush()
 
     async def _password(
-        self, action: PasswordAction, password: str | None, guard: PasswordGuard | None
+        self,
+        action: PasswordAction,
+        password: str | None,
+        guard: PasswordGuard | None,
+        publish: PasswordPublication | None,
     ) -> None:
         try:
             await self.ensure_credential_binding()
@@ -383,6 +394,8 @@ class ManagedProxySettingsService(ResourceService):
                     if _validate(row.value).password_configured:
                         raise ProxyError("proxy_secret_unavailable")
                     await self._complete(db, row, action, generation)
+                    if publish is not None:
+                        await publish(db)
                     return
                 pending = _PendingPassword(
                     operation_id=uuid4().hex,
@@ -432,6 +445,8 @@ class ManagedProxySettingsService(ResourceService):
                         await db.delete(repair)
                 await self._complete(db, row, action, pending.config_generation)
                 await db.delete(marker)
+                if publish is not None:
+                    await publish(db)
             return
         except SupersededTransition:
             raise
@@ -441,11 +456,17 @@ class ManagedProxySettingsService(ResourceService):
         raise ProxyCredentialRetryRequired(action)
 
     async def _finish_password_change(
-        self, action: PasswordAction, password: str | None, guard: PasswordGuard | None
+        self,
+        action: PasswordAction,
+        password: str | None,
+        guard: PasswordGuard | None,
+        publish: PasswordPublication | None,
     ) -> None:
         # Native keyring I/O keeps running after cancellation of its awaiting task.
         # Keep its SQLite writer until the reference and audit are committed.
-        operation = asyncio.create_task(self._password(action, password, guard))
+        operation = asyncio.create_task(
+            self._password(action, password, guard, publish)
+        )
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
@@ -453,9 +474,18 @@ class ManagedProxySettingsService(ResourceService):
             raise
 
     async def set_password(
-        self, password: str, *, guard: PasswordGuard | None = None
+        self,
+        password: str,
+        *,
+        guard: PasswordGuard | None = None,
+        publish: PasswordPublication | None = None,
     ) -> None:
-        await self._finish_password_change("password_set", password, guard)
+        await self._finish_password_change("password_set", password, guard, publish)
 
-    async def clear_password(self, *, guard: PasswordGuard | None = None) -> None:
-        await self._finish_password_change("password_cleared", None, guard)
+    async def clear_password(
+        self,
+        *,
+        guard: PasswordGuard | None = None,
+        publish: PasswordPublication | None = None,
+    ) -> None:
+        await self._finish_password_change("password_cleared", None, guard, publish)

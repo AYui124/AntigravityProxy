@@ -24,10 +24,15 @@ RUN mkdir /build-assets \
          .venv/bin/python deploy/docker/managed-proxy-check.py --install /build-assets/sing-box; \
        fi
 
+FROM debian:bookworm-slim AS linux-egress
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
+COPY deploy/docker/managed-egress.c /build/managed-egress.c
+RUN cc -O2 -Wall -Wextra -Werror /build/managed-egress.c -o /build/managed-egress
+
 FROM python:3.12-slim-bookworm AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl dbus \
-       gnome-keyring gzip libcap2-bin libglib2.0-bin tar unzip util-linux xz-utils \
+       gnome-keyring gzip libcap2-bin libglib2.0-bin nftables tar unzip util-linux xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 proxy \
     && useradd --uid 1000 --gid proxy --home-dir /srv/antigravity-proxy/data/cli-home \
@@ -57,8 +62,10 @@ COPY --from=python-deps /opt/antigravity-proxy/.venv ./.venv
 COPY src/ ./src/
 COPY packaging/managed-proxy-assets.lock.json ./packaging/
 COPY --from=python-deps --chown=1000:1000 /build-assets/ ./managed-proxy-assets/
+COPY --from=linux-egress --chmod=0555 /build/managed-egress ./managed-proxy-assets/managed-egress
 RUN chown 1000:1000 managed-proxy-assets && chmod 0555 managed-proxy-assets \
     && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+    && setcap cap_net_admin=ep managed-proxy-assets/managed-egress \
     && if [ -f managed-proxy-assets/sing-box ]; then \
          chmod 0555 managed-proxy-assets/sing-box \
          && setcap cap_net_admin=ep managed-proxy-assets/sing-box; \

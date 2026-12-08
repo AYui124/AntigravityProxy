@@ -34,6 +34,7 @@ from antigravity_proxy.managed_proxy.windows_firewall import (
     PinnedUpstream,
     VerifiedAgy,
     WindowsGuard,
+    require_no_managed_rules,
     run_rules,
 )
 from antigravity_proxy.managed_proxy.windows_job import (
@@ -744,6 +745,18 @@ class WindowsTunnelPlatform:
             self._guard = self._make_guard(group)
             self._group = group
         return version
+
+    async def prove_no_route_ownership(self) -> None:
+        with _errors("proxy_route_failed"), self._owner_files._lease():
+            previous = self._journal.read()
+            if (
+                self._process is not None
+                or self._creation is not None
+                or (previous is not None and previous[1])
+            ):
+                raise ProxyError("proxy_route_failed")
+            await asyncio.to_thread(self._capture)
+            await asyncio.to_thread(require_no_managed_rules)
 
     async def start(
         self,

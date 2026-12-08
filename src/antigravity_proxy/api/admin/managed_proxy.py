@@ -72,6 +72,10 @@ class EnableInput(ResourceInput):
     confirm_global_route: bool = False
 
 
+class CopiedRouteRecoveryInput(ResourceInput):
+    confirm_copied_database: bool
+
+
 class ManagedProxyPublicConfig(BaseModel):
     enabled: bool
     upstream_host: str | None
@@ -166,7 +170,7 @@ async def status(service: Manager) -> ManagedProxyView:
 async def update_config(payload: ConfigPatch, service: Mutation) -> ManagedProxyView:
     patch = payload.model_dump(exclude_unset=True)
     if (await service.status()).phase == "disabled":
-        await service.settings.update(patch)
+        await service.edit_disabled(patch=patch)
         return await _view(service)
     current = await service.desired_config()
     candidate = _validate(current, patch)
@@ -176,7 +180,7 @@ async def update_config(payload: ConfigPatch, service: Mutation) -> ManagedProxy
 @router.put("/password")
 async def set_password(payload: PasswordInput, service: Mutation) -> ManagedProxyView:
     if (await service.status()).phase == "disabled":
-        await service.settings.set_password(payload.password.get_secret_value())
+        await service.edit_disabled(password=payload.password.get_secret_value())
         return await _view(service)
     current = await service.desired_config()
     candidate = _validate(current, {})
@@ -191,7 +195,7 @@ async def clear_password(
     service: Mutation, payload: ResourceInput = ResourceInput()
 ) -> ManagedProxyView:
     if (await service.status()).phase == "disabled":
-        await service.settings.clear_password()
+        await service.edit_disabled()
         return await _view(service)
     return await _result(service, await service.clear_password())
 
@@ -235,3 +239,11 @@ async def retry(
     if (await service.status()).phase not in {"suspended", "error"}:
         raise DomainError("resource_conflict", 409)
     return await _result(service, await service.retry())
+
+
+@router.post("/recover-copied-routes")
+async def recover_copied_routes(
+    service: Mutation, payload: CopiedRouteRecoveryInput
+) -> ManagedProxyView:
+    await service.recover_copied_routes(confirmed=payload.confirm_copied_database)
+    return await _view(service)

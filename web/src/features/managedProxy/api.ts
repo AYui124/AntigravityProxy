@@ -32,6 +32,7 @@ type Checks = Record<'helper' | 'route' | 'dns' | 'https' | 'upstream', boolean>
 export type ProxyView = { config: PublicConfig; platform: Platform; snapshot: {
   phase: Phase; error_code: ProxyCode | null; helper_version: string | null; last_success_at: string | null;
   last_failure_at: string | null; duration_ms: number; checks: Checks; interface_id: string | null;
+  copied_route_recovery_required?: boolean;
 } };
 
 export function diagnostic(code: string | null | undefined, platform: Platform, phase?: Phase) {
@@ -144,6 +145,7 @@ export function publicView(value: unknown, requireUpstreamTest = false): ProxyVi
     },
     snapshot: {
       phase, error_code: code(snapshot.error_code), interface_id: interfaceId,
+      copied_route_recovery_required: snapshot.copied_route_recovery_required === true,
       last_success_at: time(snapshot.last_success_at), last_failure_at: time(snapshot.last_failure_at),
       helper_version: typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : null,
       duration_ms: integer(snapshot.duration_ms, 0), checks: probeSummary(snapshot.checks),

@@ -16,6 +16,7 @@ function view(phase = 'disabled', error: string | null = null, platform = 'win32
   const ready = phase === 'ready';
   return { platform, config: { ...config, enabled: ready, password_configured: password },
     snapshot: { phase, error_code: error, helper_version: ready ? '1.14.8' : null, interface_id: null, last_success_at: null, last_failure_at: null, duration_ms: 0,
+      copied_route_recovery_required: false,
       checks: { helper: ready, route: ready, dns: ready, https: ready, upstream: false, error_code: error, duration_ms: 0 } } };
 }
 type View = ReturnType<typeof view>;
@@ -47,6 +48,22 @@ function mount(current: View, mutate?: Handler, read?: (path: string) => Respons
   return client;
 }
 afterEach(() => vi.unstubAllGlobals());
+
+test('copied route recovery needs confirmation before asking for password re-entry', async () => {
+  const copied = view('error', 'proxy_secret_unavailable');
+  copied.snapshot.copied_route_recovery_required = true;
+  const requests: unknown[] = [];
+  mount(copied, (path, request) => {
+    requests.push([path, JSON.parse(String(request.body))]);
+    return Response.json(view('suspended', 'proxy_secret_unavailable'));
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '恢复复制的数据库' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(requests).toEqual([]);
+  fireEvent.click(within(dialog).getByRole('button', { name: '确认检查并恢复' }));
+  expect(await screen.findByText('已确认目标环境无受管路由。请重新输入上游密码。')).toBeVisible();
+  expect(requests).toEqual([['/admin/api/managed-proxy/recover-copied-routes', { confirm_copied_database: true }]]);
+});
 function expectNoRetention(client: QueryClient) {
   const states = [...client.getQueryCache().getAll().map(q => [q.queryKey, q.state]),
     ...client.getMutationCache().getAll().map(m => [m.options.mutationKey, m.state])];

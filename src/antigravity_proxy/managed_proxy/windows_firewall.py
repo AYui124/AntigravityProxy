@@ -141,6 +141,17 @@ def _valid_alias(alias: str) -> bool:
     )
 
 
+def require_no_managed_rules() -> None:
+    _invoke_policy(
+        "foreach ($store in @('ActiveStore', 'PersistentStore')) { "
+        "if (Get-NetFirewallRule -PolicyStore $store | "
+        "Where-Object { $_.Group -match '^AntigravityProxy-[a-f0-9]{32}$' }) "
+        "{ exit 1 } }",
+        {},
+        timeout=30,
+    )
+
+
 def run_rules(operation: str, rules: list[dict[str, str]]) -> None:
     if not rules or operation not in {"add", "check", "remove"}:
         raise ProxyError("proxy_route_failed")
@@ -187,6 +198,14 @@ def run_rules(operation: str, rules: list[dict[str, str]]) -> None:
         )
         if len(values["AG_POLICY"]) >= 32000:
             raise ProxyError("proxy_route_failed")
+    _invoke_policy(
+        policy_script() + "\nInvoke-ManagedPolicy",
+        values,
+        timeout=180 if operation == "add" else 30,
+    )
+
+
+def _invoke_policy(script: str, values: dict[str, str], *, timeout: int) -> None:
     try:
         system = system_directory()
         ps = system / "WindowsPowerShell/v1.0"
@@ -197,7 +216,7 @@ def run_rules(operation: str, rules: list[dict[str, str]]) -> None:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                _PREFIX + policy_script() + "\nInvoke-ManagedPolicy",
+                _PREFIX + script,
             ],
             shell=False,
             stdin=subprocess.DEVNULL,
@@ -211,7 +230,7 @@ def run_rules(operation: str, rules: list[dict[str, str]]) -> None:
                 "PSModulePath": str(ps / "Modules"),
                 **values,
             },
-            timeout=180 if operation == "add" else 30,
+            timeout=timeout,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

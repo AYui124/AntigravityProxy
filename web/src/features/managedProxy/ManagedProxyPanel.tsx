@@ -17,6 +17,7 @@ const actions = {
   enable: ['POST', '/enable', '已完成启用验证。'],
   disable: ['POST', '/disable', '代理已停用，路由已恢复。'],
   retry: ['POST', '/retry', '已重新验证代理状态。'],
+  recover: ['POST', '/recover-copied-routes', '已确认目标环境无受管路由。请重新输入上游密码。'],
 } as const;
 type Action = keyof typeof actions;
 const timing = [
@@ -33,7 +34,7 @@ function ProxyForm({ view, stale }: { view: ProxyView; stale: boolean }) {
   const [username, setUsername] = useState('');
   const [removeUsername, setRemoveUsername] = useState(false);
   const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<'enable' | 'recover' | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const [feedback, setFeedback] = useState<{ failed: boolean; text: string } | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -45,7 +46,7 @@ function ProxyForm({ view, stale }: { view: ProxyView; stale: boolean }) {
     const abort = () => { active.current?.abort(); active.current = null; };
     const hide = () => {
       abort();
-      flushSync(() => { setPassword(''); setUsername(''); setConfirm(false); setBusy(null); });
+      flushSync(() => { setPassword(''); setUsername(''); setConfirm(null); setBusy(null); });
     };
     window.addEventListener('pagehide', hide);
     return () => { abort(); window.removeEventListener('pagehide', hide); };
@@ -81,8 +82,9 @@ function ProxyForm({ view, stale }: { view: ProxyView; stale: boolean }) {
     if (action === 'config' || action === 'test') body = configPatch();
     if (action === 'set') body = { password };
     if (action === 'enable') body = { confirm_global_route: platform === 'win32' };
+    if (action === 'recover') body = { confirm_copied_database: true };
     flushSync(() => setPassword(''));
-    setConfirm(false); setFeedback(null);
+    setConfirm(null); setFeedback(null);
     if (body === null) {
       setFeedback({ failed: true, text: '请核对端口和超时范围。' });
       return;
@@ -155,18 +157,27 @@ function ProxyForm({ view, stale }: { view: ProxyView; stale: boolean }) {
       <Text size="sm" c="dimmed">{disabled ? '启用使用已保存的配置，依次验证辅助程序、路由、DNS 和 HTTPS。'
         : '停用将先停止受管任务，再恢复路由。'}</Text>
       <Group>{disabled ? <Button disabled={locked || dirty || !config.upstream_host || !config.upstream_port}
-        onClick={() => { setPassword(''); setConfirm(true); }}>启用并验证</Button>
+        onClick={() => { setPassword(''); setConfirm('enable'); }}>启用并验证</Button>
         : <Button variant="default" disabled={locked} onClick={() => void run('disable')}>停用代理</Button>}
-        {['suspended', 'error'].includes(snapshot.phase) && <Button disabled={locked} onClick={() => void run('retry')}>立即重试</Button>}</Group>
+        {['suspended', 'error'].includes(snapshot.phase) && <Button disabled={locked} onClick={() => void run('retry')}>立即重试</Button>}
+        {snapshot.copied_route_recovery_required && <Button variant="light" disabled={locked}
+          onClick={() => { setPassword(''); setConfirm('recover'); }}>恢复复制的数据库</Button>}</Group>
     </Stack>
     {busy && <Text role="status">{busy === 'test' ? '正在测试上游…' : busy === 'enable' ? '正在启用并验证…' : '正在处理…'}</Text>}
     {feedback && <Alert role="status" color={feedback.failed ? 'orange' : 'teal'}>{feedback.text}</Alert>}
-    <Modal opened={confirm && disabled && !locked} onClose={() => setConfirm(false)} title="确认启用受管代理" centered
+    <Modal opened={confirm === 'enable' && disabled && !locked} onClose={() => setConfirm(null)} title="确认启用受管代理" centered
       closeButtonProps={{ 'aria-label': '关闭确认' }}><Stack>
       <Text>{platform === 'win32' ? 'Windows 将接管整机默认路由，其他应用的网络连接也可能受到影响。'
         : 'TUN 将接管当前容器的默认路由。验证通过后才会开放受管网络。'}</Text>
-      <Group justify="flex-end"><Button variant="default" data-autofocus onClick={() => setConfirm(false)}>取消</Button>
+      <Group justify="flex-end"><Button variant="default" data-autofocus onClick={() => setConfirm(null)}>取消</Button>
         <Button onClick={() => void run('enable')}>确认启用</Button></Group>
+    </Stack></Modal>
+    <Modal opened={confirm === 'recover' && !!snapshot.copied_route_recovery_required && !locked}
+      onClose={() => setConfirm(null)} title="确认恢复复制的数据库" centered
+      closeButtonProps={{ 'aria-label': '关闭恢复确认' }}><Stack>
+      <Text>确认此数据库来自另一个数据目录。系统会检查目标环境的路由，验证通过后需要重新输入上游密码。</Text>
+      <Group justify="flex-end"><Button variant="default" data-autofocus onClick={() => setConfirm(null)}>取消</Button>
+        <Button onClick={() => void run('recover')}>确认检查并恢复</Button></Group>
     </Stack></Modal>
   </Stack>;
 }

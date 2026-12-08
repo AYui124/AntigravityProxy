@@ -93,6 +93,9 @@ class Platform:
         self.events.append("restored")
         self.check("stop")
 
+    async def prove_no_route_ownership(self):
+        self.check("native_routes")
+
 
 class Network:
     def __init__(self, platform):

@@ -18,3 +18,4 @@
 !deploy/docker/entrypoint.sh
 !deploy/docker/healthcheck.py
 !deploy/docker/managed-proxy-check.py
+!deploy/docker/managed-egress.c

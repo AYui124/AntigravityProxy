@@ -1,4 +1,4 @@
-"""Read-only Linux namespace inspection and lifecycle of the pinned sing-box child."""
+"""Linux namespace inspection and lifecycle of the pinned sing-box child."""
 
 import asyncio
 import hashlib
@@ -44,7 +44,10 @@ _DNS = ip_address("8.8.8.8")
 _RESOLV_CONF = Path("/etc/resolv.conf")
 _TERM_SECONDS = 3.0
 _POLL = 0.05
+_ROUTE_POLL = 0.25
 _NET_ADMIN = 1 << 12
+_GUARD_TABLE = "antigravity_proxy"
+TUN_NAME = "agp-tun"
 
 
 def check_resolvers(addresses: tuple[IPAddress, ...]) -> None:
@@ -279,6 +282,8 @@ class LinuxKernel:
         # headers and expiration timers change even in a quiescent namespace.
         records = []
         with _netlink() as ipr:
+            if require_unused and ipr.link_lookup(ifname=TUN_NAME):
+                raise ProxyError("proxy_route_failed")
             for family in (socket.AF_INET, socket.AF_INET6):
                 for kind, dump in (("route", ipr.get_routes), ("rule", ipr.get_rules)):
                     group = []
@@ -436,6 +441,41 @@ class _Journal:
                 Path(pending).unlink(missing_ok=True)
 
 
+class LinuxEgressGuard:
+    """Use only the container's fixed, file-capability nftables helper."""
+
+    def __init__(self, helper: Path):
+        self.helper = helper
+
+    def _run(self, *args: str) -> bytes:
+        with _native_error("proxy_route_failed"):
+            result = subprocess.run(
+                [str(self.helper), *args],
+                capture_output=True,
+                timeout=3,
+                check=True,
+                env={},
+                stdin=subprocess.DEVNULL,
+            )
+            return result.stdout
+
+    def present(self) -> bool:
+        with _native_error("proxy_route_failed"):
+            data = json.loads(self._run("inspect"))
+            return any(
+                item.get("table", {}).get("family") == "inet"
+                and item["table"].get("name") == _GUARD_TABLE
+                for item in data["nftables"]
+            )
+
+    def install(self, pins: tuple[IPAddress, ...], port: int) -> None:
+        self._run("install", str(port), *map(str, map(canonical_ip, pins)))
+
+    def remove(self) -> None:
+        if self.present():
+            self._run("remove")
+
+
 class _Process:
     def __init__(
         self, child: ChildGroup, kernel: LinuxKernel, pins: dict[IPAddress, int]
@@ -444,11 +484,21 @@ class _Process:
         self.kernel = kernel
         self.pins = pins
         self.interface: int | None = None
+        self.target: tuple[IPAddress, int] | None = None
+        self.resolvers: tuple[IPAddress, ...] = ()
         self.clean = False
         self.reaped = False
 
     async def wait(self) -> int:
+        loop = asyncio.get_running_loop()
+        next_check = loop.time()
         while (status := self.child.status()) is None:
+            if self.interface is not None and loop.time() >= next_check:
+                try:
+                    await self.check_route_admission()
+                except ProxyError:
+                    return 1
+                next_check = loop.time() + _ROUTE_POLL
             await asyncio.sleep(_POLL)
         return status
 
@@ -475,6 +525,29 @@ class _Process:
     async def check_ready(self) -> None:
         if self.interface is None or await asyncio.to_thread(self._evidence) is None:
             raise ProxyError("proxy_tun_failed")
+
+    async def check_route_admission(self) -> None:
+        routes = [
+            (resolver, protocol, 53)
+            for resolver in self.resolvers
+            for protocol in (None, socket.IPPROTO_TCP, socket.IPPROTO_UDP)
+        ]
+        if self.target is not None:
+            address, port = self.target
+            routes.extend(((address, None, 0), (address, socket.IPPROTO_TCP, port)))
+
+        def check() -> None:
+            if self.interface is None or self._evidence() is None:
+                raise ProxyError("proxy_tun_failed")
+            with _native_error("proxy_route_failed"):
+                if any(
+                    self.kernel.route(address, protocol=protocol, port=port)
+                    != self.interface
+                    for address, protocol, port in routes
+                ):
+                    raise ProxyError("proxy_route_failed")
+
+        await asyncio.to_thread(check)
 
     async def terminate(self) -> None:
         if self.reaped:
@@ -505,6 +578,7 @@ class LinuxTunnelPlatform:
         state_directory: Path,
         *,
         docker_profile: bool = False,
+        egress: LinuxEgressGuard | None = None,
         kernel: LinuxKernel | None = None,
         spawn: Callable[[Path, Path], Awaitable[ChildGroup]] = _spawn,
         lookup: Callable[
@@ -513,6 +587,7 @@ class LinuxTunnelPlatform:
     ):
         self._helper = helper
         self._docker_profile = docker_profile
+        self._egress = egress
         self._kernel = kernel or LinuxKernel()
         self._journal = _Journal(state_directory)
         self._spawn = spawn
@@ -524,7 +599,22 @@ class LinuxTunnelPlatform:
     def _unused_fingerprint(self) -> str:
         if self._kernel.tunnel() is not None:
             raise ProxyError("proxy_tun_failed")
+        if self._egress is not None and self._egress.present():
+            raise ProxyError("proxy_route_failed")
         return self._kernel.fingerprint(require_unused=True)
+
+    async def prove_no_route_ownership(self) -> None:
+        with _native_error("proxy_route_failed"):
+            if self._process is not None or self._creation is not None:
+                raise ProxyError("proxy_route_failed")
+            previous = self._journal.read()
+            if (
+                previous
+                and previous.namespace == self._kernel.namespace()
+                and previous.active
+            ):
+                raise ProxyError("proxy_route_failed")
+            await asyncio.to_thread(self._unused_fingerprint)
 
     async def preflight(self) -> str:
         version = await asyncio.to_thread(self._kernel.verify, self._helper)
@@ -578,10 +668,18 @@ class LinuxTunnelPlatform:
             baseline = await asyncio.to_thread(self._unused_fingerprint)
 
         async def create() -> _Process:
+            if self._egress is not None:
+                if upstream_port is None:
+                    raise ProxyError("proxy_configuration_error")
+                await asyncio.to_thread(
+                    self._egress.install, tuple(pins), upstream_port
+                )
             try:
                 child = await self._spawn(self._helper, path)
             except OSError:
                 # Popen waited for its exec-error pipe. No helper ran.
+                if self._egress is not None:
+                    await asyncio.to_thread(self._egress.remove)
                 self._journal.write(_Record(previous.namespace, baseline, False))
                 raise
             return _Process(child, self._kernel, pins)
@@ -600,7 +698,15 @@ class LinuxTunnelPlatform:
 
     async def route_probe(self, address: IPAddress, port: int) -> None:
         process = self._process
-        if process is None or process.interface is None:
+        if process is None:
+            raise ProxyError("proxy_route_failed")
+        await self._check_route(process, address, port)
+        process.target = (address, port)
+
+    async def _check_route(
+        self, process: _Process, address: IPAddress, port: int
+    ) -> None:
+        if process.interface is None:
             raise ProxyError("proxy_route_failed")
         with _native_error("proxy_route_failed"):
             if (
@@ -617,24 +723,27 @@ class LinuxTunnelPlatform:
         try:
 
             async def checked_servers() -> tuple[IPAddress, ...]:
-                if self._process is None or self._process.interface is None:
+                if process is None or process.interface is None:
                     raise ProxyError("proxy_dns_failed")
                 servers = tuple(dict.fromkeys((*self._kernel.nameservers(), _DNS)))
                 for dest in servers:
-                    await self.route_probe(dest, 53)
+                    await self._check_route(process, dest, 53)
                     index = await asyncio.to_thread(
                         self._kernel.route, dest, protocol=socket.IPPROTO_UDP, port=53
                     )
-                    if index != self._process.interface:
+                    if index != process.interface:
                         raise ProxyError("proxy_dns_failed")
+                process.resolvers = servers
                 return servers
 
+            process = self._process
             servers = await checked_servers()
+            assert process is not None
             # Query each mounted resolver only after proving its DNS route. Keep
             # the fixed managed resolver's answers for the subsequent HTTPS probe.
             managed_answers: tuple[IPAddress, ...] = ()
             for server in servers:
-                await self.route_probe(server, 53)
+                await self._check_route(process, server, 53)
                 answers = await self._lookup(hostname, server)
                 if not answers:
                     raise ProxyError("proxy_dns_failed")
@@ -654,7 +763,7 @@ class LinuxTunnelPlatform:
                 # No callback after the start coroutine has returned or timed out.
                 try:
                     self._process = await asyncio.shield(self._creation)
-                except OSError:
+                except (OSError, ProxyError):
                     # Popen reported exec failure; no native child took ownership.
                     pass
                 self._creation = None
@@ -679,6 +788,8 @@ class LinuxTunnelPlatform:
                     != previous.fingerprint
                 ):
                     raise ProxyError("proxy_route_failed")
+                if self._egress is not None:
+                    await asyncio.to_thread(self._egress.remove)
             else:
                 # The old namespace's forwarding state cannot affect this one.
                 previous = _Record(
