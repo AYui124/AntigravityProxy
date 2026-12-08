@@ -7,7 +7,11 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.db.models import SystemSetting
-from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+from antigravity_proxy.managed_proxy.credentials import CredentialBinding
+from antigravity_proxy.managed_proxy.settings import (
+    TRANSITION_KEY,
+    ManagedProxySettingsService,
+)
 from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
     ManagedProxyConfig,
@@ -15,7 +19,6 @@ from antigravity_proxy.managed_proxy.types import (
     SupersededTransition,
 )
 
-_KEY = "managed_proxy.transition"
 _ROUTES = "managed_proxy.route_ownership"
 PasswordIntent = Literal["unchanged", "set", "clear"]
 
@@ -26,6 +29,7 @@ class Transition(BaseModel):
     operation_id: str
     candidate: dict[str, object]
     password_action: PasswordIntent
+    credential_binding: CredentialBinding | None = None
     was_absent: bool = False
     credential_committed: bool = False
     restore_required: bool
@@ -43,7 +47,9 @@ class ConfigTransitions:
         self.settings = settings
 
     async def require_disabled(self) -> None:
-        config = await self.settings.get_nonsecret(require_absent=(_ROUTES, _KEY))
+        config = await self.settings.get_nonsecret(
+            require_absent=(_ROUTES, TRANSITION_KEY)
+        )
         if config.enabled:
             raise ProxyError("proxy_lost")
 
@@ -71,7 +77,7 @@ class ConfigTransitions:
 
     async def pending(self) -> Transition | None:
         async with self.settings.factory() as db:
-            row = await db.get(SystemSetting, _KEY)
+            row = await db.get(SystemSetting, TRANSITION_KEY)
             return self._parse(row) if row is not None else None
 
     async def stage(
@@ -83,8 +89,12 @@ class ConfigTransitions:
         abandon: bool = False,
     ) -> Transition:
         values = candidate.model_dump(include=set(CONFIG_FIELDS))
+        await self.settings.ensure_credential_binding()
         async with self.settings.writer() as db:
-            row = await db.get(SystemSetting, _KEY)
+            binding = await self.settings.credential_binding(db)
+            if action == "clear":
+                await self.settings.require_repaired(db)
+            row = await db.get(SystemSetting, TRANSITION_KEY)
             if row is not None:
                 previous = self._parse(row)
                 if (
@@ -98,21 +108,31 @@ class ConfigTransitions:
                 operation_id=uuid4().hex,
                 candidate=values,
                 password_action=action,
+                credential_binding=binding,
                 restore_required=restore_required,
             )
             if row is None:
-                db.add(SystemSetting(key=_KEY, value=intent.model_dump()))
+                db.add(SystemSetting(key=TRANSITION_KEY, value=intent.model_dump()))
             else:
                 row.value = intent.model_dump()
         return intent
 
     async def _owned(
-        self, db: AsyncSession, operation_id: str
+        self, db: AsyncSession, intent: Transition
     ) -> tuple[SystemSetting, Transition]:
-        row = await db.get(SystemSetting, _KEY)
+        row = await db.get(SystemSetting, TRANSITION_KEY)
         if row is not None:
             current = self._parse(row)
-            if current.operation_id == operation_id:
+            if (
+                current.operation_id == intent.operation_id
+                and current.password_action == intent.password_action
+            ):
+                if (
+                    current.credential_binding != intent.credential_binding
+                    or current.credential_binding
+                    != await self.settings.credential_binding(db)
+                ):
+                    raise ProxyError("proxy_secret_unavailable")
                 return row, current
         raise SupersededTransition()
 
@@ -121,14 +141,14 @@ class ConfigTransitions:
             return
 
         async def guard(db: AsyncSession) -> None:
-            await self._owned(db, intent.operation_id)
+            await self._owned(db, intent)
 
         if intent.password_action == "set":
             await self.settings.ensure_credential_binding()
             # Record conclusive absence before a first write. Replacing a
             # present secret cannot be proven from presence after a crash.
             async with self.settings.writer() as db:
-                row, current = await self._owned(db, intent.operation_id)
+                row, current = await self._owned(db, intent)
                 if password is None:
                     raise ProxyError("proxy_secret_unavailable")
                 if await self.settings.password_value_in_transaction(db) is None:
@@ -138,14 +158,14 @@ class ConfigTransitions:
         else:
             await self.settings.clear_password(guard=guard)
         async with self.settings.writer() as db:
-            row, current = await self._owned(db, intent.operation_id)
+            row, current = await self._owned(db, intent)
             current.credential_committed = True
             row.value = current.model_dump()
 
     async def commit(self, intent: Transition) -> ManagedProxyConfig:
         await self.settings.ensure_credential_binding()
         async with self.settings.writer() as db:
-            row, current = await self._owned(db, intent.operation_id)
+            row, current = await self._owned(db, intent)
             check_password = current.password_action != "unchanged"
             config = await self.settings.update_in_transaction(
                 db, current.candidate, require_password_recovery=check_password

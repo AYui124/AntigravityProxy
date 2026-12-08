@@ -34,15 +34,8 @@ class CredentialBinding(BaseModel):
         return cls(installation_id=str(uuid4()), data_dir_fingerprint=fingerprint)
 
 
-def data_dir_fingerprint(data_dir: Path) -> str:
-    # Windows resolves existing components to their on-disk spelling. Keeping
-    # that spelling also distinguishes genuinely case-sensitive directories.
-    try:
-        canonical = data_dir.resolve(strict=True)
-        return sha256(os.fsencode(canonical)).hexdigest()
-    except (OSError, RuntimeError, ValueError):
-        pass
-    raise ProxyError("proxy_secret_unavailable")
+def data_dir_fingerprint(canonical_data_dir: Path) -> str:
+    return sha256(os.fsencode(canonical_data_dir)).hexdigest()
 
 
 class KeyringBackend(Protocol):
@@ -75,6 +68,7 @@ class CredentialStore:
         ref: str,
         binding: CredentialBinding,
         operation: Callable[[KeyringBackend, str], T],
+        verify: Callable[[], None] | None,
     ) -> T:
         if ref != PASSWORD_REF:
             raise ProxyError("proxy_configuration_error")
@@ -84,7 +78,12 @@ class CredentialStore:
             service = (
                 f"{_SERVICE}.{binding.installation_id}.{binding.data_dir_fingerprint}"
             )
-            return operation(backend, service)
+            if verify is not None:
+                verify()
+            result = operation(backend, service)
+            if verify is not None:
+                verify()
+            return result
 
         try:
             return await asyncio.to_thread(invoke)
@@ -93,15 +92,40 @@ class CredentialStore:
             pass
         raise ProxyError("proxy_secret_unavailable")
 
-    async def get(self, ref: str, binding: CredentialBinding) -> str | None:
-        return await self._run(ref, binding, lambda b, s: b.get_password(s, ref))
+    async def get(
+        self,
+        ref: str,
+        binding: CredentialBinding,
+        *,
+        verify: Callable[[], None] | None = None,
+    ) -> str | None:
+        return await self._run(
+            ref, binding, lambda b, s: b.get_password(s, ref), verify
+        )
 
-    async def set(self, ref: str, binding: CredentialBinding, value: str) -> None:
-        await self._run(ref, binding, lambda b, s: b.set_password(s, ref, value))
+    async def set(
+        self,
+        ref: str,
+        binding: CredentialBinding,
+        value: str,
+        *,
+        verify: Callable[[], None] | None = None,
+    ) -> None:
+        await self._run(
+            ref, binding, lambda b, s: b.set_password(s, ref, value), verify
+        )
 
-    async def delete(self, ref: str, binding: CredentialBinding) -> None:
+    async def delete(
+        self,
+        ref: str,
+        binding: CredentialBinding,
+        *,
+        verify: Callable[[], None] | None = None,
+    ) -> None:
         def delete_if_present(backend: KeyringBackend, service: str) -> None:
             if backend.get_password(service, ref) is not None:
+                if verify is not None:
+                    verify()
                 backend.delete_password(service, ref)
 
-        await self._run(ref, binding, delete_if_present)
+        await self._run(ref, binding, delete_if_present, verify)

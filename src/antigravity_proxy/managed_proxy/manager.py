@@ -8,7 +8,6 @@ from time import monotonic
 from typing import Any, Literal, Protocol, get_args
 
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.managed_proxy.platforms.base import (
@@ -372,7 +371,7 @@ class ManagedTunnelManager:
                 current = await self.settings.get()
                 if current != self._config:
                     raise ProxyError("proxy_configuration_error")
-                if await self._secret(current) != self._password:
+                if await self.settings.password_for_config(current) != self._password:
                     raise ProxyError("proxy_secret_unavailable")
                 checks = await self._alive(self._verify(current))
                 self._snapshot = replace(
@@ -453,20 +452,6 @@ class ManagedTunnelManager:
                 raise
         await self._sleep(2)
         return await verify()
-
-    async def _secret(
-        self, config: ManagedProxyConfig, db: AsyncSession | None = None
-    ) -> str | None:
-        if config.password_secret_ref is None:
-            return None
-        value = (
-            await self.settings.password_value()
-            if db is None
-            else await self.settings.password_value_in_transaction(db)
-        )
-        if value is None:
-            raise ProxyError("proxy_secret_unavailable")
-        return value
 
     async def _record(
         self, action: ProxyAuditAction, code: ProxyErrorCode | None
@@ -550,7 +535,7 @@ class ManagedTunnelManager:
                 # An enabled recovery needs an explicit disable transition.
                 raise ProxyError(stage)
             self._config = config
-            password = await self._secret(config)
+            password = await self.settings.password_for_config(config)
             stage = "proxy_helper_invalid"
             version = await self.platform.preflight()
             self._snapshot = replace(self._snapshot, helper_version=version)
@@ -574,7 +559,7 @@ class ManagedTunnelManager:
             checks = await self._alive(self._verify(config))
             if await self.settings.get() != config:
                 raise ProxyError("proxy_configuration_error")
-            if await self._secret(config) != password:
+            if await self.settings.password_for_config(config) != password:
                 raise ProxyError("proxy_secret_unavailable")
             environment = proxy_environment(config, addresses[0], password)
             if self._exit.done():
@@ -677,7 +662,9 @@ class ManagedTunnelManager:
                                 | dict(candidate)
                             )
                         if password is None:
-                            password = await self._secret(current, db)
+                            password = await self.settings.password_for_config(
+                                current, db
+                            )
             result = await self.probes.upstream(candidate, password)
         except ValidationError:
             result = ProbeSummary(error_code="proxy_configuration_error")
@@ -739,7 +726,8 @@ class ManagedTunnelManager:
             ):
                 if (
                     candidate.enabled
-                    and await self._secret(self._config) != self._password
+                    and await self.settings.password_for_config(self._config)
+                    != self._password
                 ):
                     raise ProxyError("proxy_secret_unavailable")
                 return self._snapshot
@@ -837,7 +825,7 @@ class ManagedTunnelManager:
             if (
                 await self._transitions.pending() is not None
                 or await self.settings.get() != original
-                or await self._secret(original) != password
+                or await self.settings.password_for_config(original) != password
             ):
                 self.fence_generation(expected, "proxy_configuration_error")
                 raise ProxyError("proxy_configuration_error")

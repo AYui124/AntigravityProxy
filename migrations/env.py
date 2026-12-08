@@ -4,7 +4,7 @@ from alembic import context
 
 from antigravity_proxy.db import models  # noqa: F401 -- register the ORM tables
 from antigravity_proxy.db.base import Base
-from antigravity_proxy.db.session import migration_engine
+from antigravity_proxy.db.session import migration_engine, sqlite_database_identity
 from antigravity_proxy.settings import load_settings
 
 
@@ -32,10 +32,15 @@ else:
     engine = migration_engine(url, data_dir=data_dir)
     try:
         with engine.begin() as connection:
+            identity = None
+            if connection.engine.url.database != ":memory:":
+                identity = sqlite_database_identity(connection)
             # sqlite3 defaults to legacy transaction control, including for DDL.
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             context.configure(connection=connection, target_metadata=Base.metadata)
             with context.begin_transaction():
                 context.run_migrations()
+            if identity is not None:
+                identity.verify()
     finally:
         engine.dispose()

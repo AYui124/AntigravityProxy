@@ -16,7 +16,11 @@ from antigravity_proxy.managed_proxy.credentials import (
     CredentialBinding,
     CredentialStore,
 )
-from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
+from antigravity_proxy.managed_proxy.settings import (
+    REPAIR_KEY,
+    ManagedProxySettingsService,
+)
+from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
 from antigravity_proxy.managed_proxy.types import (
     PASSWORD_REF,
     ManagedProxyConfig,
@@ -139,7 +143,8 @@ async def test_upgraded_databases_never_touch_ambiguous_legacy_items(tmp_path, c
             None,
         ]
         await first.set_password("explicit credential")
-        await stale.clear_password()
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await stale.clear_password()
         assert await first.password_value() == "explicit credential"
         await first.clear_password()
         assert await stale.password_value() is None
@@ -182,7 +187,8 @@ async def test_transferred_database_cannot_use_or_mutate_source_item(tmp_path, m
             assert suspended.error_code == "proxy_secret_unavailable"
             assert not rig.platform.preflight_started.is_set()
             assert await moved.password_value() is None
-            await moved.clear_password()
+            with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+                await moved.clear_password()
             assert list(backend.items.values()) == [canary]
             repaired = await rig.manager.apply(config(), "new credential", True)
             assert repaired.phase == "ready"
@@ -526,3 +532,184 @@ async def test_explicit_disable_retains_unresolved_credential(database, locked):
     await service.clear_password()
     current = await service.get()
     assert not current.enabled and not current.password_configured
+
+
+def copy_database(source, target):
+    target.parent.mkdir(exist_ok=True)
+    with (
+        closing(sqlite3.connect(source)) as live,
+        closing(sqlite3.connect(target)) as copy,
+    ):
+        live.backup(copy)
+
+
+async def keep_uuid_with_local_fingerprint(sessions, directory):
+    # Isolate the fingerprint check from the UUID check and binding rollover.
+    async with sessions.begin() as db:
+        row = await db.get(SystemSetting, "managed_proxy.installation")
+        row.value = row.value | {
+            "data_dir_fingerprint": sha256(os.fsencode(directory.resolve())).hexdigest()
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["write", "commit"])
+async def test_transition_rejects_fingerprint_drift_with_same_uuid(tmp_path, action):
+    backend = MemoryBackend()
+    source, target = tmp_path / "source", tmp_path / "target"
+    async with deployment(source) as sessions:
+        local = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        transitions = ConfigTransitions(local)
+        source_binding = await local.ensure_credential_binding()
+        intent = await transitions.stage(
+            config(), "set" if action == "write" else "clear", restore_required=False
+        )
+        copy_database(
+            AppPaths.from_data_dir(source).database,
+            AppPaths.from_data_dir(target).database,
+        )
+
+    async with deployment(target) as sessions:
+        await keep_uuid_with_local_fingerprint(sessions, target)
+        moved = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        transitions = ConfigTransitions(moved)
+        binding = await moved.ensure_credential_binding()
+        assert binding.installation_id == source_binding.installation_id
+        assert binding.data_dir_fingerprint != source_binding.data_dir_fingerprint
+        if action == "write":
+            operation = transitions.write_credential(intent, "stale credential")
+        else:
+            # Simulate startup reading the stale transition from the copied DB.
+            operation = transitions.commit(await transitions.pending())
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await operation
+        assert not backend.items
+        assert not (await moved.get_nonsecret()).enabled
+        assert await transitions.pending() == intent
+
+
+@pytest.mark.asyncio
+async def test_password_journal_rejects_fingerprint_drift_with_same_uuid(tmp_path):
+    class InterruptedDelete(MemoryBackend):
+        def delete_password(self, service, username):
+            raise RuntimeError("simulated interruption")
+
+    backend = InterruptedDelete()
+    source, target = tmp_path / "source", tmp_path / "target"
+    async with deployment(source) as sessions:
+        local = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        await local.set_password("source credential")
+        source_binding = await local.ensure_credential_binding()
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await local.clear_password()
+        copy_database(
+            AppPaths.from_data_dir(source).database,
+            AppPaths.from_data_dir(target).database,
+        )
+
+    async with deployment(target) as sessions:
+        await keep_uuid_with_local_fingerprint(sessions, target)
+        moved = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        binding = await moved.ensure_credential_binding()
+        assert binding.installation_id == source_binding.installation_id
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await moved.get()
+        assert (await moved.get_nonsecret()).password_configured
+        assert list(backend.items.values()) == ["source credential"]
+
+
+@pytest.mark.asyncio
+async def test_clone_credential_repair_survives_restart_and_failed_set(tmp_path):
+    backend = MemoryBackend()
+    source, target = tmp_path / "source", tmp_path / "target"
+    async with deployment(source) as sessions:
+        local = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        await local.update(config().model_dump(exclude={"password_configured"}))
+        await local.set_password("source credential")
+        copy_database(
+            AppPaths.from_data_dir(source).database,
+            AppPaths.from_data_dir(target).database,
+        )
+
+    async with deployment(target) as sessions:
+        rig = Rig(sessions, target)
+        rig.settings.credentials = CredentialStore(backend)
+        await rig.manager.start()
+        try:
+            cleared = await rig.manager.clear_password()
+            assert cleared.phase == "suspended"
+            assert cleared.error_code == "proxy_secret_unavailable"
+            assert (await rig.settings.get_nonsecret()).password_configured
+            backend.locked = True
+            failed = await rig.manager.apply(config(), "replacement credential", True)
+            assert failed.phase == "suspended"
+            assert failed.error_code == "proxy_secret_unavailable"
+            async with sessions() as db:
+                assert (await db.get(SystemSetting, REPAIR_KEY)).value is True
+        finally:
+            backend.locked = False
+            await rig.manager.close()
+
+    async with deployment(target) as sessions:
+        rig = Rig(sessions, target)
+        rig.settings.credentials = CredentialStore(backend)
+        await rig.manager.start()
+        try:
+            async with sessions() as db:
+                assert (await db.get(SystemSetting, REPAIR_KEY)).value is True
+            assert (await rig.manager.retry()).phase == "suspended"
+            assert not rig.platform.preflight_started.is_set()
+            repaired = await rig.manager.apply(config(), "replacement credential", True)
+            assert repaired.phase == "ready"
+            async with sessions() as db:
+                assert await db.get(SystemSetting, REPAIR_KEY) is None
+            assert await rig.settings.password_value() == "replacement credential"
+            assert (await rig.manager.clear_password()).phase == "ready"
+            assert not (await rig.settings.get_nonsecret()).password_configured
+            assert list(backend.items.values()) == ["source credential"]
+        finally:
+            await rig.manager.close()
+
+
+@pytest.mark.asyncio
+async def test_open_connection_fails_closed_when_directory_alias_is_retargeted(
+    tmp_path, windows_junction_chain
+):
+    backend = MemoryBackend()
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    for directory in (source, destination):
+        run_migrations(Settings(data_dir=directory).database_url)
+    if os.name == "nt":
+        import _winapi
+
+        alias, intermediate = windows_junction_chain(source)
+
+        def retarget():
+            intermediate.rmdir()
+            _winapi.CreateJunction(str(destination), str(intermediate))
+
+    else:
+        alias = tmp_path / "alias"
+        alias.symlink_to(source, target_is_directory=True)
+
+        def retarget():
+            alias.unlink()
+            alias.symlink_to(destination, target_is_directory=True)
+
+    async with deployment(alias, migrate=False) as sessions:
+        local = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        await local.set_password("original")
+        binding = await local.ensure_credential_binding()
+        async with sessions() as db:
+            assert await local.password_value_in_transaction(db) == "original"
+            retarget()
+            with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+                await local.password_value_in_transaction(db)
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await local.ensure_credential_binding()
+        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
+            await local.clear_password()
+    async with deployment(source, migrate=False) as sessions:
+        original = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        assert await original.ensure_credential_binding() == binding
+        assert await original.password_value() == "original"
