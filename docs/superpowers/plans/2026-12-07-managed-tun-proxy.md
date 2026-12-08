@@ -28,7 +28,7 @@
 ## Review Focus
 
 - An upstream hostname returns IPv4 plus IPv6, later changes answers, or resolves to the TUN/local endpoint: pin only the current validated addresses, rebuild on recovery and reject a loop before changing routes (Tasks 2-5).
-- The password/config is replaced while an `agy` spawn races with proxy loss: the old generation cannot spawn after suspension, every acquired process is reclaimed and no secret appears in an exception (Tasks 1, 3, 6).
+- The password/config is replaced while an `agy` spawn, retained lease or reused ACP wire send races with proxy loss: the old generation cannot start a child or write a prompt after suspension, every acquired process is reclaimed and no secret appears in an exception (Tasks 1, 3, 6, 13).
 - Windows gains or loses a physical interface while ready: suspend first, reconcile per-program block rules, reverify the route and leave unrelated applications unblocked (Task 5).
 - Proxy crashes after writing the private helper config but before deleting it: startup cleanup removes the stale file without logging it and refuses unsafe ownership/ACLs (Tasks 2, 7).
 - The app starts disabled on a host without admin rights, `NET_ADMIN`, Secret Service or TUN: ordinary administration still starts cleanly and no privileged operation is attempted (Tasks 1, 3-5, 7).
@@ -346,6 +346,42 @@
 - [ ] **Step 6: Move binding initialization outside every config writer and network-probe critical section.** Add race tests covering startup, password mutation, `test_upstream`, retry and restore.
 - [ ] **Step 7: Run focused tests, then the full backend/frontend/static/offline-lock and packaging/actual-EXE matrix.** Keep real Linux Docker, elevated Windows and vendor-authenticated evidence marked pending.
 - [ ] **Step 8: Commit with `git commit -m "fix: harden managed proxy credential binding"`.**
+
+### Task 13: Close durable authority at final side-effect boundaries
+
+**Prerequisite:** Task 12 reached its five-round breaker at `58b37ff`. The user explicitly authorized this residual task for the three real, load-bearing authority findings recorded in the SDD ledger. The Linux parked-descriptor identity fix is retained; native Linux, Docker, elevated Windows and vendor-authenticated gates remain release evidence, not substitutes for this task review.
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-12-07-managed-tun-proxy-design.md`
+- Modify: `src/antigravity_proxy/managed_proxy/manager.py`
+- Modify: `src/antigravity_proxy/managed_proxy/transitions.py`
+- Modify as required: `src/antigravity_proxy/managed_proxy/audit.py`
+- Modify: `src/antigravity_proxy/scheduler/service.py`
+- Modify: `src/antigravity_proxy/acp/session.py`
+- Modify: `src/antigravity_proxy/acp/client.py`
+- Modify: `src/antigravity_proxy/main.py`
+- Modify: `tests/managed_proxy/test_manager.py`
+- Modify: `tests/managed_proxy/test_transitions.py`
+- Modify: `tests/scheduler/test_service.py`
+- Modify: `tests/acp/test_session.py`
+- Modify: `tests/integration/test_managed_proxy_lifespan.py`
+
+**Interfaces:**
+- Add `ManagedTunnelManager.hold_admission(expected_generation: int) -> AbstractAsyncContextManager[None]`. It validates the exact admitted `RouteState` plus the expected in-memory generation under `ConfigTransitions.admission(...)` and keeps that writer open until the caller's real side effect has completed.
+- `AgyExecutionLease` receives a zero-argument durable-authority context factory bound to its original generation/state. `AgyExecutionLease.child(...)` holds it across `launch()` and registration of the terminate/reap callback; a superseded lease raises the fixed proxy loss error before launch.
+- Change `PromptAdmission` from a synchronous cached decision into an async authority context used by `AcpSession`/`_AdmittingWriter`. The context is entered before waiting for the SDK sender lock and remains held until the first prompt frame is written or definitively discarded; scheduler stop checks and `hold_admission(handle.generation)` are both inside it.
+- Add `ConfigTransitions.stage_disable(...) -> Transition`, which reads config/generation, derives `enabled=False`, records the baseline and stages the transition in one writer transaction. Manager disable must not read a candidate before entering this operation.
+- Add a final publication context on `ConfigTransitions` that validates the exact `RouteState`, adds the success audit event with `add_event(...)`, and yields for in-memory ready/disabled admission while the same writer is held. A superseded attempt writes no success event.
+
+- [ ] **Step 1: Write failing ACP wire and retained-lease tests.** Gate the SDK sender lock, commit a new generation after ACP allocation and prove a reused session sends no prompt frame. Commit a new generation after acquiring a lease and prove `lease.child(...)` never calls `launch`. Cover queued/running terminal uniqueness, sender cancellation and child terminate/reap registration.
+- [ ] **Step 2: Run the ACP/scheduler/manager RED set.** Run the named tests in `tests/acp/test_session.py`, `tests/scheduler/test_service.py`, `tests/integration/test_managed_proxy_lifespan.py` and `tests/managed_proxy/test_manager.py`; expect failures showing a stale wire write and stale child launch, not fixture or timeout errors.
+- [ ] **Step 3: Implement durable side-effect contexts.** Thread `hold_admission` through `main.py`, scheduler, ACP session/client and `AgyExecutionLease`. Keep the authority context alive while waiting for the SDK sender lock and through the synchronous transport write; release it before awaiting the model response. Preserve the existing sync `network_admission()` only as an early/cached rejection path.
+- [ ] **Step 4: Write failing atomic-disable and audit-order tests.** Pause between the old candidate read/stage boundary and commit a direct settings update; assert disable preserves every newer field or fails without overwrite. Supersede enable and disable immediately before success publication; assert the attempt records no success and never produces both success and failure.
+- [ ] **Step 5: Run the transitions/manager RED set.** Run the named tests in `tests/managed_proxy/test_transitions.py` and `tests/managed_proxy/test_manager.py`; expect the stale candidate overwrite and premature success audit to fail for the reviewed implementation.
+- [ ] **Step 6: Implement atomic stage and publication.** Build the disable candidate and baseline in `stage_disable` under one writer. Move success audit insertion, final exact authority validation and in-memory admission publication into one writer checkpoint. Pre-upgrade transitions without the required baseline remain fail closed and require explicit restaging.
+- [ ] **Step 7: Run targeted GREEN and race regressions.** Include ACP reuse, sender-lock cancellation, existing-session allocation, old lease child launch, direct config A→B→A, disable read/stage, success-audit supersession, route restoration, credential repair/journal and Linux/Windows SQLite identity tests.
+- [ ] **Step 8: Run the complete backend/packaging matrix with the rebuilt Windows EXE, frontend unit/lint/typecheck, Chrome Playwright, Ruff/format, Windows and Linux-target mypy, offline lock, shell syntax, tracked-secret and artifact/SQLite scans.** Keep native Linux SQLite, real Linux Docker, elevated Windows and vendor-authenticated evidence explicitly pending.
+- [ ] **Step 9: Commit with `git commit -m "fix: close managed proxy authority boundaries"`.**
 
 ## Final Verification
 
