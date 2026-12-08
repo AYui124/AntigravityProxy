@@ -15,6 +15,7 @@ $oldSeed = $env:PYTHONHASHSEED
 $oldEpoch = $env:SOURCE_DATE_EPOCH
 $oldCache = $env:PYINSTALLER_CONFIG_DIR
 try {
+    & (Join-Path $PSScriptRoot 'fetch-managed-proxy-assets.ps1') -Offline:$Offline
     $cacheMode = @()
     if ($Offline) { $cacheMode = @('--offline') }
     Invoke-Checked uv (@('--cache-dir', '.uv-cache', 'sync', '--locked', '--group', 'windows-build') + $cacheMode)

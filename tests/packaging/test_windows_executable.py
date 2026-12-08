@@ -115,6 +115,7 @@ def test_executable_initializes_serves_and_discovers_external_agy(tmp_path):
                 ).fetchone()
                 assert row == (str(fake), "1.2.3", "ready")
             assert (data / "cli-home/tmp").is_dir()
+            assert not list(data.glob("managed-proxy-*"))
             assert list(install.iterdir()) == [exe]
             # A worker launched with the frozen server's environment reuses its
             # extracted runtime. Check this exact bundle path with a second CLI.
