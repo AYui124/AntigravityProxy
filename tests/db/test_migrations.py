@@ -600,3 +600,70 @@ def test_open_capture_rejects_replaced_sqlite_path(tmp_path, windows_junction_ch
         assert opened == [True]
     finally:
         engine.dispose()
+
+
+def test_open_rejects_aba_path_swap_during_dbapi_open(
+    tmp_path, windows_junction_chain, monkeypatch
+):
+    source, transient = tmp_path / "source", tmp_path / "transient"
+    for directory, owner in ((source, "expected"), (transient, "transient")):
+        settings = Settings(data_dir=directory)
+        run_migrations(settings.database_url)
+        with closing(sqlite3.connect(AppPaths.from_settings(settings).database)) as db:
+            db.execute("CREATE TABLE open_owner (name TEXT NOT NULL)")
+            db.execute("INSERT INTO open_owner VALUES (?)", (owner,))
+            db.commit()
+
+    if os.name == "nt":
+        import _winapi
+
+        selected, junction = windows_junction_chain(source)
+
+        def swap():
+            junction.rmdir()
+            _winapi.CreateJunction(str(transient), str(junction))
+
+        def restore():
+            junction.rmdir()
+            _winapi.CreateJunction(str(source), str(junction))
+
+    else:
+        selected = source
+        parked = tmp_path / "parked"
+
+        def swap():
+            source.rename(parked)
+            transient.rename(source)
+
+        def restore():
+            source.rename(transient)
+            parked.rename(source)
+
+    file = selected / AppPaths.from_data_dir(source).database.name
+    engine = migration_engine(f"sqlite+pysqlite:///{file.as_posix()}")
+    before = file.stat()
+    connect = engine.dialect.connect
+    opened = []
+
+    def open_transient(*args, **kwargs):
+        swap()
+        try:
+            connection = connect(*args, **kwargs)
+            assert connection.execute("SELECT name FROM open_owner").fetchone() == (
+                "transient",
+            )
+        finally:
+            restore()
+        opened.append(True)
+        after = file.stat()
+        assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+        return connection
+
+    monkeypatch.setattr(engine.dialect, "connect", open_transient)
+    try:
+        with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+            with engine.connect() as db:
+                sqlite_database_identity(db)
+        assert opened == [True]
+    finally:
+        engine.dispose()

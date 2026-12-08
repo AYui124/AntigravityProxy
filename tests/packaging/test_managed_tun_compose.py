@@ -406,9 +406,11 @@ async def test_profile_restart_defers_resolver_packets_until_restored(
     from managed_proxy.fakes import Keyring, Network, Platform
 
     from antigravity_proxy.db.models import SystemSetting
+    from antigravity_proxy.db.session import create_engine, session_factory
     from antigravity_proxy.main import create_app
     from antigravity_proxy.managed_proxy.credentials import CredentialStore
     from antigravity_proxy.managed_proxy.probes import TunnelProbes
+    from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
     from antigravity_proxy.managed_proxy.transitions import ConfigTransitions
     from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
     from antigravity_proxy.settings import Settings
@@ -451,9 +453,7 @@ async def test_profile_restart_defers_resolver_packets_until_restored(
             await ConfigTransitions(manager.settings).stage(
                 config, "set", restore_required=False
             )
-        elif saved == "ownership":
-            await ConfigTransitions(manager.settings).set_routes_owned(True)
-        else:
+        elif saved != "ownership":
             if saved == "outage":
                 network.failures.append(ProxyError("proxy_upstream_unreachable"))
             result = await manager.apply(config, None, False)
@@ -461,6 +461,13 @@ async def test_profile_restart_defers_resolver_packets_until_restored(
     if saved == "outage":
         network.failures.append(ProxyError("proxy_upstream_unreachable"))
     if saved == "ownership":
+        # Simulate an interrupted owner after the seed's orderly shutdown.
+        engine = create_engine(Settings(data_dir=tmp_path / "data"))
+        try:
+            settings = ManagedProxySettingsService(session_factory(engine))
+            await ConfigTransitions(settings).mark_routes_owned()
+        finally:
+            await engine.dispose()
         platform.faults["stop"] = "proxy_route_failed"
     if saved == "privilege":
         platform.faults["privilege"] = "proxy_privilege_required"

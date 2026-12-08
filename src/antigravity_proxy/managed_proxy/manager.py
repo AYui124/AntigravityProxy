@@ -209,6 +209,7 @@ class ManagedTunnelManager:
         self._snapshot = ManagedProxySnapshot("starting")
         self._generation = 0
         self._config = ManagedProxyConfig()
+        self._intended_enabled: bool | None = None
         self._password: str | None = None
         self._environment: dict[str, str] = {}
         self._participants: dict[int, FailClosedParticipant] = {}
@@ -218,7 +219,6 @@ class ManagedTunnelManager:
         self._drain_code: ProxyErrorCode = "proxy_lost"
         self._process: TunnelProcess | None = None
         self._exit: asyncio.Task[int] | None = None
-        self._routes_owned: bool | None = None
         self._upstream_ips: tuple[IPAddress, ...] = ()
         self._timer: asyncio.Task[None] | None = None
         self._exit_handler: asyncio.Task[None] | None = None
@@ -342,16 +342,10 @@ class ManagedTunnelManager:
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             self._process = None
-        if transition is not None:
-            replay = await self._transitions.verify_replay(transition)
-            if replay.restore_required:
-                self._routes_owned = True
-        if self._routes_owned is None:
-            self._routes_owned = await self._transitions.routes_owned()
-        if self._routes_owned:
+        restoration = await self._transitions.route_restoration(transition)
+        if restoration is not None:
             await self.platform.stop()
-            await self._transitions.set_routes_owned(False)
-            self._routes_owned = False
+            await self._transitions.retire_routes(restoration)
         self._upstream_ips = ()
 
     def _cancel_timer(self) -> None:
@@ -547,22 +541,21 @@ class ManagedTunnelManager:
             self._snapshot = replace(
                 self._snapshot, checks=ProbeSummary(), helper_version=None
             )
-            if pending is not None or (
-                self._pending_disabled_check is not None and not self._config.enabled
-            ):
-                self._config = (
-                    await self._transitions.commit(pending)
-                    if pending is not None
-                    else await self.settings.get_nonsecret()
-                )
-                if not self._config.enabled:
+            if pending is not None:
+                self._config = await self._transitions.commit(pending)
+                self._intended_enabled = self._config.enabled
+                if not self._intended_enabled:
                     await self._publish_disabled(action)
                     return
             config = await self.settings.get()
-            if not config.enabled:
-                # An enabled recovery needs an explicit disable transition.
+            if not config.enabled and self._intended_enabled is True:
+                # An enabled recovery still needs an explicit disable transition.
                 raise ProxyError(stage)
             self._config = config
+            self._intended_enabled = config.enabled
+            if not config.enabled:
+                await self._publish_disabled(action)
+                return
             password = await self.settings.password_for_config(config)
             stage = "proxy_helper_invalid"
             version = await self.platform.preflight()
@@ -574,8 +567,7 @@ class ManagedTunnelManager:
             )
             stage = "proxy_tun_failed"
             async with self.files.write_config(document) as path:
-                await self._transitions.set_routes_owned(True)
-                self._routes_owned = True
+                await self._transitions.mark_routes_owned()
                 self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
                     assert config.upstream_port is not None
@@ -645,6 +637,7 @@ class ManagedTunnelManager:
                     await self._activate("auto_restore", restored_transition=pending)
                     return
                 self._config = await self.settings.get_nonsecret()
+                self._intended_enabled = self._config.enabled
                 if self._config.enabled:
                     await self._activate("auto_restore")
                 else:
@@ -782,7 +775,7 @@ class ManagedTunnelManager:
             intent = await self._transitions.stage(
                 candidate,
                 mutation,
-                restore_required=self._routes_owned is True,
+                restore_required=False,
                 abandon=abandon,
                 replaces=replaces,
             )
@@ -794,6 +787,7 @@ class ManagedTunnelManager:
                 return self._snapshot
             await self._transitions.write_credential(intent, password)
             self._config = await self._transitions.commit(intent)
+            self._intended_enabled = self._config.enabled
             if not candidate.enabled:
                 self._generation += 1
                 await self._publish_disabled(action)

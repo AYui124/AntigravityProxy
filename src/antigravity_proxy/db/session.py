@@ -1,11 +1,14 @@
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, Connection, Engine, event, make_url
 from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy.engine.interfaces import AdaptedConnection
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -14,14 +17,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from antigravity_proxy.db.sqlite_file import SQLiteIdentityError as SQLiteIdentityError
+from antigravity_proxy.db.sqlite_file import verify_sqlite_file
 from antigravity_proxy.paths import ensure_private_data_dir, frozen_root
 from antigravity_proxy.settings import Settings
 
 _SQLITE_IDENTITY = "antigravity_proxy.sqlite_identity"
-
-
-class SQLiteIdentityError(RuntimeError):
-    pass
 
 
 def _file_id(path: Path) -> tuple[int, int]:
@@ -70,6 +71,19 @@ def sqlite_database_identity(
     return identity
 
 
+def _verify_open_file(
+    connection: sqlite3.Connection | AdaptedConnection, identity: SQLiteDatabaseIdentity
+) -> None:
+    if isinstance(connection, AdaptedConnection):
+
+        async def verify(driver: aiosqlite.Connection) -> None:
+            await driver._execute(verify_sqlite_file, driver._conn, identity.file_id)
+
+        connection.run_async(verify)
+    else:
+        verify_sqlite_file(connection, identity.file_id)
+
+
 def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
     @event.listens_for(engine, "do_connect")
     def before_open(
@@ -113,6 +127,7 @@ def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
                     raise SQLiteIdentityError(
                         "SQLite file identity changed during open"
                     )
+                _verify_open_file(connection, actual)
                 actual.verify()
             elif expected is not None:
                 raise SQLiteIdentityError("SQLite file identity unavailable")

@@ -541,7 +541,7 @@ async def stage_interrupted_disable(rig):
     await rig.settings.update(
         config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
     )
-    await transitions.set_routes_owned(True)
+    await transitions.mark_routes_owned()
     await transitions.stage(config(enabled=False), "unchanged", restore_required=True)
     return transitions
 
@@ -772,7 +772,9 @@ async def test_unreadable_start_preserves_staged_route_restoration(
     rig = Rig(database, tmp_path)
     transitions = await stage_interrupted_disable(rig)
     # A crash can leave the disable intent after retiring the route ownership row.
-    await transitions.set_routes_owned(False)
+    async with database.begin() as db:
+        marker = await db.get(SystemSetting, "managed_proxy.route_ownership")
+        await db.delete(marker)
     calls = []
 
     async def unreadable(_):
@@ -1276,7 +1278,7 @@ async def test_stale_transition_replay_cannot_restore_routes(
     rig = Rig(database, tmp_path)
     transitions = ConfigTransitions(rig.settings)
     if route_marker:
-        await transitions.set_routes_owned(True)
+        await transitions.mark_routes_owned()
     await stage_stale_transition(rig, database)
     try:
         await rig.manager.start()
@@ -1319,7 +1321,7 @@ async def test_clear_password_does_not_rebind_stale_transition_candidate(
         ).phase == "ready"
         stale = await stage_stale_transition(rig, database)
         cleared = await rig.manager.clear_password()
-        assert cleared.phase == "suspended"
+        assert cleared.phase == "error"
         assert cleared.error_code == "proxy_secret_unavailable"
         assert (await rig.manager.desired_config()).upstream_host == "saved.example"
         assert rig.keyring.value == "retained credential"
@@ -1328,6 +1330,9 @@ async def test_clear_password_does_not_rebind_stale_transition_candidate(
         async with database() as db:
             row = await db.get(SystemSetting, "managed_proxy.transition")
             assert row.value["operation_id"] == stale.operation_id
+            assert (
+                await db.get(SystemSetting, "managed_proxy.route_ownership") is not None
+            )
     finally:
         await rig.manager.close()
 
@@ -1402,5 +1407,110 @@ async def test_audit_identity_failure_returns_structured_upstream_result(
         )
         assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
         assert (await rig.manager.status()).phase == "suspended"
+    finally:
+        await rig.manager.close()
+
+
+async def invalidate_restore_transition(database):
+    async with database.begin() as db:
+        row = await db.get(SystemSetting, "managed_proxy.transition")
+        binding = row.value["credential_binding"]
+        different = "0" if binding["data_dir_fingerprint"] != "0" * 64 else "1"
+        row.value = row.value | {
+            "credential_binding": binding | {"data_dir_fingerprint": different * 64}
+        }
+
+
+async def test_failed_restore_does_not_replay_cached_claim_after_binding_drift(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await stage_interrupted_disable(rig)
+    rig.platform.faults["stop"] = "proxy_route_failed"
+    try:
+        await rig.manager.start()
+        assert (await rig.manager.status()).error_code == "proxy_route_failed"
+        assert rig.platform.events.count("restored") == 1
+        await invalidate_restore_transition(database)
+        del rig.platform.faults["stop"]
+
+        assert (await rig.manager.retry()).error_code == "proxy_secret_unavailable"
+        assert rig.platform.events.count("restored") == 1
+        assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        async with database() as db:
+            assert (
+                await db.get(SystemSetting, "managed_proxy.route_ownership") is not None
+            )
+    finally:
+        await rig.manager.close()
+
+
+async def test_restore_does_not_retire_marker_after_binding_drift_during_stop(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await stage_interrupted_disable(rig)
+    stop = rig.platform.stop
+
+    async def stop_and_lose_binding():
+        await stop()
+        await invalidate_restore_transition(database)
+
+    monkeypatch.setattr(rig.platform, "stop", stop_and_lose_binding)
+    try:
+        await rig.manager.start()
+        assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        async with database() as db:
+            assert (
+                await db.get(SystemSetting, "managed_proxy.route_ownership") is not None
+            )
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("recovery", ["timer", "retry"])
+async def test_disabled_intent_recovers_after_audit_identity_failure(
+    database, tmp_path, monkeypatch, recovery
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    assert rig.manager.network_admission()[1] is None
+    guard = rig.settings.audit._write_guard
+    record = rig.settings.audit.record
+    completed = asyncio.Event()
+    audited = []
+
+    async def unavailable_identity(db):
+        connection = await db.connection()
+        key = "antigravity_proxy.sqlite_identity"
+        identity = connection.info.pop(key)
+        try:
+            await guard(db)
+        finally:
+            connection.info[key] = identity
+
+    async def observe(action, outcome, **fields):
+        await record(action, outcome, **fields)
+        if action in {"auto_restore", "retry"}:
+            audited.append(outcome)
+            completed.set()
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(rig.settings.audit, "_write_guard", unavailable_identity)
+            probe = await rig.manager.test_upstream(config(), "test credential")
+        assert probe.error_code == "proxy_secret_unavailable"
+        assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        monkeypatch.setattr(rig.settings.audit, "record", observe)
+        if recovery == "timer":
+            await asyncio.wait_for(rig.clock.tick(30), 5)
+            await asyncio.wait_for(completed.wait(), 5)
+        else:
+            await rig.manager.retry()
+        assert audited == ["success"]
+        snapshot = await rig.phase("disabled")
+        assert snapshot.error_code is None
+        assert rig.manager.network_admission()[1] is None
+        assert not rig.platform.processes
     finally:
         await rig.manager.close()

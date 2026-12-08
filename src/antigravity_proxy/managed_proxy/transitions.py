@@ -1,9 +1,11 @@
 """Durable, non-secret intent spanning the keyring and SQLite transactions."""
 
+from dataclasses import dataclass
 from typing import Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.db.models import SystemSetting
@@ -47,6 +49,20 @@ class Transition(BaseModel):
         return self
 
 
+class _RouteOwner(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    owned: Literal[True] = True
+    operation_id: str
+    credential_binding: CredentialBinding
+
+
+@dataclass(frozen=True)
+class RouteRestoration:
+    binding: CredentialBinding
+    owner: _RouteOwner | None
+
+
 class ConfigTransitions:
     def __init__(self, settings: ManagedProxySettingsService):
         self.settings = settings
@@ -60,22 +76,66 @@ class ConfigTransitions:
 
     async def routes_owned(self) -> bool:
         async with self.settings.factory() as db:
-            await self.settings.verify_database(db)
-            if await db.get(SystemSetting, _ROUTES) is None:
-                return False
-            # A suspect transition cannot authorize replay of an adjacent
-            # ownership marker. Local in-memory ownership is handled separately.
-            await self._pending(db)
-            return True
+            binding = await self.settings.credential_binding(db)
+            return await self._route_owner(db, binding) is not None
 
-    async def set_routes_owned(self, owned: bool) -> None:
+    async def mark_routes_owned(self) -> None:
         # The obligation survives even after a successful enable has removed
-        # its config transition. Presence alone means restore before admission.
+        # its config transition.
         async with self.settings.writer() as db:
+            binding = await self.settings.credential_binding(db)
+            await self._pending(db)
+            if await self._route_owner(db, binding) is not None:
+                raise ProxyError("proxy_route_failed")
+            owner = _RouteOwner(operation_id=uuid4().hex, credential_binding=binding)
+            db.add(SystemSetting(key=_ROUTES, value=owner.model_dump()))
+
+    @staticmethod
+    async def _route_owner(
+        db: AsyncSession, binding: CredentialBinding
+    ) -> _RouteOwner | None:
+        row = await db.get(SystemSetting, _ROUTES)
+        if row is None:
+            return None
+        try:
+            owner = _RouteOwner.model_validate(row.value)
+            if owner.credential_binding == binding:
+                return owner
+        except ValidationError:
+            pass
+        raise StaleTransition()
+
+    async def route_restoration(
+        self, intent: Transition | None
+    ) -> RouteRestoration | None:
+        async with self.settings.factory() as db:
+            await self.settings.verify_database(db)
+            await db.execute(text("BEGIN"))
+            binding = await self.settings.credential_binding(db)
+            owner = await self._route_owner(db, binding)
+            if intent is None:
+                try:
+                    current = await self._pending(db)
+                except StaleTransition:
+                    if owner is None:
+                        return None
+                    raise
+            else:
+                _, current = await self._owned(db, intent)
+            if owner is not None or (current is not None and current.restore_required):
+                return RouteRestoration(binding, owner)
+            return None
+
+    async def retire_routes(self, restoration: RouteRestoration) -> None:
+        async with self.settings.writer() as db:
+            binding = await self.settings.credential_binding(db)
+            if binding != restoration.binding:
+                raise StaleTransition()
+            await self._pending(db)
+            if await self._route_owner(db, binding) != restoration.owner:
+                raise SupersededTransition()
             row = await db.get(SystemSetting, _ROUTES)
-            if row is None and owned:
-                db.add(SystemSetting(key=_ROUTES, value={"owned": True}))
-            elif row is not None and not owned:
+            if row is not None:
                 await db.delete(row)
 
     @staticmethod
@@ -141,6 +201,7 @@ class ConfigTransitions:
                     ):
                         raise ProxyError("proxy_secret_unavailable")
                     restore_required |= previous.restore_required
+            restore_required |= await self._route_owner(db, binding) is not None
             intent = Transition(
                 operation_id=uuid4().hex,
                 candidate=values,
@@ -170,11 +231,6 @@ class ConfigTransitions:
         if current.password_action != intent.password_action:
             raise SupersededTransition()
         return row, current
-
-    async def verify_replay(self, intent: Transition) -> Transition:
-        async with self.settings.factory() as db:
-            _, current = await self._owned(db, intent)
-            return current
 
     async def write_credential(self, intent: Transition, password: str | None) -> None:
         if intent.password_action == "unchanged":
