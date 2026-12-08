@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -691,43 +690,21 @@ def test_open_rejects_aba_path_swap_during_dbapi_open(
 
 
 @pytest.mark.parametrize("component", ["device", "inode"])
-def test_linux_identity_requires_actual_device_and_inode(
-    tmp_path, monkeypatch, component
-):
+def test_linux_identity_requires_actual_device_and_inode(tmp_path, component):
     file = tmp_path / "main.db"
-    with closing(sqlite3.connect(file)) as connection, file.open("rb") as descriptor:
+    file.touch()
+    with file.open("rb") as descriptor:
         stat_result = file.stat()
         expected = (
             stat_result.st_dev + (component == "device"),
             stat_result.st_ino + (component == "inode"),
         )
 
-        def vfs_lookup_matches_opened_file(_db, database, operation, output):
-            assert (database, operation) == (b"main", 20)
-            output._obj.value = 0
-            return 0
-
-        monkeypatch.setattr(
-            sqlite_file,
-            "sys",
-            SimpleNamespace(
-                platform="linux",
-                implementation=sys.implementation,
-                version_info=sys.version_info,
-            ),
-        )
-        monkeypatch.setattr(
-            sqlite_file, "_file_control", lambda: vfs_lookup_matches_opened_file
-        )
-        sqlite_file.verify_sqlite_file(
-            connection,
-            (stat_result.st_dev, stat_result.st_ino),
-            descriptor=descriptor.fileno(),
+        sqlite_file._verify_descriptors(
+            [descriptor.fileno()], (stat_result.st_dev, stat_result.st_ino)
         )
         with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
-            sqlite_file.verify_sqlite_file(
-                connection, expected, descriptor=descriptor.fileno()
-            )
+            sqlite_file._verify_descriptors([descriptor.fileno()], expected)
 
 
 @pytest.mark.skipif(
@@ -744,3 +721,57 @@ def test_linux_dbapi_open_compares_actual_descriptor(tmp_path, component):
     expected = (actual[0] + (component == "device"), actual[1] + (component == "inode"))
     with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
         sqlite_file.connect_linux(lambda: sqlite3.connect(file), expected)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="requires the actual SQLite Unix VFS"
+)
+def test_linux_dbapi_open_verifies_parked_descriptor(tmp_path):
+    file = tmp_path / "main.db"
+    with closing(sqlite3.connect(file)) as seed:
+        seed.execute("CREATE TABLE data(value INTEGER)")
+        seed.execute("INSERT INTO data VALUES (17)")
+        seed.commit()
+    info = file.stat()
+    expected = info.st_dev, info.st_ino
+
+    def connect(identity=expected):
+        return sqlite_file.connect_linux(lambda: sqlite3.connect(file), identity)
+
+    with closing(connect()) as holding:
+        holding.execute("BEGIN IMMEDIATE")
+        with closing(connect()) as parked:
+            assert parked.execute("SELECT value FROM data").fetchone() == (17,)
+        # The held POSIX lock causes Unix VFS xClose to park the second fd.
+        # xOpen can take that fd out of the inode's unused list without open(2).
+        with closing(connect()) as reused:
+            assert reused.execute("SELECT value FROM data").fetchone() == (17,)
+        with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+            connect((expected[0], expected[1] + 1))
+
+
+@pytest.mark.parametrize(
+    "evidence", ["selected", "wrong", "closed", "ambiguous", "absent"]
+)
+def test_unix_selected_handle_requires_single_matching_descriptor(tmp_path, evidence):
+    original = tmp_path / "expected.db"
+    other = tmp_path / "other.db"
+    original.touch()
+    other.touch()
+    info = original.stat()
+    expected = info.st_dev, info.st_ino
+    with original.open("rb") as good, other.open("rb") as wrong:
+        with original.open("rb") as closing_file:
+            closed = closing_file.fileno()
+        observed = {
+            "selected": [good.fileno()],
+            "wrong": [wrong.fileno()],
+            "closed": [closed],
+            "ambiguous": [good.fileno(), wrong.fileno()],
+            "absent": [],
+        }[evidence]
+        if evidence == "selected":
+            sqlite_file._verify_descriptors(observed, expected)
+        else:
+            with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+                sqlite_file._verify_descriptors(observed, expected)

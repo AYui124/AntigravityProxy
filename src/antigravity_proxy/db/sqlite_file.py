@@ -46,11 +46,22 @@ class _SQLiteVFS(ctypes.Structure):
     ]
 
 
-_linux_open_lock = Lock()
+class _SQLiteFileMethods(ctypes.Structure):
+    # Initial members of the public sqlite3_io_methods ABI.
+    _fields_ = [
+        ("version", ctypes.c_int),
+        ("methods_before_size", ctypes.c_void_p * 5),
+        ("file_size", ctypes.c_void_p),
+    ]
+
+
+class _SQLiteFile(ctypes.Structure):
+    _fields_ = [("methods", ctypes.POINTER(_SQLiteFileMethods))]
+
+
+_linux_hook_lock = Lock()
 _linux_capture = local()
-_OPEN = ctypes.CFUNCTYPE(
-    ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, use_errno=True
-)
+_FSTAT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, use_errno=True)
 
 
 @cache
@@ -116,9 +127,8 @@ def _descriptor_id(descriptor: int) -> tuple[int, int] | None:
 
 
 @cache
-def _linux_open_hook() -> Any:
-    # SQLite's public version-3 Unix VFS API can observe the actual open(2)
-    # it uses, with no private unixFile layout or pathname identity lookup.
+def _linux_fstat_hook() -> Any:
+    # Observe fstat(2) on the particular sqlite3_file selected by SQLite.
     find = _sqlite_library().sqlite3_vfs_find
     find.argtypes = [ctypes.c_char_p]
     find.restype = ctypes.POINTER(_SQLiteVFS)
@@ -135,30 +145,57 @@ def _linux_open_hook() -> Any:
     set_call = ctypes.CFUNCTYPE(
         ctypes.c_int, ctypes.POINTER(_SQLiteVFS), ctypes.c_char_p, ctypes.c_void_p
     )(set_address)
-    original_address = get_call(vfs, b"open")
+    original_address = get_call(vfs, b"fstat")
     if not original_address:
         raise SQLiteIdentityError("SQLite file identity unavailable")
-    original = _OPEN(original_address)
+    original = _FSTAT(original_address)
 
-    @_OPEN
-    def observe(path: bytes, flags: int, mode: int) -> int:
-        descriptor = original(path, flags, mode)
+    @_FSTAT
+    def observe(descriptor: int, buffer: int) -> int:
+        result = original(descriptor, buffer)
         capture = getattr(_linux_capture, "descriptors", None)
-        if descriptor >= 0 and capture is not None:
-            saved_errno = ctypes.get_errno()
-            try:
-                if (identity := _descriptor_id(descriptor)) is not None:
-                    capture.append((descriptor, identity))
-            except OSError:
-                capture.append((descriptor, None))
-            finally:
-                ctypes.set_errno(saved_errno)
-        return descriptor
+        if result == 0 and capture is not None:
+            capture.append(descriptor)
+        return result
 
-    if set_call(vfs, b"open", ctypes.cast(observe, ctypes.c_void_p)) != 0:
+    if set_call(vfs, b"fstat", ctypes.cast(observe, ctypes.c_void_p)) != 0:
         raise SQLiteIdentityError("SQLite file identity unavailable")
     # The C callback remains installed. The cached reference owns its lifetime.
     return observe
+
+
+def _verify_descriptors(descriptors: list[int], expected: tuple[int, int]) -> None:
+    try:
+        if len(descriptors) == 1 and _descriptor_id(descriptors[0]) == expected:
+            return
+    except OSError:
+        pass
+    raise SQLiteIdentityError("SQLite file identity could not be verified")
+
+
+def _verify_linux_file(control: Any, db: int, expected: tuple[int, int]) -> None:
+    file = ctypes.POINTER(_SQLiteFile)()
+    # SQLITE_FCNTL_FILE_POINTER returns the public sqlite3_file for main.
+    if control(db, b"main", 7, ctypes.byref(file)) != 0 or not file:
+        raise SQLiteIdentityError("SQLite file identity unavailable")
+    methods = file.contents.methods
+    if not methods or not methods.contents.file_size:
+        raise SQLiteIdentityError("SQLite file identity unavailable")
+    file_size = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.POINTER(_SQLiteFile), ctypes.POINTER(ctypes.c_int64)
+    )(methods.contents.file_size)
+    with _linux_hook_lock:
+        _linux_fstat_hook()
+    descriptors: list[int] = []
+    _linux_capture.descriptors = descriptors
+    try:
+        # Unix xFileSize calls fstat on the fd it actually uses, including
+        # an fd reused from SQLite's parked-descriptor list.
+        if file_size(file, ctypes.byref(ctypes.c_int64())) != 0:
+            raise SQLiteIdentityError("SQLite file identity unavailable")
+    finally:
+        del _linux_capture.descriptors
+    _verify_descriptors(descriptors, expected)
 
 
 def connect_linux(
@@ -167,52 +204,33 @@ def connect_linux(
     _require_supported_python()
     if sys.platform != "linux":
         raise SQLiteIdentityError("SQLite file identity unavailable")
-    with _linux_open_lock:
-        try:
-            _linux_open_hook()
-        except (AttributeError, OSError):
-            raise SQLiteIdentityError("SQLite file identity unavailable") from None
-        descriptors: list[tuple[int, tuple[int, int] | None]] = []
-        _linux_capture.descriptors = descriptors
-        try:
-            connection = connect()
-        finally:
-            del _linux_capture.descriptors
-        try:
-            if len(descriptors) == 1:
-                ((descriptor, captured),) = descriptors
-                if captured == expected:
-                    verify_sqlite_file(connection, expected, descriptor=descriptor)
-                    return connection
-            raise SQLiteIdentityError("SQLite file identity could not be verified")
-        except (OSError, SQLiteIdentityError):
-            connection.close()
-            raise
+    connection = connect()
+    try:
+        verify_sqlite_file(connection, expected)
+    except SQLiteIdentityError:
+        connection.close()
+        raise
+    return connection
 
 
 def verify_sqlite_file(
     connection: sqlite3.Connection,
     expected: tuple[int, int],
-    *,
-    descriptor: int | None = None,
 ) -> None:
     _require_supported_python()
     if type(connection) is not sqlite3.Connection:
-        raise SQLiteIdentityError("SQLite file identity unavailable")
-    if sys.platform == "linux":
-        try:
-            if descriptor is not None and _descriptor_id(descriptor) == expected:
-                return
-        except OSError:
-            pass
-        raise SQLiteIdentityError("SQLite file identity could not be verified")
-    if sys.platform != "win32":
         raise SQLiteIdentityError("SQLite file identity unavailable")
     db = _ConnectionHead.from_address(id(connection)).db
     if not db:
         raise SQLiteIdentityError("SQLite file identity unavailable")
     try:
-        if _windows_file_id(_file_control(), db) == expected:
+        if sys.platform == "linux":
+            _verify_linux_file(_file_control(), db, expected)
+            return
+        if (
+            sys.platform == "win32"
+            and _windows_file_id(_file_control(), db) == expected
+        ):
             return
     except (AttributeError, OSError):
         raise SQLiteIdentityError("SQLite file identity unavailable") from None

@@ -38,7 +38,7 @@ _PENDING_KEY = "managed_proxy.pending_password"
 _INSTALLATION_KEY = "managed_proxy.installation"
 REPAIR_KEY = "managed_proxy.credential_repair_required"
 TRANSITION_KEY = "managed_proxy.transition"
-PasswordGuard = Callable[[AsyncSession], Awaitable[None]]
+PasswordGuard = Callable[[AsyncSession], Awaitable[str]]
 
 
 class _PendingPassword(BaseModel):
@@ -48,6 +48,7 @@ class _PendingPassword(BaseModel):
     action: PasswordAction
     was_present: bool
     credential_binding: CredentialBinding | None = None
+    config_generation: str | None = None
     # Old journals can be displayed and retried, but never prove a mutation.
     installation_id: str | None = None
 
@@ -256,7 +257,11 @@ class ManagedProxySettingsService(ResourceService):
         return config
 
     async def _complete(
-        self, db: AsyncSession, row: SystemSetting, action: PasswordAction
+        self,
+        db: AsyncSession,
+        row: SystemSetting,
+        action: PasswordAction,
+        generation: str | None = None,
     ) -> None:
         values = _validate(row.value).stored_values()
         values["password_secret_ref"] = (
@@ -264,7 +269,7 @@ class ManagedProxySettingsService(ResourceService):
         )
         row.value = values
         add_event(db, action, "success")
-        await self._set_config_generation(db, uuid4().hex)
+        await self._set_config_generation(db, generation or uuid4().hex)
 
     async def _credential_context(
         self, db: AsyncSession
@@ -342,7 +347,7 @@ class ManagedProxySettingsService(ResourceService):
                 pending.action == "password_set" and not pending.was_present and present
             )
         if proved:
-            await self._complete(db, row, pending.action)
+            await self._complete(db, row, pending.action, pending.config_generation)
         elif explicit_retry:
             add_event(
                 db, pending.action, "failure", error_code="proxy_secret_unavailable"
@@ -359,8 +364,7 @@ class ManagedProxySettingsService(ResourceService):
         try:
             await self.ensure_credential_binding()
             async with self.writer() as db:
-                if guard is not None:
-                    await guard(db)
+                generation = await guard(db) if guard is not None else None
                 row = await self._row(db)
                 _validate(row.value)
                 if action == "password_cleared":
@@ -378,13 +382,14 @@ class ManagedProxySettingsService(ResourceService):
                 if action == "password_cleared" and not was_present:
                     if _validate(row.value).password_configured:
                         raise ProxyError("proxy_secret_unavailable")
-                    await self._complete(db, row, action)
+                    await self._complete(db, row, action, generation)
                     return
                 pending = _PendingPassword(
                     operation_id=uuid4().hex,
                     action=action,
                     was_present=was_present,
                     credential_binding=binding,
+                    config_generation=generation,
                 )
                 db.add(
                     SystemSetting(
@@ -425,7 +430,7 @@ class ManagedProxySettingsService(ResourceService):
                     repair = await db.get(SystemSetting, REPAIR_KEY)
                     if repair is not None:
                         await db.delete(repair)
-                await self._complete(db, row, action)
+                await self._complete(db, row, action, pending.config_generation)
                 await db.delete(marker)
             return
         except SupersededTransition:

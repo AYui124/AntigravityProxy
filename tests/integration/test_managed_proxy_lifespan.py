@@ -11,6 +11,7 @@ from antigravity_proxy.acp.session import AcpRuntimeError
 from antigravity_proxy.agy.process_registry import AgyLaunchImage
 from antigravity_proxy.agy.types import AgyInstallation
 from antigravity_proxy.api.errors import DomainError
+from antigravity_proxy.db.models import ApiKey, Workspace
 from antigravity_proxy.main import create_app
 from antigravity_proxy.managed_proxy import credentials
 from antigravity_proxy.managed_proxy.windows_firewall import (
@@ -18,7 +19,33 @@ from antigravity_proxy.managed_proxy.windows_firewall import (
     VerifiedAgy,
     WindowsGuard,
 )
+from antigravity_proxy.scheduler.models import SchedulerError, TaskSpec
+from antigravity_proxy.services.workspaces import ResolvedWorkspace
 from antigravity_proxy.settings import Settings
+
+
+@pytest.mark.asyncio
+async def test_scheduler_rejects_work_after_out_of_band_config_commit(tmp_path):
+    platform = Platform()
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), [])
+    async with app.router.lifespan_context(app):
+        manager = app.state.managed_proxy
+        scheduler = app.state.scheduler
+        await scheduler.set_suspended(None, owner="readiness")
+        async with manager.settings.factory.begin() as db:
+            db.add(ApiKey(id="key", name="test", prefix="test", key_hash="unused"))
+            db.add(Workspace(id="work", name="work", path=str(tmp_path)))
+        spec = TaskSpec(
+            "request",
+            "key",
+            ResolvedWorkspace("work", "work", tmp_path, tmp_path),
+            "responses",
+            "discard",
+        )
+        await manager.settings.update({"upstream_host": "replacement.example"})
+        with pytest.raises(SchedulerError, match="^proxy_configuration_error$"):
+            await scheduler.submit(spec)
+        assert not scheduler.snapshot().queued and not scheduler.snapshot().running
 
 
 @pytest.mark.asyncio

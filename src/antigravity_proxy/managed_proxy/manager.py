@@ -40,6 +40,7 @@ from antigravity_proxy.managed_proxy.types import (
     ProxyDatabaseIdentityError,
     ProxyError,
     ProxyErrorCode,
+    SupersededTransition,
 )
 
 logger = logging.getLogger(__name__)
@@ -209,6 +210,7 @@ class ManagedTunnelManager:
         self._pending_disabled_check: Callable[[], Awaitable[None]] | None = None
         self._snapshot = ManagedProxySnapshot("starting")
         self._generation = 0
+        self._admitted: RouteState | None = None
         self._config = ManagedProxyConfig()
         self._intended_enabled: bool | None = None
         self._password: str | None = None
@@ -274,43 +276,84 @@ class ManagedTunnelManager:
     async def acquire(self, purpose: AgyPurpose) -> AsyncIterator[AgyExecutionLease]:
         if purpose not in get_args(AgyPurpose):
             raise ProxyError("proxy_configuration_error")
-        generation, denial = self.network_admission()
-        if denial:
-            raise ProxyError(denial)
-        lease = AgyExecutionLease(
-            generation,
-            self._environment.copy(),
-            self._environment.get("HTTP_PROXY"),
-            self.fence_generation,
-        )
-        self._leases.add(lease)
+        lease: AgyExecutionLease | None = None
         try:
+            async with self._durable_admission() as generation:
+                lease = AgyExecutionLease(
+                    generation,
+                    self._environment.copy(),
+                    self._environment.get("HTTP_PROXY"),
+                    self.fence_generation,
+                )
+                self._leases.add(lease)
+            lease.check()
             yield lease
         finally:
-            originating_loss = lease.loss_code
-            lease._revoke("proxy_lost")
-            try:
-                await _finish(lease._drain())
-            except Exception:
-                if originating_loss:
-                    raise ProxyError(originating_loss) from None
-                raise
-            self._leases.discard(lease)
+            if lease is not None:
+                originating_loss = lease.loss_code
+                lease._revoke("proxy_lost")
+                try:
+                    await _finish(lease._drain())
+                except Exception:
+                    if originating_loss:
+                        raise ProxyError(originating_loss) from None
+                    raise
+                self._leases.discard(lease)
 
-    def fence_generation(self, generation: int, code: ProxyErrorCode) -> None:
+    async def verify_admission(self) -> int:
+        async with self._durable_admission() as generation:
+            return generation
+
+    @asynccontextmanager
+    async def _durable_admission(self) -> AsyncIterator[int]:
+        state = self._admitted
+        generation, denial = self.network_admission()
+        if denial is not None or state is None:
+            raise ProxyError(denial or "proxy_lost")
+        try:
+            async with self._transitions.admission(state):
+                if self._admitted is not state or self.network_admission() != (
+                    generation,
+                    None,
+                ):
+                    raise ProxyError("proxy_lost")
+                yield generation
+        except Exception as exc:
+            code = exc.code if isinstance(exc, ProxyError) else "proxy_lost"
+            if self._admitted is state:
+                self.fence_generation(generation, code, expected_routes=state)
+            raise ProxyError(code) from None
+
+    def fence_generation(
+        self,
+        generation: int,
+        code: ProxyErrorCode,
+        *,
+        expected_routes: RouteState | None = None,
+    ) -> None:
         """Close sibling admission now. Drain outside the detecting child's stack."""
-        if self._generation != generation or self._snapshot.phase != "ready":
+        if self._generation != generation or self._snapshot.phase not in {
+            "ready",
+            "disabled",
+        }:
             return
         self._fence("degraded", code)
-        self._exit_handler = asyncio.create_task(self._guard_lost(generation, code))
+        self._exit_handler = asyncio.create_task(
+            self._guard_lost(generation, code, expected_routes)
+        )
 
-    async def _guard_lost(self, generation: int, code: ProxyErrorCode) -> None:
+    async def _guard_lost(
+        self, generation: int, code: ProxyErrorCode, expected_routes: RouteState | None
+    ) -> None:
         async with self._lock:
             if self._generation == generation and self._snapshot.phase == "degraded":
-                await self._fail(ProxyError(code), code)
+                await self._fail(
+                    ProxyError(code), code, expected_routes=expected_routes
+                )
                 self._arm_timer()
 
     def _fence(self, phase: TunnelPhase, code: ProxyErrorCode | None) -> None:
+        self._admitted = None
         if self._snapshot.phase in {"ready", "disabled"}:
             self._pending.update(self._participants)
             self._drain_generation = self._generation
@@ -339,19 +382,36 @@ class ManagedTunnelManager:
         if any(isinstance(result, BaseException) for result in results):
             raise ProxyError("proxy_lost")
         self._leases.difference_update(leases)
+        if expected_routes is not None and expected_routes.owner is None:
+            self._upstream_ips = ()
+            return
+
+        stop_started = False
+
+        async def stop() -> None:
+            nonlocal stop_started
+            stop_started = True
+            await self._reap_process()
+            await self.platform.stop()
+
+        try:
+            await _finish(
+                self._transitions.restore_routes(transition, expected_routes, stop)
+            )
+        finally:
+            if not stop_started:
+                # We still own a local child even if the durable evidence can
+                # no longer authorize restoring the shared routes.
+                await _finish(self._reap_process())
+        self._upstream_ips = ()
+
+    async def _reap_process(self) -> None:
         if self._process is not None:
             exit_task, self._exit = self._exit, None
             await self._process.terminate()
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             self._process = None
-        restoration = await self._transitions.route_restoration(
-            transition, expected_routes
-        )
-        if restoration is not None:
-            await self.platform.stop()
-            await self._transitions.retire_routes(restoration)
-        self._upstream_ips = ()
 
     def _cancel_timer(self) -> None:
         timer, self._timer = self._timer, None
@@ -413,7 +473,12 @@ class ManagedTunnelManager:
             self._exit_handler = asyncio.create_task(self._helper_lost(task))
 
     async def _launch(
-        self, path: Path, addresses: tuple[IPAddress, ...], port: int, state: RouteState
+        self,
+        path: Path,
+        addresses: tuple[IPAddress, ...],
+        port: int,
+        state: RouteState,
+        retired: Callable[[], None],
     ) -> None:
         accepting = True
 
@@ -424,13 +489,21 @@ class ManagedTunnelManager:
             self._process = process
             self._exit.add_done_callback(self._on_exit)
 
+        async def interrupted() -> None:
+            nonlocal accepting
+            accepting = False
+            await self._reap_process()
+            await self.platform.stop()
+
         try:
             await self.platform.start(
                 path,
                 addresses,
                 claim,
                 upstream_port=port,
-                route_mutation=lambda: self._transitions.native_launch(state),
+                route_mutation=lambda: self._transitions.native_launch(
+                    state, interrupted, retired
+                ),
             )
         finally:
             # Native creation can finish later, even while stop() is joining it.
@@ -525,25 +598,37 @@ class ManagedTunnelManager:
         self._snapshot = replace(
             self._snapshot, checks=checks, last_failure_at=datetime.now(UTC)
         )
-        if (
-            expected_routes is not None and expected_routes.owner is None
-        ) or await self._restore_routes(expected_routes=expected_routes):
+        if await self._restore_routes(expected_routes=expected_routes):
             self._snapshot = replace(self._snapshot, phase="suspended")
         await self._record("fail_closed", self._snapshot.error_code)
 
-    async def _publish_disabled(self, action: ProxyAuditAction | None = None) -> None:
+    async def _publish_disabled(
+        self, state: RouteState, action: ProxyAuditAction | None = None
+    ) -> None:
+        if (
+            state.config.enabled
+            or state.owner is not None
+            or state.transition is not None
+        ):
+            raise ProxyError("proxy_lost")
         if self._pending_disabled_check is not None:
-            await self._transitions.require_disabled()
+            async with self._transitions.admission(state):
+                pass
             await self._pending_disabled_check()
-        # Re-read intent after the asynchronous check, just before opening admission.
-        await self._transitions.require_disabled()
         if action is not None:
             await self._record(action, None)
-            await self._transitions.require_disabled()
-        self._snapshot = replace(
-            self._snapshot, phase="disabled", error_code=None, checks=ProbeSummary()
-        )
-        self._pending_disabled_check = None
+        try:
+            async with self._transitions.admission(state):
+                self._snapshot = replace(
+                    self._snapshot,
+                    phase="disabled",
+                    error_code=None,
+                    checks=ProbeSummary(),
+                )
+                self._admitted = state
+                self._pending_disabled_check = None
+        except SupersededTransition:
+            raise ProxyError("proxy_lost") from None
 
     async def _activate(
         self, action: ProxyAuditAction, *, restored_transition: Transition | None = None
@@ -571,12 +656,7 @@ class ManagedTunnelManager:
                 self._config = state.config
                 self._intended_enabled = self._config.enabled
                 if not self._intended_enabled:
-                    await self._publish_disabled(action)
-                    return
-            elif self._intended_enabled is False:
-                self._config = await self.settings.get_nonsecret()
-                if not self._config.enabled:
-                    await self._publish_disabled(action)
+                    await self._publish_disabled(state, action)
                     return
             if state is None:
                 state = await self._transitions.prepare_launch()
@@ -587,9 +667,14 @@ class ManagedTunnelManager:
             self._config = config
             self._intended_enabled = config.enabled
             if not config.enabled:
-                await self._publish_disabled(action)
+                await self._publish_disabled(state, action)
                 return
             launch = self._transitions.launch_authorization(state)
+
+            def retired() -> None:
+                nonlocal state
+                state = replace(launch, owner=None)
+
             password = await self._transitions.launch_password(state)
             stage = "proxy_helper_invalid"
             version = await self.platform.preflight()
@@ -606,7 +691,9 @@ class ManagedTunnelManager:
                 self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
                     assert config.upstream_port is not None
-                    await self._launch(path, addresses, config.upstream_port, state)
+                    await self._launch(
+                        path, addresses, config.upstream_port, launch, retired
+                    )
                     if self._process is None or self._exit is None:
                         raise ProxyError("proxy_tun_failed")
                     await self._alive(self._process.wait_ready())
@@ -621,27 +708,25 @@ class ManagedTunnelManager:
                 raise ProxyError("proxy_lost")
             await self._transitions.verify_launch(state)
             await self._record(action, None)
-            await self._transitions.verify_launch(state)
-            if self._exit.done():
-                # Verification succeeded, then the helper exited during commit.
-                # Record the distinct loss without ever publishing a ready lease.
-                await self._fail(
-                    ProxyError("proxy_lost"), "proxy_lost", expected_routes=state
+            async with self._transitions.admission(state):
+                if self._exit.done():
+                    raise ProxyError("proxy_lost")
+                self._environment = environment
+                self._password = password
+                # Enabled startup verified the resolvers over the managed route.
+                self._pending_disabled_check = None
+                self._snapshot = replace(
+                    self._snapshot,
+                    phase="ready",
+                    error_code=None,
+                    checks=checks,
+                    interface_id=self._interface_id(),
+                    last_success_at=datetime.now(UTC),
                 )
-                self._arm_timer()
-                return
-            self._environment = environment
-            self._password = password
-            # Enabled startup verified the resolvers over the managed route.
-            self._pending_disabled_check = None
-            self._snapshot = replace(
-                self._snapshot,
-                phase="ready",
-                error_code=None,
-                checks=checks,
-                interface_id=self._interface_id(),
-                last_success_at=datetime.now(UTC),
-            )
+                self._admitted = state
+        except asyncio.CancelledError:
+            await _finish(self._fail(ProxyError(stage), stage, expected_routes=state))
+            raise
         except Exception as exc:
             await self._fail(exc, stage, expected_routes=state)
             await self._record(action, self._snapshot.error_code)
@@ -675,12 +760,13 @@ class ManagedTunnelManager:
                 if pending is not None:
                     await self._activate("auto_restore", restored_transition=pending)
                     return
-                self._config = await self.settings.get_nonsecret()
+                state = await self._transitions.prepare_launch()
+                self._config = state.config
                 self._intended_enabled = self._config.enabled
                 if self._config.enabled:
                     await self._activate("auto_restore")
                 else:
-                    await self._publish_disabled()
+                    await self._publish_disabled(state)
             except Exception as exc:
                 await self._fail(exc, "proxy_configuration_error")
                 await self._record("auto_restore", self._snapshot.error_code)
@@ -824,12 +910,13 @@ class ManagedTunnelManager:
                 await self._record(action, self._snapshot.error_code)
                 self._arm_timer()
                 return self._snapshot
-            await self._transitions.write_credential(intent, password)
+            intent = await self._transitions.write_credential(intent, password)
             if not candidate.enabled:
-                self._config = (await self._transitions.commit(intent)).config
+                state = await self._transitions.commit(intent)
+                self._config = state.config
                 self._intended_enabled = False
                 self._generation += 1
-                await self._publish_disabled(action)
+                await self._publish_disabled(state, action)
                 return self._snapshot
         except Exception as exc:
             return await self._change_failed(action, exc)

@@ -24,7 +24,7 @@ from antigravity_proxy.acp.events import (
 )
 from antigravity_proxy.acp.session import AcpRuntimeError, ContentBlock, PromptAdmission
 from antigravity_proxy.agy.commands import wait_for_cleanup
-from antigravity_proxy.managed_proxy.types import ProxyErrorCode
+from antigravity_proxy.managed_proxy.types import ProxyError, ProxyErrorCode
 from antigravity_proxy.scheduler.fair_queue import FairQueue
 from antigravity_proxy.scheduler.models import (
     SchedulerError,
@@ -151,6 +151,7 @@ class Scheduler:
         queue_timeout_seconds: float = 600,
         clock: Clock | None = None,
         network_admission: Callable[[], tuple[int, str | None]] = lambda: (0, None),
+        verify_network_admission: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         if concurrency < 1 or queue_limit < 0 or queue_timeout_seconds <= 0:
             raise ValueError("invalid scheduler limits")
@@ -168,6 +169,7 @@ class Scheduler:
         self._pending_holds: dict[object, str] = {}
         self._closed = False
         self._network_admission = network_admission
+        self._verify_network_admission = verify_network_admission
         self._outage_generation: int | None = None
 
     @property
@@ -216,8 +218,7 @@ class Scheduler:
         async with self._lock:
             if (denial := self._suspended) is not None:
                 raise SchedulerError(denial)
-            if self._network_admission()[0] != handle.generation:
-                raise SchedulerError("proxy_lost")
+            await self._verify_generation(handle)
             if (
                 len(self._running) >= self._concurrency
                 and len(self._queue) >= self._limit
@@ -229,6 +230,11 @@ class Scheduler:
             if winner is not None:
                 handle._publish(winner)
                 return handle
+            try:
+                await self._verify_generation(handle)
+            except SchedulerError as exc:
+                await self._finish(handle, TaskError(exc.code))
+                return handle
             if (stop := handle._admission_stop()) is not None:
                 await self._finish(handle, stop)
                 return handle
@@ -237,6 +243,18 @@ class Scheduler:
             if handle._turn is None and not handle._result.done():
                 handle._timer = asyncio.create_task(self._expire(handle))
             return handle
+
+    async def _verify_generation(self, handle: TaskHandle) -> None:
+        try:
+            generation = (
+                await self._verify_network_admission()
+                if self._verify_network_admission is not None
+                else self._network_admission()[0]
+            )
+        except ProxyError as exc:
+            raise SchedulerError(exc.code) from None
+        if generation != handle.generation:
+            raise SchedulerError("proxy_lost")
 
     async def _expire(self, handle: TaskHandle) -> None:
         await self._clock.sleep_until(handle._deadline)
@@ -279,11 +297,19 @@ class Scheduler:
             return stop
         if (denial := self._suspended) is not None:
             return TaskError(denial)
+        try:
+            await self._verify_generation(handle)
+        except SchedulerError as exc:
+            return TaskError(exc.code)
         session = await self._manager.create_session(
             spec.workspace, spec.model, spec.effort
         )
         handle._session = session
         try:
+            try:
+                await self._verify_generation(handle)
+            except SchedulerError as exc:
+                return TaskError(exc.code)
             return await self._consume(handle, session)
         finally:
             try:

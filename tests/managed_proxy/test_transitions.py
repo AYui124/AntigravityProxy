@@ -89,7 +89,7 @@ async def test_superseded_password_write_preserves_keyring_and_journals(
     newer = await transitions.stage(
         config(upstream_port=9999), "set", restore_required=False
     )
-    await transitions.write_credential(newer, "current")
+    newer = await transitions.write_credential(newer, "current")
     await transitions.commit(newer)
     before = await stored_state(database)
 
@@ -136,9 +136,11 @@ async def test_commit_uses_durable_credential_checkpoint_for_same_operation(data
     await settings.set_password("previous")
     intent = await transitions.stage(config(), "set", restore_required=False)
     reader = await transitions.pending()
-    await transitions.write_credential(intent, "replacement")
+    updated = await transitions.write_credential(intent, "replacement")
 
-    committed = await transitions.commit(reader)
+    with pytest.raises(ProxyError, match="^proxy_configuration_error$"):
+        await transitions.commit(reader)
+    committed = await transitions.commit(updated)
 
     assert committed.config.enabled and committed.config.password_configured
     assert keyring.value == "replacement"

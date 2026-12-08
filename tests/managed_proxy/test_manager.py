@@ -18,6 +18,262 @@ from .test_credentials import MemoryBackend
 pytestmark = pytest.mark.asyncio
 
 
+async def test_final_ready_check_excludes_configuration_writer(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    checked, release = asyncio.Event(), asyncio.Event()
+    original = rig.settings.require_launch_credentials
+    checks = 0
+
+    async def pause_after_check(db):
+        nonlocal checks
+        await original(db)
+        checks += 1
+        if checks == 5:
+            checked.set()
+            await release.wait()
+
+    monkeypatch.setattr(rig.settings, "require_launch_credentials", pause_after_check)
+    enable = asyncio.create_task(rig.enable())
+    writer = None
+    try:
+        async with asyncio.timeout(5):
+            await checked.wait()
+            writer = asyncio.create_task(
+                rig.settings.update({"upstream_host": "replacement.example"})
+            )
+            done, _ = await asyncio.wait([writer], timeout=0.15)
+            assert not done, "a writer committed inside final ready verification"
+            release.set()
+            assert (await enable).phase == "ready"
+            await writer
+            with pytest.raises(ProxyError):
+                async with rig.manager.acquire("acp"):
+                    pytest.fail("a pre-update ready snapshot admitted work")
+    finally:
+        release.set()
+        await asyncio.gather(
+            enable, *([writer] if writer else []), return_exceptions=True
+        )
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_acquire_fences_durable_generation_aba(database, tmp_path, enabled):
+    rig = Rig(database, tmp_path)
+    await rig.settings.update(
+        config(enabled=enabled).model_dump(exclude={"password_configured"})
+    )
+    await rig.manager.start()
+    try:
+        expected = "ready" if enabled else "disabled"
+        assert (await rig.manager.status()).phase == expected
+        await rig.settings.update({"upstream_host": "replacement.example"})
+        await rig.settings.update({"upstream_host": config().upstream_host})
+        with pytest.raises(ProxyError):
+            async with rig.manager.acquire("acp"):
+                pytest.fail("a superseded durable generation admitted work")
+        assert rig.manager.network_admission()[1] is not None
+    finally:
+        await rig.manager.close()
+
+
+async def test_disabled_generation_change_drains_existing_direct_children(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    reaped = asyncio.Event()
+
+    async def launch():
+        return object()
+
+    async def terminate(_):
+        reaped.set()
+
+    try:
+        async with (
+            rig.manager.acquire("acp") as admitted,
+            admitted.child(launch, terminate),
+        ):
+            await rig.settings.update({"upstream_host": "replacement.example"})
+            with pytest.raises(ProxyError):
+                async with rig.manager.acquire("acp"):
+                    pytest.fail("the disabled generation was superseded")
+            await asyncio.wait_for(reaped.wait(), timeout=1)
+    finally:
+        await rig.manager.close()
+
+
+async def test_direct_write_after_route_retirement_supersedes_pending_disable(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    restore = rig.manager._restore_routes
+    committed = False
+
+    async def retire_then_update(*args, **kwargs):
+        nonlocal committed
+        result = await restore(*args, **kwargs)
+        if result and not committed:
+            assert not await transitions.routes_owned()
+            committed = True
+            await rig.settings.update({"upstream_host": "replacement.example"})
+        return result
+
+    monkeypatch.setattr(rig.manager, "_restore_routes", retire_then_update)
+    try:
+        await rig.manager.start()
+        saved = await rig.settings.get_nonsecret()
+        assert (saved.enabled, saved.upstream_host) == (True, "replacement.example")
+        assert await transitions.pending() is not None
+        assert rig.manager.network_admission()[1] is not None
+        assert (await rig.manager.retry()).phase != "disabled"
+        assert (
+            await rig.settings.get_nonsecret()
+        ).upstream_host == "replacement.example"
+    finally:
+        await rig.manager.close()
+
+
+async def test_same_operation_checkpoint_edit_supersedes_disable_after_retirement(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    restore = rig.manager._restore_routes
+    replaced = False
+
+    async def restore_then_edit(*args, **kwargs):
+        nonlocal replaced
+        result = await restore(*args, **kwargs)
+        if result and not replaced:
+            assert not await transitions.routes_owned()
+            async with database.begin() as db:
+                row = await db.get(SystemSetting, "managed_proxy.transition")
+                row.value = row.value | {"credential_committed": True}
+            replaced = True
+        return result
+
+    monkeypatch.setattr(rig.manager, "_restore_routes", restore_then_edit)
+    try:
+        await rig.manager.start()
+        assert (await rig.settings.get_nonsecret()).enabled
+        assert (await transitions.pending()).credential_committed
+        assert rig.manager.network_admission()[1] is not None
+    finally:
+        await rig.manager.close()
+
+
+async def test_restoration_writer_excludes_configuration_drift_until_retirement(
+    database, tmp_path, monkeypatch
+):
+    rig = Rig(database, tmp_path)
+    transitions = await stage_interrupted_disable(rig)
+    stopping, release = asyncio.Event(), asyncio.Event()
+    original = rig.platform.stop
+
+    async def pause_stop():
+        stopping.set()
+        await release.wait()
+        await original()
+
+    monkeypatch.setattr(rig.platform, "stop", pause_stop)
+    startup = asyncio.create_task(rig.manager.start())
+    writer = None
+    try:
+        async with asyncio.timeout(5):
+            await stopping.wait()
+            writer = asyncio.create_task(
+                rig.settings.update({"upstream_host": "replacement.example"})
+            )
+            done, _ = await asyncio.wait([writer], timeout=0.15)
+            assert not done, "a writer committed during the native stop"
+            assert await transitions.routes_owned()
+            release.set()
+            await startup
+            await writer
+            assert not await transitions.routes_owned()
+            assert (
+                await rig.settings.get_nonsecret()
+            ).upstream_host == "replacement.example"
+            with pytest.raises(ProxyError):
+                async with rig.manager.acquire("acp"):
+                    pytest.fail("restoration admitted a superseded configuration")
+    finally:
+        release.set()
+        await asyncio.gather(
+            startup, *([writer] if writer else []), return_exceptions=True
+        )
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("interruption", ["timeout", "cancel"])
+async def test_launch_writer_outlives_interrupted_shielded_creation(
+    database, tmp_path, monkeypatch, interruption
+):
+    from .fakes import Helper
+
+    rig = Rig(database, tmp_path)
+    spawning, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    child = Helper(rig.platform.events)
+    creation = None
+
+    async def create():
+        spawning.set()
+        await release.wait()
+        return child
+
+    async def start(path, upstream_ips, claim, *, upstream_port, route_mutation):
+        nonlocal creation
+        async with route_mutation():
+            creation = asyncio.create_task(create())
+            try:
+                claim(await asyncio.shield(creation))
+            finally:
+                cancelled.set()
+
+    original_stop = rig.platform.stop
+
+    async def stop():
+        if creation is not None:
+            await (await asyncio.shield(creation)).terminate()
+        await original_stop()
+
+    monkeypatch.setattr(rig.platform, "start", start)
+    monkeypatch.setattr(rig.platform, "stop", stop)
+    await rig.manager.start()
+    enabling = asyncio.create_task(
+        rig.manager._apply(config(connect_timeout_seconds=1), None, True)
+    )
+    writer = None
+    try:
+        async with asyncio.timeout(5):
+            await spawning.wait()
+            if interruption == "cancel":
+                enabling.cancel()
+            await cancelled.wait()
+            writer = asyncio.create_task(
+                rig.settings.update({"upstream_host": "replacement.example"})
+            )
+            done, _ = await asyncio.wait([writer], timeout=0.15)
+            assert not done, "a writer committed while native creation was in flight"
+            release.set()
+            await asyncio.gather(enabling, return_exceptions=True)
+            await writer
+            assert child.exit.is_set()
+            assert rig.manager.network_admission()[1] is not None
+    finally:
+        release.set()
+        await asyncio.gather(
+            enabling, *([writer] if writer else []), return_exceptions=True
+        )
+        await rig.manager.close()
+
+
 async def test_status_identifies_only_a_verified_live_tunnel(database, tmp_path):
     rig = Rig(database, tmp_path)
     manager = rig.manager
@@ -716,19 +972,21 @@ async def test_startup_preserves_newer_commit_during_route_restoration(
     rig = Rig(database, tmp_path)
     transitions = await stage_interrupted_disable(rig)
     restored, resume = asyncio.Event(), asyncio.Event()
-    stop = rig.platform.stop
+    restore = rig.manager._restore_routes
     checks = []
 
-    async def pause_after_restore():
-        await stop()
-        restored.set()
-        await resume.wait()
+    async def pause_after_restore(*args, **kwargs):
+        result = await restore(*args, **kwargs)
+        if not restored.is_set():
+            restored.set()
+            await resume.wait()
+        return result
 
     async def provision():
         await transitions.require_disabled()
         checks.append(rig.manager.network_admission()[1])
 
-    monkeypatch.setattr(rig.platform, "stop", pause_after_restore)
+    monkeypatch.setattr(rig.manager, "_restore_routes", pause_after_restore)
     startup = asyncio.create_task(rig.manager.start(disabled_check=provision))
     try:
         async with asyncio.timeout(5):
@@ -751,7 +1009,7 @@ async def test_startup_preserves_newer_commit_during_route_restoration(
             9999,
         )
         assert await transitions.pending() is None
-        assert await transitions.routes_owned()
+        assert not await transitions.routes_owned()
 
         recovered = await rig.manager.retry()
         if enabled:
@@ -1450,21 +1708,24 @@ async def test_failed_restore_does_not_replay_cached_claim_after_binding_drift(
         await rig.manager.close()
 
 
-async def test_restore_does_not_retire_marker_after_binding_drift_during_stop(
+async def test_restore_does_not_retire_marker_after_binding_drift_before_stop(
     database, tmp_path, monkeypatch
 ):
     rig = Rig(database, tmp_path)
     await stage_interrupted_disable(rig)
-    stop = rig.platform.stop
+    restore = rig.manager._transitions.restore_routes
 
-    async def stop_and_lose_binding():
-        await stop()
+    async def lose_binding_then_restore(*args, **kwargs):
         await invalidate_restore_transition(database)
+        return await restore(*args, **kwargs)
 
-    monkeypatch.setattr(rig.platform, "stop", stop_and_lose_binding)
+    monkeypatch.setattr(
+        rig.manager._transitions, "restore_routes", lose_binding_then_restore
+    )
     try:
         await rig.manager.start()
         assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
+        assert "restored" not in rig.platform.events
         async with database() as db:
             assert (
                 await db.get(SystemSetting, "managed_proxy.route_ownership") is not None
@@ -1595,10 +1856,9 @@ async def test_restore_retirement_requires_exact_transition(
     await stage_interrupted_disable(rig)
     async with database() as db:
         owner = (await db.get(SystemSetting, "managed_proxy.route_ownership")).value
-    stop = rig.platform.stop
+    restore = rig.manager._transitions.restore_routes
 
-    async def stop_and_change_intent():
-        await stop()
+    async def change_intent_then_restore(*args, **kwargs):
         async with database.begin() as db:
             row = await db.get(SystemSetting, "managed_proxy.transition")
             if drift == "missing":
@@ -1609,12 +1869,15 @@ async def test_restore_retirement_requires_exact_transition(
                 row.value = row.value | {
                     "candidate": row.value["candidate"] | {"probe_interval_seconds": 36}
                 }
+        return await restore(*args, **kwargs)
 
     try:
         with monkeypatch.context() as fault:
-            fault.setattr(rig.platform, "stop", stop_and_change_intent)
+            fault.setattr(
+                rig.manager._transitions, "restore_routes", change_intent_then_restore
+            )
             await rig.manager.start()
-        assert rig.platform.events.count("restored") == 1
+        assert "restored" not in rig.platform.events
         assert rig.manager.network_admission()[1] is not None
         async with database() as db:
             assert (

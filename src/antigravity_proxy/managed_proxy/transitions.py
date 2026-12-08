@@ -1,6 +1,7 @@
 """Durable, non-secret intent spanning the keyring and SQLite transactions."""
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from json import dumps
@@ -8,9 +9,9 @@ from typing import Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.db.models import SystemSetting
 from antigravity_proxy.managed_proxy.credentials import CredentialBinding
 from antigravity_proxy.managed_proxy.settings import (
@@ -34,12 +35,16 @@ class StaleTransition(ProxyError):
 
 
 class Transition(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
+    )
 
     operation_id: str
     candidate: dict[str, object]
     password_action: PasswordIntent
     credential_binding: CredentialBinding | None = None
+    base_config: dict[str, object] | None = None
+    base_generation: str | None = None
     was_absent: bool = False
     credential_committed: bool = False
     restore_required: bool
@@ -50,6 +55,10 @@ class Transition(BaseModel):
             raise ValueError("Invalid candidate fields")
         ManagedProxyConfig.model_validate(self.candidate)
         return self
+
+    @property
+    def credential_generation(self) -> str:
+        return f"{self.operation_id}.credential"
 
 
 class _RouteOwner(BaseModel):
@@ -92,6 +101,8 @@ class ConfigTransitions:
             state = await self._route_state(db)
             if state.transition is not None or state.owner is not None:
                 raise SupersededTransition()
+            if not state.config.enabled:
+                return state
             await self.settings.recover_config(db)
             config, generation = await self.settings.config_generation(db)
             return replace(state, config=config, generation=generation)
@@ -119,19 +130,40 @@ class ConfigTransitions:
             db.add(SystemSetting(key=_ROUTES, value=launch.owner.model_dump()))
 
     @asynccontextmanager
-    async def native_launch(self, state: RouteState) -> AsyncIterator[None]:
+    async def native_launch(
+        self,
+        state: RouteState,
+        interrupted: Callable[[], Awaitable[None]],
+        retired: Callable[[], None],
+    ) -> AsyncIterator[None]:
         # Hold the writer through native route mutation and process dispatch.
+        cancellation = None
         async with self.settings.writer() as db:
             await self._require_state(db, state)
             await self.settings.require_launch_credentials(db)
-            yield
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                # The platform can still own a shielded native creation. Do
+                # not release the writer until it has joined and reaped it.
+                await wait_for_cleanup(asyncio.ensure_future(interrupted()))
+                await self._retire_routes(db, state)
+                cancellation = exc
+        if cancellation is not None:
+            retired()
+            raise cancellation
 
     async def verify_launch(self, state: RouteState) -> None:
-        async with self.settings.factory() as db:
-            await self.settings.verify_database(db)
-            await db.execute(text("BEGIN"))
+        async with self.admission(state):
+            pass
+
+    @asynccontextmanager
+    async def admission(self, state: RouteState) -> AsyncIterator[None]:
+        async with self.settings.writer() as db:
             await self._require_state(db, state)
-            await self.settings.require_launch_credentials(db)
+            if state.config.enabled:
+                await self.settings.require_launch_credentials(db)
+            yield
 
     @staticmethod
     async def _route_owner(
@@ -148,12 +180,13 @@ class ConfigTransitions:
             pass
         raise StaleTransition()
 
-    async def route_restoration(
-        self, intent: Transition | None, expected: RouteState | None
-    ) -> RouteState | None:
-        async with self.settings.factory() as db:
-            await self.settings.verify_database(db)
-            await db.execute(text("BEGIN"))
+    async def restore_routes(
+        self,
+        intent: Transition | None,
+        expected: RouteState | None,
+        stop: Callable[[], Awaitable[None]],
+    ) -> None:
+        async with self.settings.writer() as db:
             try:
                 state = await self._route_state(db)
             except StaleTransition:
@@ -162,25 +195,27 @@ class ConfigTransitions:
                     and expected is None
                     and await db.get(SystemSetting, _ROUTES) is None
                 ):
-                    return None
+                    return
                 raise
             if expected is not None:
                 self._compare_state(state, expected)
             current = await self._pending(db)
             if intent is not None:
-                _, current = await self._owned(db, intent)
+                if current != intent:
+                    raise SupersededTransition()
+            if current is not None:
+                self._require_base(current, state.config, state.generation)
             if state.owner is not None or (
                 current is not None and current.restore_required
             ):
-                return state
-            return None
+                await stop()
+                await self._retire_routes(db, state)
 
-    async def retire_routes(self, restoration: RouteState) -> None:
-        async with self.settings.writer() as db:
-            await self._require_state(db, restoration)
-            row = await db.get(SystemSetting, _ROUTES)
-            if row is not None:
-                await db.delete(row)
+    async def _retire_routes(self, db: AsyncSession, state: RouteState) -> None:
+        await self._require_state(db, state)
+        row = await db.get(SystemSetting, _ROUTES)
+        if row is not None:
+            await db.delete(row)
 
     async def _route_state(self, db: AsyncSession) -> RouteState:
         binding = await self.settings.credential_binding(db)
@@ -270,11 +305,14 @@ class ConfigTransitions:
                         raise ProxyError("proxy_secret_unavailable")
                     restore_required |= previous.restore_required
             restore_required |= await self._route_owner(db, binding) is not None
+            base, generation = await self.settings.config_generation(db)
             intent = Transition(
                 operation_id=uuid4().hex,
                 candidate=values,
                 password_action=action,
                 credential_binding=binding,
+                base_config=base.model_dump(),
+                base_generation=generation,
                 restore_required=restore_required,
             )
             if row is None:
@@ -296,20 +334,42 @@ class ConfigTransitions:
         current = self._bound(row, await self.settings.credential_binding(db))
         if current.credential_binding != intent.credential_binding:
             raise StaleTransition()
-        if (
-            current.password_action != intent.password_action
-            or current.candidate != intent.candidate
-            or current.restore_required != intent.restore_required
-        ):
+        if current != intent:
             raise SupersededTransition()
+        self._require_base(current, *await self.settings.config_generation(db))
         return row, current
 
-    async def write_credential(self, intent: Transition, password: str | None) -> None:
-        if intent.password_action == "unchanged":
-            return
+    @staticmethod
+    def _require_base(
+        intent: Transition, config: ManagedProxyConfig, generation: str | None
+    ) -> None:
+        if intent.base_config is not None:
+            if (
+                generation == intent.base_generation
+                and config.model_dump() == intent.base_config
+            ):
+                return
+            if (
+                intent.password_action != "unchanged"
+                and generation == intent.credential_generation
+                and config.model_dump()
+                == intent.base_config
+                | {"password_configured": intent.password_action == "set"}
+            ):
+                return
+        raise SupersededTransition()
 
-        async def guard(db: AsyncSession) -> None:
+    async def write_credential(
+        self, intent: Transition, password: str | None
+    ) -> Transition:
+        if intent.password_action == "unchanged":
+            return intent
+
+        async def guard(db: AsyncSession) -> str:
             await self._owned(db, intent)
+            if await db.get(SystemSetting, _ROUTES) is not None:
+                raise SupersededTransition()
+            return intent.credential_generation
 
         if intent.password_action == "set":
             await self.settings.ensure_credential_binding()
@@ -320,21 +380,24 @@ class ConfigTransitions:
                 if password is None:
                     raise ProxyError("proxy_secret_unavailable")
                 if await self.settings.password_value_in_transaction(db) is None:
-                    current.was_absent = True
-                    row.value = current.model_dump()
+                    intent = current.model_copy(update={"was_absent": True})
+                    row.value = intent.model_dump()
             await self.settings.set_password(password, guard=guard)
         else:
             await self.settings.clear_password(guard=guard)
         async with self.settings.writer() as db:
             row, current = await self._owned(db, intent)
-            current.credential_committed = True
-            row.value = current.model_dump()
+            committed = current.model_copy(update={"credential_committed": True})
+            row.value = committed.model_dump()
+            return committed
 
     async def commit(self, intent: Transition) -> RouteState:
         await self.settings.ensure_credential_binding()
         async with self.settings.writer() as db:
             row, current = await self._owned(db, intent)
             binding = await self.settings.credential_binding(db)
+            if await self._route_owner(db, binding) is not None:
+                raise SupersededTransition()
             check_password = current.password_action != "unchanged"
             config = await self.settings.update_in_transaction(
                 db,

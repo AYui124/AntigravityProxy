@@ -224,6 +224,7 @@ def create_app(
                 concurrency=public.global_concurrency,
                 queue_timeout_seconds=public.queue_timeout_seconds,
                 network_admission=tunnel.network_admission,
+                verify_network_admission=tunnel.verify_admission,
             )
             monitor = AgyMonitor(
                 manager,
