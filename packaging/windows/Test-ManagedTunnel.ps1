@@ -62,13 +62,37 @@ function Get-VerifiedProxyProcess([int]$Port, [string]$Executable, [string]$Data
     }
 }
 
+# Windows PowerShell leaves JSON timestamps as strings. Newer PowerShell can
+# deserialize them to date objects. Preserve the full precision in either case.
+function Get-CheckpointUtcTicks($Timestamp) {
+    if ($Timestamp -is [datetimeoffset]) { return $Timestamp.UtcTicks }
+    if ($Timestamp -is [datetime] -and $Timestamp.Kind -ne [DateTimeKind]::Unspecified) {
+        return $Timestamp.ToUniversalTime().Ticks
+    }
+    $parsed = [datetimeoffset]::MinValue
+    if ($Timestamp -is [string] -and $Timestamp -match '(?:Z|[+-]\d{2}:\d{2})\z' -and
+        [datetimeoffset]::TryParse($Timestamp, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        return $parsed.UtcTicks
+    }
+    throw 'Invalid checkpoint timestamp.'
+}
+
 function Assert-ProcessTransition([string]$Name, $Previous, $Current) {
     if (-not $Previous) { return }
-    $same = $Previous.pid -eq $Current.pid -and $Previous.started -ceq $Current.started
+    $sameStart = (Get-CheckpointUtcTicks $Previous.started) -eq (Get-CheckpointUtcTicks $Current.started)
+    $same = $Previous.pid -eq $Current.pid -and $sameStart
     if ($Name -in @('Ready', 'ProxyRestart', 'WindowsRestart')) {
         if ($same) { throw 'Proxy restart was not observed.' }
     } elseif (-not $same) {
         throw 'The verified Proxy process changed outside a restart checkpoint.'
+    }
+}
+
+function Assert-BootTransition([string]$Name, $Previous, $Current) {
+    $rebooted = (Get-CheckpointUtcTicks $Previous) -ne (Get-CheckpointUtcTicks $Current)
+    if ($rebooted -ne ($Name -eq 'WindowsRestart')) {
+        throw 'Windows boot identity changed outside the reboot checkpoint or remained unchanged during it.'
     }
 }
 
@@ -293,10 +317,7 @@ try {
         $stage = 'verified Proxy listener'
         $verifiedProcess = Get-VerifiedProxyProcess $listenPort $proxy.FullName $DataDirectory
         Assert-ProcessTransition $Checkpoint $previous.process $verifiedProcess
-        $rebooted = $boot -cne $previous.boot
-        if ($rebooted -ne ($Checkpoint -eq 'WindowsRestart')) {
-            throw 'Windows boot identity changed outside the reboot checkpoint or remained unchanged during it.'
-        }
+        Assert-BootTransition $Checkpoint $previous.boot $boot
         $stage = 'authenticated local admin observation'
         Add-Type -AssemblyName System.Net.Http
         $handler = [Net.Http.HttpClientHandler]::new()

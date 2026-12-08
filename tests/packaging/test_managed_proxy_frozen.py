@@ -129,15 +129,18 @@ def test_spec_refuses_to_embed_unverified_windows_bytes(tmp_path, monkeypatch, c
         evaluate_spec(tmp_path, monkeypatch, assets)
 
 
-def run_windows_script(script, *args, cwd, env=None, timeout=30):
+def run_windows_script(
+    script, *args, cwd, env=None, timeout=30, shell="powershell.exe"
+):
     env = dict(os.environ if env is None else env)
-    # Python subprocesses can inherit PowerShell 7's binary module paths.
-    env["PSMODULEPATH"] = str(
-        Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/Modules"
-    )
+    if shell == "powershell.exe":
+        # Python subprocesses can inherit PowerShell 7's binary module paths.
+        env["PSMODULEPATH"] = str(
+            Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/Modules"
+        )
     return subprocess.run(
         [
-            "powershell.exe",
+            shell,
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
@@ -149,6 +152,7 @@ def run_windows_script(script, *args, cwd, env=None, timeout=30):
         cwd=cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8" if shell == "pwsh.exe" else None,
         timeout=timeout,
     )
 
@@ -271,7 +275,9 @@ def test_vm_gate_rejects_upstream_userinfo_without_echo(tmp_path):
     assert marker not in result.stdout + result.stderr
 
 
-def run_gate_observation(tmp_path, commands):
+def run_gate_observation(tmp_path, commands, *, shell="powershell.exe"):
+    if not shutil.which(shell):
+        pytest.skip(f"{shell} is not installed")
     # Load the gate's actual functions without running a destructive checkpoint.
     harness = tmp_path / "observe.ps1"
     harness.write_text(
@@ -287,6 +293,7 @@ def run_gate_observation(tmp_path, commands):
         harness,
         cwd=tmp_path,
         env=os.environ | {"GATE_SCRIPT": str(WINDOWS / "Test-ManagedTunnel.ps1")},
+        shell=shell,
     )
 
 
@@ -374,6 +381,67 @@ Assert-ProcessTransition 'ProxyRestart' $previous $current
     else:
         assert result.returncode != 0
         assert "Proxy restart was not observed" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh.exe"])
+@pytest.mark.parametrize("transition", ["same_process", "restart", "reused_pid"])
+def test_vm_gate_compares_json_process_timestamps_by_utc(tmp_path, shell, transition):
+    result = run_gate_observation(
+        tmp_path,
+        f"$transition = '{transition}'\n"
+        + """
+$previous = ConvertFrom-Json '{"pid":123,"started":"2026-12-08T01:02:03.1234567Z"}'
+$current = @{ pid = 123; started = '2026-12-07T20:02:03.1234567-05:00' }
+switch ($transition) {
+    'same_process' { Assert-ProcessTransition 'Disabled' $previous $current }
+    'restart' {
+        $current.pid = 124
+        $current.started = [datetime]'2026-12-08T01:02:04.1234567Z'
+        Assert-ProcessTransition 'ProxyRestart' $previous $current
+    }
+    'reused_pid' {
+        $current.started = [datetimeoffset]'2026-12-08T01:02:03.1234568Z'
+        Assert-ProcessTransition 'WindowsRestart' $previous $current
+    }
+}
+'process identity checked'
+""",
+        shell=shell,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "process identity checked"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh.exe"])
+def test_vm_gate_compares_json_boot_timestamps_by_utc(tmp_path, shell):
+    result = run_gate_observation(
+        tmp_path,
+        """
+$saved = (ConvertFrom-Json '{"boot":"2026-12-08T01:02:03.1250000Z"}').boot
+$same = '2026-12-08T06:32:03.125+05:30'
+$reboot = [datetimeoffset]'2026-12-08T01:02:03.1250001Z'
+Assert-BootTransition 'Disabled' $saved $same
+Assert-BootTransition 'ProxyRestart' $saved $same
+Assert-BootTransition 'WindowsRestart' $saved $reboot
+try { Assert-BootTransition 'WindowsRestart' $saved $same }
+catch {
+    if ($_ -match 'Windows boot identity') { 'unchanged boot rejected' } else { throw }
+}
+try { Assert-BootTransition 'Disabled' $saved $reboot }
+catch {
+    if ($_ -match 'Windows boot identity') { 'unexpected reboot rejected' }
+    else { throw }
+}
+""",
+        shell=shell,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "unchanged boot rejected",
+        "unexpected reboot rejected",
+    ]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell VM gate")
