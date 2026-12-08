@@ -1,20 +1,48 @@
 import asyncio
-import ctypes
-import re
+import os
 import sys
-import time
-from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
-from threading import Lock
+from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 import keyring
+from pydantic import BaseModel, ConfigDict, Field
 
 from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ProxyError
 
 _SERVICE = "AntigravityProxy"
-_LEGACY_OWNER = "AntigravityProxy.managed-proxy-legacy-owner"
-_injected_legacy_lock = Lock()
+
+
+class CredentialBinding(BaseModel):
+    model_config = ConfigDict(
+        strict=True, extra="forbid", frozen=True, hide_input_in_errors=True
+    )
+
+    installation_id: str = Field(
+        pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+        min_length=36,
+        max_length=36,
+    )
+    data_dir_fingerprint: str = Field(
+        pattern=r"^[a-f0-9]{64}$", min_length=64, max_length=64
+    )
+
+    @classmethod
+    def new(cls, fingerprint: str) -> "CredentialBinding":
+        return cls(installation_id=str(uuid4()), data_dir_fingerprint=fingerprint)
+
+
+def data_dir_fingerprint(data_dir: Path) -> str:
+    # Windows resolves existing components to their on-disk spelling. Keeping
+    # that spelling also distinguishes genuinely case-sensitive directories.
+    try:
+        canonical = data_dir.resolve(strict=True)
+        return sha256(os.fsencode(canonical)).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ProxyError("proxy_secret_unavailable")
 
 
 class KeyringBackend(Protocol):
@@ -38,74 +66,25 @@ def _system_keyring() -> KeyringBackend:
     raise ProxyError("proxy_secret_unavailable")
 
 
-@contextmanager
-def _legacy_lock() -> Iterator[None]:
-    if sys.platform == "win32":
-        from antigravity_proxy.agy.staging import _current_sid
-        from antigravity_proxy.managed_proxy.windows_job import (
-            HANDLE,
-            U32,
-            function,
-            system_library,
-        )
-
-        kernel = system_library("kernel32")
-        mutex = function(kernel, "CreateMutexW", HANDLE, HANDLE, U32, ctypes.c_wchar_p)(
-            None, 0, "Global\\AntigravityProxy.ManagedProxyLegacy." + _current_sid()
-        )
-        if not mutex:
-            raise OSError
-        try:
-            wait = function(kernel, "WaitForSingleObject", U32, HANDLE, U32)
-            if wait(mutex, 5000) not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
-                raise OSError
-            try:
-                yield
-            finally:
-                function(kernel, "ReleaseMutex", U32, HANDLE)(mutex)
-        finally:
-            function(kernel, "CloseHandle", U32, HANDLE)(mutex)
-    else:
-        from jeepney import DBusAddress, new_method_call  # type: ignore[import-not-found,import-untyped]
-        from secretstorage import dbus_init  # type: ignore[import-not-found,import-untyped]
-
-        # Scope ownership to the same session bus as the Secret Service backend.
-        # D-Bus releases the name when the connection closes or the process dies.
-        dbus = DBusAddress(
-            "/org/freedesktop/DBus",
-            bus_name="org.freedesktop.DBus",
-            interface="org.freedesktop.DBus",
-        )
-        name = "org.antigravityproxy.ManagedProxyLegacy"
-        with closing(dbus_init()) as connection:
-            deadline = time.monotonic() + 5
-            while (remaining := deadline - time.monotonic()) > 0:
-                reply = connection.send_and_get_reply(
-                    new_method_call(dbus, "RequestName", "su", (name, 4)),
-                    timeout=remaining,
-                )
-                if reply.body == (1,):  # DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER
-                    yield
-                    return
-                if reply.body != (3,):  # DBUS_REQUEST_NAME_REPLY_EXISTS
-                    break
-                time.sleep(min(0.05, remaining))
-            raise OSError
-
-
 class CredentialStore:
     def __init__(self, backend: KeyringBackend | None = None):
         self._backend = backend
 
     async def _run[T](
-        self, ref: str, installation: str, operation: Callable[[KeyringBackend, str], T]
+        self,
+        ref: str,
+        binding: CredentialBinding,
+        operation: Callable[[KeyringBackend, str], T],
     ) -> T:
-        if ref != PASSWORD_REF or not re.fullmatch(r"[a-f0-9]{32}", installation):
+        if ref != PASSWORD_REF:
             raise ProxyError("proxy_configuration_error")
 
         def invoke() -> T:
             backend = self._backend if self._backend is not None else _system_keyring()
-            return operation(backend, f"{_SERVICE}.{installation}")
+            service = (
+                f"{_SERVICE}.{binding.installation_id}.{binding.data_dir_fingerprint}"
+            )
+            return operation(backend, service)
 
         try:
             return await asyncio.to_thread(invoke)
@@ -114,38 +93,15 @@ class CredentialStore:
             pass
         raise ProxyError("proxy_secret_unavailable")
 
-    async def get(self, ref: str, installation: str) -> str | None:
-        return await self._run(ref, installation, lambda b, s: b.get_password(s, ref))
+    async def get(self, ref: str, binding: CredentialBinding) -> str | None:
+        return await self._run(ref, binding, lambda b, s: b.get_password(s, ref))
 
-    async def adopt_legacy(self, ref: str, installation: str) -> str | None:
-        def adopt(backend: KeyringBackend, service: str) -> str | None:
-            lock = _legacy_lock() if self._backend is None else _injected_legacy_lock
-            with lock:
-                value = backend.get_password(service, ref)
-                owner = backend.get_password(_LEGACY_OWNER, ref)
-                if owner is not None and owner != installation:
-                    return value
-                legacy = backend.get_password(_SERVICE, ref)
-                if legacy is None:
-                    return value
-                # Make the claim durable before copying. Only this installation
-                # may finish a move interrupted before the legacy item is deleted.
-                if owner is None:
-                    backend.set_password(_LEGACY_OWNER, ref, installation)
-                if value is None:
-                    backend.set_password(service, ref, legacy)
-                    value = legacy
-                backend.delete_password(_SERVICE, ref)
-                return value
+    async def set(self, ref: str, binding: CredentialBinding, value: str) -> None:
+        await self._run(ref, binding, lambda b, s: b.set_password(s, ref, value))
 
-        return await self._run(ref, installation, adopt)
-
-    async def set(self, ref: str, installation: str, value: str) -> None:
-        await self._run(ref, installation, lambda b, s: b.set_password(s, ref, value))
-
-    async def delete(self, ref: str, installation: str) -> None:
+    async def delete(self, ref: str, binding: CredentialBinding) -> None:
         def delete_if_present(backend: KeyringBackend, service: str) -> None:
             if backend.get_password(service, ref) is not None:
                 backend.delete_password(service, ref)
 
-        await self._run(ref, installation, delete_if_present)
+        await self._run(ref, binding, delete_if_present)

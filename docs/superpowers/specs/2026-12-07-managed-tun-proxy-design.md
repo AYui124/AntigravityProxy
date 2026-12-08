@@ -314,6 +314,20 @@ Linux Docker 和 Windows VM 各执行一次：
 - Task 6：健康与额度监控合并代理子检查，后台显示脱敏诊断。
 - Phase 4：Windows EXE、Dockerfile、Compose、后台设置 UI 和部署实机门槛纳入代理交付。
 
+### 19.1 凭据安装绑定加固
+
+最终审查否决了仅把随机安装 ID 存在 SQLite 的方案：复制数据库会复制 ID，从而让另一个 data-dir 读取、替换或清除原部署的原生 keyring secret。也不采用“同一 OS 身份只能使用一个 data-dir”的全局锁，因为它会阻止本来安全的独立部署。
+
+采用以下绑定：
+
+- SQLite 继续只保存固定公共引用 `managed-proxy-upstream`，不保存密码。
+- 非秘密安装绑定同时包含随机 UUID 与规范化 data-dir 身份的 SHA-256；实际 keyring item 使用两者的完整值命名。
+- data-dir 身份必须基于解析 junction/symlink、大小写和点段后的规范绝对路径；相同目录的别名得到相同身份。
+- 数据库被复制或移动到另一个规范目录时，必须生成新安装绑定并保持代理 suspended，直到用户重新输入密码；不得读取、删除或自动认领原目录的 secret。
+- 旧版共享 item 的归属无法被可靠证明，因此禁止自动 adoption。升级后需要重新输入一次上游密码，旧 item 保持不可访问，避免 stale 数据库抢占。
+- secret 读取路径不得在持有 SQLite writer 时再次启动写事务。安装绑定在进入配置 writer/网络探测前完成。
+- Alembic downgrade 保留该非秘密安装绑定行；旧版本忽略未知设置，重新升级复用原绑定，不得把已有原生 secret 变成孤儿。
+
 ## 20. 验收标准
 
 1. 默认关闭时不启动 helper、不要求管理员/TUN 权限、不改变路由。

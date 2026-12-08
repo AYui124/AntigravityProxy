@@ -138,7 +138,11 @@ async def _view(manager: ManagedTunnelManager) -> ManagedProxyView:
     config = await manager.settings.get_nonsecret()
     public = ManagedProxyPublicConfig.model_validate(
         config.model_dump(exclude={"username"})
-        | {"username_configured": config.username is not None}
+        | {
+            "username_configured": config.username is not None,
+            "password_configured": config.password_configured
+            and await manager.settings.password_is_configured(),
+        }
     )
     return ManagedProxyView(
         config=public, snapshot=await manager.status(), platform=manager.platform.name

@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any, Literal, Protocol, get_args
 
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.managed_proxy.platforms.base import (
@@ -453,10 +454,16 @@ class ManagedTunnelManager:
         await self._sleep(2)
         return await verify()
 
-    async def _secret(self, config: ManagedProxyConfig) -> str | None:
+    async def _secret(
+        self, config: ManagedProxyConfig, db: AsyncSession | None = None
+    ) -> str | None:
         if config.password_secret_ref is None:
             return None
-        value = await self.settings.password_value()
+        value = (
+            await self.settings.password_value()
+            if db is None
+            else await self.settings.password_value_in_transaction(db)
+        )
         if value is None:
             raise ProxyError("proxy_secret_unavailable")
         return value
@@ -516,6 +523,7 @@ class ManagedTunnelManager:
         began = monotonic()
         stage: ProxyErrorCode = "proxy_configuration_error"
         try:
+            await self.settings.ensure_credential_binding()
             pending = restored_transition
             if pending is None:
                 pending = await self._transitions.pending()
@@ -612,6 +620,7 @@ class ManagedTunnelManager:
             self._started = True
             self._pending_disabled_check = disabled_check
             try:
+                await self.settings.ensure_credential_binding()
                 pending = await self._transitions.pending()
                 if not await self._restore_routes(pending):
                     await self._record("auto_restore", self._snapshot.error_code)
@@ -654,11 +663,12 @@ class ManagedTunnelManager:
             if isinstance(candidate, ManagedProxyConfig):
                 candidate = _public_candidate(candidate)
             if password is None or not isinstance(candidate, ManagedProxyConfig):
+                await self.settings.ensure_credential_binding()
                 async with self._lock:
                     pending = await self._transitions.pending()
                     if pending is not None:
                         raise ProxyError("proxy_secret_unavailable")
-                    async with self.settings.locked_config() as current:
+                    async with self.settings.locked_config() as (db, current):
                         if not isinstance(candidate, ManagedProxyConfig):
                             if candidate.keys() - CONFIG_FIELDS:
                                 raise ProxyError("proxy_configuration_error")
@@ -667,7 +677,7 @@ class ManagedTunnelManager:
                                 | dict(candidate)
                             )
                         if password is None:
-                            password = await self._secret(current)
+                            password = await self._secret(current, db)
             result = await self.probes.upstream(candidate, password)
         except ValidationError:
             result = ProbeSummary(error_code="proxy_configuration_error")
@@ -718,6 +728,7 @@ class ManagedTunnelManager:
     ) -> ManagedProxySnapshot:
         action: ProxyAuditAction = "enable" if candidate.enabled else "disable"
         try:
+            await self.settings.ensure_credential_binding()
             if (
                 mutation == "unchanged"
                 and self._snapshot.phase in {"disabled", "ready"}

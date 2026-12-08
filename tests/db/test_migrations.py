@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import stat
@@ -6,7 +7,9 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from alembic import command
@@ -462,9 +465,9 @@ def test_proxy_audit_upgrade_downgrade_preserves_settings(tmp_path):
     command.downgrade(config, "0004_cli_entrypoint")
     with closing(sqlite3.connect(database)) as db:
         assert not list(db.execute("PRAGMA table_info(proxy_audit_events)"))
-        assert db.execute("SELECT * FROM system_settings").fetchall() == [
-            ("existing", "true")
-        ]
+        assert db.execute(
+            "SELECT * FROM system_settings WHERE key != 'managed_proxy.installation'"
+        ).fetchall() == [("existing", "true")]
 
 
 def test_restart_interrupts_legacy_active_tasks_once_without_replay(tmp_path):
@@ -507,3 +510,34 @@ def test_restart_interrupts_legacy_active_tasks_once_without_replay(tmp_path):
             "WHERE t.background=0 AND t.error=r.error AND t.error='proxy_restarted' "
             "AND t.completed_at=r.completed_at AND r.status='interrupted'"
         ).fetchone() == (2,)
+
+
+def test_credential_binding_survives_0006_round_trip(tmp_path):
+    settings = Settings(data_dir=tmp_path / "Private Data%20")
+    config = Config("alembic.ini")
+    config.attributes["database_url"] = settings.database_url
+    database = AppPaths.from_settings(settings).database
+    command.upgrade(config, "0006_task_lifecycle")
+
+    def stored():
+        with closing(sqlite3.connect(database)) as db:
+            return db.execute(
+                "SELECT value FROM system_settings "
+                "WHERE key='managed_proxy.installation'"
+            ).fetchone()
+
+    command.upgrade(config, "head")
+    original = stored()
+    binding = json.loads(original[0])
+    command.downgrade(config, "0006_task_lifecycle")
+    assert stored() == original
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        db.execute("INSERT INTO system_settings VALUES ('other_setting', 'true')")
+        db.commit()
+    command.upgrade(config, "head")
+    assert stored() == original
+    assert set(binding) == {"installation_id", "data_dir_fingerprint"}
+    assert UUID(binding["installation_id"]).version == 4
+    expected = sha256(os.fsencode(database.parent.resolve(strict=True))).hexdigest()
+    assert binding["data_dir_fingerprint"] == expected

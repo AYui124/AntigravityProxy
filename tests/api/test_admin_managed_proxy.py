@@ -1,13 +1,20 @@
+import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pyotp
 import pytest
 from fastapi.testclient import TestClient
 from managed_proxy.fakes import Keyring, Network, Platform
+from managed_proxy.test_credentials import MemoryBackend
 
+from antigravity_proxy.db.session import run_migrations
 from antigravity_proxy.main import create_app
 from antigravity_proxy.managed_proxy.credentials import CredentialStore
 from antigravity_proxy.managed_proxy.probes import TunnelProbes
+from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ManagedProxyConfig
+from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
 
 ROOT = "/admin/api/managed-proxy"
@@ -295,3 +302,62 @@ def test_upstream_test_captures_one_revision_and_releases_writers(
         }
         assert client.get(ROOT).json()["config"]["upstream_port"] == 1081
         assert not platform.preflight_started.is_set() and not platform.processes
+
+
+@pytest.mark.parametrize("locked", [False, True], ids=["absent", "locked"])
+def test_upgrade_status_requires_reentry_without_exposing_credentials(
+    tmp_path, caplog, locked
+):
+    settings = Settings(data_dir=tmp_path)
+    run_migrations(settings.database_url)
+    database = AppPaths.from_settings(settings).database
+    desired = ManagedProxyConfig(
+        enabled=True,
+        upstream_host="mixed.example",
+        upstream_port=1080,
+        password_secret_ref=PASSWORD_REF,
+    )
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(
+            "INSERT INTO system_settings VALUES ('managed_proxy.config', ?)",
+            (json.dumps(desired.stored_values()),),
+        )
+        db.execute(
+            "UPDATE system_settings SET value=? WHERE key='managed_proxy.installation'",
+            (json.dumps({"id": "d" * 32, "legacy_candidate": True}),),
+        )
+        db.commit()
+    platform, keyring, tokens = Platform(), MemoryBackend(), []
+    legacy = ("AntigravityProxy", PASSWORD_REF)
+    old = "old-" + "projection-isolation-sentinel"
+    new = "new-" + "projection-isolation-sentinel"
+    keyring.items[legacy] = old
+    keyring.locked = locked
+    app = proxy_app(tmp_path, platform, Network(platform), keyring, tokens)
+
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        status = client.get(ROOT)
+        assert status.json()["config"]["password_configured"] is False
+        assert status.json()["snapshot"]["phase"] == "suspended"
+        assert status.json()["snapshot"]["error_code"] == "proxy_secret_unavailable"
+        assert old not in status.text and PASSWORD_REF not in status.text
+        assert not platform.preflight_started.is_set()
+        if locked:
+            failed = client.put(ROOT + "/password", json={"password": new})
+            assert failed.status_code == 503
+            assert failed.json()["error"]["code"] == "proxy_secret_unavailable"
+            assert new not in failed.text
+            keyring.locked = False
+        submitted = client.put(ROOT + "/password", json={"password": new})
+        assert submitted.json()["snapshot"]["phase"] == "ready"
+        assert submitted.json()["config"]["password_configured"] is True
+        assert old not in submitted.text and new not in submitted.text
+
+    assert keyring.items[legacy] == old
+    assert old not in caplog.text and new not in caplog.text
+    assert "private backend details" not in caplog.text
+    with closing(sqlite3.connect(database)) as db:
+        raw = json.dumps(list(db.iterdump()))
+    assert old not in raw and new not in raw
+    assert "private backend details" not in raw

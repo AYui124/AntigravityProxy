@@ -4,12 +4,14 @@ from dataclasses import asdict
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
-from antigravity_proxy.managed_proxy.types import ProxyError
+from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.types import PASSWORD_REF, ProxyError
 
 from .fakes import Rig, config
+from .test_credentials import MemoryBackend
 
 pytestmark = pytest.mark.asyncio
 
@@ -1124,5 +1126,126 @@ async def test_native_readiness_timeout_retries_once_after_two_seconds(
         assert failed.error_code == "proxy_tun_failed" and not failed.checks.helper
         assert calls == [timeout_source, timeout_source]
         assert rig.clock.waits[2].empty()
+    finally:
+        await rig.manager.close()
+
+
+async def test_upstream_with_old_binding_uses_no_nested_writer(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    backend = MemoryBackend()
+    backend.items["AntigravityProxy", PASSWORD_REF] = "shared credential"
+    rig.settings.credentials = CredentialStore(backend)
+    await rig.settings.update({"upstream_host": "mixed.example", "upstream_port": 1080})
+    await rig.manager.start()
+    engine = database.kw["bind"]
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def short_lock_deadline(connection, _):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA busy_timeout=50")
+        cursor.close()
+
+    try:
+        # A pre-release installation could already be stamped with 0007.
+        async with database.begin() as db:
+            row = await db.get(SystemSetting, "managed_proxy.installation")
+            row.value = {"id": "a" * 32, "legacy_candidate": True}
+            row = await db.get(SystemSetting, "managed_proxy.config")
+            row.value = row.value | {"password_secret_ref": PASSWORD_REF}
+        await engine.dispose()
+        tested = await rig.manager.test_upstream({})
+        assert tested.error_code == "proxy_secret_unavailable"
+        assert not rig.platform.events
+        assert backend.items == {
+            ("AntigravityProxy", PASSWORD_REF): "shared credential"
+        }
+        await rig.settings.set_password("explicit credential")
+        assert (await rig.manager.test_upstream({})).upstream
+    finally:
+        await rig.manager.close()
+        event.remove(engine.sync_engine, "connect", short_lock_deadline)
+
+
+async def test_upgrade_during_pending_clear_requires_explicit_password_action(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    rig.settings.credentials = CredentialStore(MemoryBackend())
+    await rig.settings.update(
+        config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
+    )
+    async with database.begin() as db:
+        binding = await db.get(SystemSetting, "managed_proxy.installation")
+        binding.value = {"id": "b" * 32, "legacy_candidate": False}
+        row = await db.get(SystemSetting, "managed_proxy.config")
+        row.value = row.value | {"password_secret_ref": PASSWORD_REF}
+        db.add(
+            SystemSetting(
+                key="managed_proxy.pending_password",
+                value={
+                    "operation_id": "legacy-clear",
+                    "action": "password_cleared",
+                    "was_present": True,
+                },
+            )
+        )
+    try:
+        await rig.manager.start()
+        assert (await rig.manager.status()).error_code == "proxy_secret_unavailable"
+        assert (await rig.manager.retry()).phase == "suspended"
+        assert not rig.platform.preflight_started.is_set()
+        assert (
+            await rig.manager.apply(config(), "explicit credential", True)
+        ).phase == "ready"
+    finally:
+        await rig.manager.close()
+
+
+async def test_start_retry_and_test_are_fenced_until_binding_password_reentry(
+    database, tmp_path
+):
+    rig = Rig(database, tmp_path)
+    backend = MemoryBackend()
+    legacy = ("AntigravityProxy", PASSWORD_REF)
+    backend.items[legacy] = "old shared credential"
+    rig.settings.credentials = CredentialStore(backend)
+    await rig.settings.update(
+        {"enabled": True, "upstream_host": "mixed.example", "upstream_port": 1080}
+    )
+    async with database.begin() as db:
+        row = await db.get(SystemSetting, "managed_proxy.installation")
+        row.value = {"id": "c" * 32, "legacy_candidate": True}
+        row = await db.get(SystemSetting, "managed_proxy.config")
+        row.value = row.value | {"password_secret_ref": PASSWORD_REF}
+
+    try:
+        _, tested_at_start = await asyncio.gather(
+            rig.manager.start(), rig.manager.test_upstream({})
+        )
+        assert tested_at_start.error_code == "proxy_secret_unavailable"
+        async with database() as db:
+            before = (await db.get(SystemSetting, "managed_proxy.installation")).value
+        retried, tested = await asyncio.gather(
+            rig.manager.retry(), rig.manager.test_upstream({})
+        )
+        assert retried.phase == "suspended"
+        assert retried.error_code == tested.error_code == "proxy_secret_unavailable"
+        assert not rig.platform.preflight_started.is_set()
+        assert backend.items == {legacy: "old shared credential"}
+        # Race explicit mutation with retry and test; either probe ordering
+        # is valid, but any probe that runs must use the local credential.
+        applied, retried, tested = await asyncio.gather(
+            rig.manager.apply(config(), "entered credential", True),
+            rig.manager.retry(),
+            rig.manager.test_upstream({}),
+        )
+        assert applied.phase == "ready"
+        assert retried.phase in {"ready", "suspended"}
+        assert tested.error_code in {None, "proxy_secret_unavailable"}
+        assert backend.items[legacy] == "old shared credential"
+        assert await rig.settings.password_value() == "entered credential"
+        async with database() as db:
+            after = (await db.get(SystemSetting, "managed_proxy.installation")).value
+        assert before == after
     finally:
         await rig.manager.close()

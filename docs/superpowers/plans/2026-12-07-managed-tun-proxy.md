@@ -315,6 +315,38 @@
 - [ ] **Step 5: Restore upstream, confirm only new work runs, then restart Proxy and Windows; after user login/start, prove config, proxy secret, CLI login and `/usage` recover. Force a route-restore failure once and verify state remains `error` with documented manual remediation.**
 - [ ] **Step 6: Record sanitized OS/build/helper/agy versions and evidence, run Windows packaging/backend checks, secret-scan the EXE/extracted support output, and commit with `git commit -m "build: embed managed tun in windows executable"`.**
 
+### Task 12: Credential binding, clone isolation and downgrade safety
+
+**Prerequisite:** Final whole-plan review and its one fix wave completed through `c7291d5`; Task 12 is the explicitly authorized residual security task for the load-bearing findings that remained after the final re-review.
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-12-07-managed-tun-proxy-design.md`
+- Modify: `migrations/versions/0007_proxy_installation.py`
+- Modify: `src/antigravity_proxy/managed_proxy/credentials.py`
+- Modify: `src/antigravity_proxy/managed_proxy/settings.py`
+- Modify: `src/antigravity_proxy/managed_proxy/manager.py`
+- Modify as required: `src/antigravity_proxy/main.py`
+- Modify: `tests/managed_proxy/test_credentials.py`
+- Modify: `tests/managed_proxy/test_manager.py`
+- Modify: `tests/db/test_migrations.py`
+- Modify: `docs/deployment/windows.md`
+- Modify: `deploy/docker/README.md`
+
+**Interfaces:**
+- Persists one non-secret `managed_proxy.installation` JSON record containing `installation_id` as a UUID string and `data_dir_fingerprint` as a lowercase full SHA-256 of the canonical data directory.
+- The public/private configuration reference remains exactly `managed-proxy-upstream`; the native keyring item is namespaced by the complete installation ID and data-directory fingerprint.
+- Produces async `ManagedProxySettingsService.ensure_credential_binding() -> CredentialBinding`, called before configuration writer scopes or secret reads. Secret lookup itself is read-only with respect to SQLite.
+- A canonical data-directory mismatch rotates the binding and makes the namespaced password unavailable until explicit password entry. It never reads, copies, claims or deletes the legacy shared item.
+
+- [ ] **Step 1: Write failing binding tests.** Cover two independent data directories, a live database clone, a moved database, case/junction aliases of the same directory, concurrent first start and restart stability. Assert clones/moves cannot read, replace or clear the source secret and remain suspended until password re-entry.
+- [ ] **Step 2: Write failing legacy and transaction tests.** Prove an old shared item is never automatically read or deleted, stale databases cannot claim it, and `test_upstream` with an upgraded password reference does not attempt a nested `BEGIN IMMEDIATE` or map a database lock to `proxy_upstream_unreachable`.
+- [ ] **Step 3: Write failing migration tests.** Upgrade creates or preserves the binding, downgrade to `0006_task_lifecycle` retains the opaque row, and re-upgrade reuses exactly the same binding. The unknown row must remain harmless to the older schema.
+- [ ] **Step 4: Implement canonical data-directory fingerprinting, binding rotation and fully namespaced native keyring items.** Resolve filesystem aliases before hashing, never persist the raw canonical path, and keep all diagnostics fixed and secret-free.
+- [ ] **Step 5: Remove ambiguous automatic legacy adoption.** Existing upgraded deployments fail closed with `password_configured=false` until the user explicitly submits the password; document this one-time compatibility action for Windows and Docker.
+- [ ] **Step 6: Move binding initialization outside every config writer and network-probe critical section.** Add race tests covering startup, password mutation, `test_upstream`, retry and restore.
+- [ ] **Step 7: Run focused tests, then the full backend/frontend/static/offline-lock and packaging/actual-EXE matrix.** Keep real Linux Docker, elevated Windows and vendor-authenticated evidence marked pending.
+- [ ] **Step 8: Commit with `git commit -m "fix: harden managed proxy credential binding"`.**
+
 ## Final Verification
 
 - [ ] Run `uv run pytest -q`, `uv run ruff check .` and `uv run mypy src` on the completed backend.

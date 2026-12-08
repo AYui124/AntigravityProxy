@@ -32,7 +32,9 @@ def _prepare_url(database_url: str, data_dir: Path | None) -> URL:
     if url.get_backend_name() != "sqlite" or not url.database:
         raise ValueError("Expected a SQLite URL with a database path")
     if data_dir is not None:
-        ensure_private_data_dir(data_dir)
+        # Settings builds the database URL from the resolved data directory.
+        # Secure that actual directory even when the configured name is an alias.
+        ensure_private_data_dir(Path(url.database).parent)
     else:
         # A URL override can point into a shared directory. Only set mode when
         # creating its parent, never change permissions on an existing parent.

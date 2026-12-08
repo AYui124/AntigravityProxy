@@ -124,6 +124,7 @@ class ConfigTransitions:
             await self._owned(db, intent.operation_id)
 
         if intent.password_action == "set":
+            await self.settings.ensure_credential_binding()
             # Record conclusive absence before a first write. Replacing a
             # present secret cannot be proven from presence after a crash.
             async with self.settings.writer() as db:
@@ -142,6 +143,7 @@ class ConfigTransitions:
             row.value = current.model_dump()
 
     async def commit(self, intent: Transition) -> ManagedProxyConfig:
+        await self.settings.ensure_credential_binding()
         async with self.settings.writer() as db:
             row, current = await self._owned(db, intent.operation_id)
             check_password = current.password_action != "unchanged"

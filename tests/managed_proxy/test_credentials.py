@@ -1,21 +1,31 @@
 import asyncio
 import json
-from contextlib import asynccontextmanager
+import os
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from hashlib import sha256
 from threading import Event
+from uuid import UUID
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from antigravity_proxy.db.models import ProxyAuditEvent, SystemSetting
 from antigravity_proxy.db.session import create_engine, run_migrations, session_factory
-from antigravity_proxy.managed_proxy.credentials import CredentialStore
+from antigravity_proxy.managed_proxy.credentials import (
+    CredentialBinding,
+    CredentialStore,
+)
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import (
     PASSWORD_REF,
     ManagedProxyConfig,
     ProxyError,
 )
+from antigravity_proxy.paths import AppPaths
 from antigravity_proxy.settings import Settings
+
+from .fakes import Rig, config
 
 
 class MemoryBackend:
@@ -40,7 +50,7 @@ class MemoryBackend:
 
 
 @asynccontextmanager
-async def deployment(path, *, legacy=False):
+async def deployment(path, *, legacy=False, migrate=True):
     settings = Settings(data_dir=path)
     if legacy:
         from alembic import command
@@ -62,7 +72,8 @@ async def deployment(path, *, legacy=False):
                 )
         finally:
             await engine.dispose()
-    run_migrations(settings.database_url)
+    if migrate:
+        run_migrations(settings.database_url)
     engine = create_engine(settings)
     try:
         yield session_factory(engine)
@@ -96,71 +107,186 @@ async def test_deployments_share_backend_without_sharing_credentials(tmp_path, c
 
 
 @pytest.mark.asyncio
-async def test_concurrent_legacy_read_adopts_once_and_keeps_other_deployment_isolated(
-    tmp_path,
-):
-    backend = MemoryBackend()
+async def test_upgraded_databases_never_touch_ambiguous_legacy_items(tmp_path, caplog):
     legacy_slot = ("AntigravityProxy", PASSWORD_REF)
-    backend.items[legacy_slot] = "legacy-canary"
+    owner_slot = ("AntigravityProxy.managed-proxy-legacy-owner", PASSWORD_REF)
+    attempts = []
+
+    class TracedBackend(MemoryBackend):
+        def get_password(self, service, username):
+            attempts.append((service, username))
+            return super().get_password(service, username)
+
+        def set_password(self, service, username, password):
+            attempts.append((service, username))
+            return super().set_password(service, username, password)
+
+        def delete_password(self, service, username):
+            attempts.append((service, username))
+            return super().delete_password(service, username)
+
+    backend = TracedBackend()
+    canary = "private-" + "legacy-isolation-sentinel"
+    backend.items[legacy_slot] = canary
     async with (
         deployment(tmp_path / "one", legacy=True) as one,
         deployment(tmp_path / "two", legacy=True) as two,
     ):
-        services = [
-            ManagedProxySettingsService(db, CredentialStore(backend))
-            for db in (one, two)
+        first = ManagedProxySettingsService(one, CredentialStore(backend))
+        stale = ManagedProxySettingsService(two, CredentialStore(backend))
+        assert await asyncio.gather(first.password_value(), stale.password_value()) == [
+            None,
+            None,
         ]
-        values = await asyncio.gather(
-            *(service.password_value() for service in services)
-        )
-        assert values.count("legacy-canary") == 1 and values.count(None) == 1
-        owner, other = (
-            services[values.index(value)] for value in ("legacy-canary", None)
-        )
-        assert legacy_slot not in backend.items
-        await other.set_password("independent")
-        await other.clear_password()
-        assert await owner.password_value() == "legacy-canary"
-        await owner.clear_password()
-        assert "legacy-canary" not in backend.items.values()
+        await first.set_password("explicit credential")
+        await stale.clear_password()
+        assert await first.password_value() == "explicit credential"
+        await first.clear_password()
+        assert await stale.password_value() is None
+        assert backend.items == {legacy_slot: canary}
+        assert legacy_slot not in attempts and owner_slot not in attempts
+    assert canary not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["clone", "move"])
+@pytest.mark.asyncio
+async def test_transferred_database_cannot_use_or_mutate_source_item(tmp_path, mode):
+    backend = MemoryBackend()
+    source_dir, target_dir = tmp_path / "source", tmp_path / "target"
+    source = AppPaths.from_data_dir(source_dir).database
+    target = AppPaths.from_data_dir(target_dir).database
+    target_dir.mkdir()
+    canary = "original-" + "transfer-isolation-sentinel"
+    async with deployment(source_dir) as sessions:
+        owner = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        await owner.update(config().model_dump(exclude={"password_configured"}))
+        await owner.set_password(canary)
+        async with sessions() as db:
+            original = (await db.get(SystemSetting, "managed_proxy.installation")).value
+        if mode == "clone":
+            with (
+                closing(sqlite3.connect(source)) as live,
+                closing(sqlite3.connect(target)) as clone,
+            ):
+                live.backup(clone)
+    if mode == "move":
+        source.replace(target)
+    async with deployment(target_dir) as sessions:
+        rig = Rig(sessions, target_dir)
+        moved = rig.settings
+        moved.credentials = CredentialStore(backend)
+        await rig.manager.start()
+        try:
+            suspended = await rig.manager.retry()
+            assert suspended.phase == "suspended"
+            assert suspended.error_code == "proxy_secret_unavailable"
+            assert not rig.platform.preflight_started.is_set()
+            assert await moved.password_value() is None
+            await moved.clear_password()
+            assert list(backend.items.values()) == [canary]
+            repaired = await rig.manager.apply(config(), "new credential", True)
+            assert repaired.phase == "ready"
+            assert await moved.password_value() == "new credential"
+            await moved.clear_password()
+            assert list(backend.items.values()) == [canary]
+        finally:
+            await rig.manager.close()
+        async with sessions() as db:
+            binding = (await db.get(SystemSetting, "managed_proxy.installation")).value
+            assert binding["installation_id"] != original["installation_id"]
+            assert binding["data_dir_fingerprint"] != original["data_dir_fingerprint"]
+    if mode == "clone":
+        async with deployment(source_dir) as sessions:
+            owner = ManagedProxySettingsService(sessions, CredentialStore(backend))
+            assert await owner.password_value() == canary
 
 
 @pytest.mark.asyncio
-async def test_legacy_copy_failure_keeps_claim_reserved_for_the_same_installation(
-    tmp_path, caplog
+async def test_directory_aliases_and_restart_use_full_binding(
+    tmp_path, windows_junction_chain
 ):
-    ref = ("AntigravityProxy", PASSWORD_REF)
+    backend = MemoryBackend()
+    directory = tmp_path / "MixedCase%20"
+    directory.mkdir()
+    if os.name == "nt":
+        alias, _ = windows_junction_chain(directory)
+        aliases = [alias, directory.with_name(directory.name.swapcase())]
+    else:
+        alias = tmp_path / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        aliases = [alias]
+    aliases += [directory / ".." / directory.name, directory]
+    async with deployment(directory) as sessions:
+        first = ManagedProxySettingsService(sessions, CredentialStore(backend))
+        await first.set_password("credential")
+        async with sessions() as db:
+            binding = (await db.get(SystemSetting, "managed_proxy.installation")).value
+        identity = UUID(binding["installation_id"])
+        assert identity.version == 4
+        fingerprint = sha256(os.fsencode(directory.resolve(strict=True))).hexdigest()
+        assert binding["data_dir_fingerprint"] == fingerprint
+        ((native_item, native_reference),) = backend.items
+        assert str(identity) in native_item and fingerprint in native_item
+        assert native_reference == "managed-proxy-upstream"
+        assert str(directory) not in json.dumps(binding)
+    for path in aliases:
+        async with deployment(path) as sessions:
+            reopened = ManagedProxySettingsService(sessions, CredentialStore(backend))
+            await reopened.update({"probe_timeout_seconds": 8})
+            assert await reopened.password_value() == "credential"
+            async with sessions() as db:
+                assert (
+                    await db.get(SystemSetting, "managed_proxy.installation")
+                ).value == binding
 
-    class FailingCopy(MemoryBackend):
-        interrupt = True
 
-        def set_password(self, service, username, password):
-            if self.interrupt and password == "private-legacy-canary":
-                raise RuntimeError(password)
-            super().set_password(service, username, password)
+@pytest.mark.asyncio
+async def test_concurrent_binding_initialization_converges_across_engines(tmp_path):
+    backend = MemoryBackend()
+    async with (
+        deployment(tmp_path) as one,
+        deployment(tmp_path, migrate=False) as two,
+    ):
+        async with one.begin() as db:
+            await db.delete(await db.get(SystemSetting, "managed_proxy.installation"))
+        first = ManagedProxySettingsService(one, CredentialStore(backend))
+        second = ManagedProxySettingsService(two, CredentialStore(backend))
+        first_binding, second_binding = await asyncio.gather(
+            first.ensure_credential_binding(), second.ensure_credential_binding()
+        )
+        assert first_binding == second_binding
+        await first.set_password("first startup credential")
+        assert await second.password_value() == "first startup credential"
+        assert len(backend.items) == 1
+        async with two() as db:
+            binding = (await db.get(SystemSetting, "managed_proxy.installation")).value
+        assert next(iter(backend.items))[0].endswith(binding["data_dir_fingerprint"])
 
-    backend = FailingCopy()
-    backend.items[ref] = "private-legacy-canary"
-    first, second = tmp_path / "first", tmp_path / "second"
-    async with deployment(first, legacy=True) as one:
-        owner = ManagedProxySettingsService(one, CredentialStore(backend))
-        with pytest.raises(ProxyError, match="^proxy_secret_unavailable$") as failed:
-            await owner.password_value()
-        assert failed.value.__context__ is None
-        assert backend.items[ref] == "private-legacy-canary"
-    async with deployment(second, legacy=True) as two:
-        other = ManagedProxySettingsService(two, CredentialStore(backend))
-        assert await other.password_value() is None
-        await other.clear_password()
-        assert backend.items[ref] == "private-legacy-canary"
-    backend.interrupt = False
-    async with deployment(first) as one:
-        restarted = ManagedProxySettingsService(one, CredentialStore(backend))
-        assert await restarted.password_value() == "private-legacy-canary"
-        assert ref not in backend.items
-        await restarted.clear_password()
-        assert await restarted.password_value() is None
-    assert "private-legacy-canary" not in caplog.text
+
+@pytest.mark.asyncio
+async def test_secret_lookup_does_not_flush_caller_config_writes(database):
+    service = ManagedProxySettingsService(database, CredentialStore(MemoryBackend()))
+    await service.set_password("stored credential")
+    engine = database.kw["bind"].sync_engine
+    statements = []
+
+    def observe(_, __, statement, *args):
+        statements.append(statement)
+
+    async with service.writer() as db:
+        row = await db.get(SystemSetting, "managed_proxy.config")
+        row.value = row.value | {"probe_timeout_seconds": 8}
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            assert (
+                await service.password_value_in_transaction(db) == "stored credential"
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+        assert statements and all(
+            sql.lstrip().startswith("SELECT") for sql in statements
+        )
+    assert (await service.get()).probe_timeout_seconds == 8
 
 
 @pytest.mark.asyncio
@@ -223,7 +349,9 @@ async def test_production_selector_rejects_insecure_backend(monkeypatch):
     for backend in (Keyring(), MemoryBackend()):
         monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
         with pytest.raises(ProxyError, match="^proxy_secret_unavailable$"):
-            await CredentialStore().set(PASSWORD_REF, "0" * 32, "private value")
+            await CredentialStore().set(
+                PASSWORD_REF, CredentialBinding.new("0" * 64), "private value"
+            )
 
 
 @pytest.mark.asyncio

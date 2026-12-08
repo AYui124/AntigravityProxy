@@ -132,6 +132,8 @@ The image build selects sing-box 1.14.8 from the project's asset lock and verifi
 
 The entrypoint starts the private D-Bus session and unlocks the keyring. The Proxy reads its durable network settings and reconciles outstanding route ownership. A clean disabled startup leaves the device, helper, privileges and resolver untouched. Enable or enabled restoration checks those prerequisites, starts the helper, verifies its TUN interface and DNS routes, queries each supplied resolver through the TUN and checks Google HTTPS before admitting work. A failed restoration leaves the managed runtime fenced.
 
+If you previously saved an upstream password with a pre-release build, enter it once in **Settings → Managed proxy** after upgrading. Enter it again when you move or copy the database to a different data directory inside the container. An enabled tunnel that requires a password stays suspended until the credential is available. For ordinary container restarts and recreation, retain the data and keyring volumes and the same data directory inside the container.
+
 For an explicit provisioning check, run the following command before enabling managed TUN. The separate container checks helper execution, locally inspects the resolver routes, then sends each supplied resolver an A query for `www.google.com.` within a shared five-second deadline.
 
 ```sh

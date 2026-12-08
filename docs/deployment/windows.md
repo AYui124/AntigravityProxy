@@ -59,6 +59,8 @@ Enter the explicit mixed upstream host and port under **Settings → Managed pro
 
 If enable reports `proxy_privilege_required`, stop the unelevated instance and start the same executable with **Run as administrator** under the same Windows identity and data directory. An already-saved enable intent is verified on startup. Start normally without elevation for deployments that keep managed TUN disabled. An enabled deployment also requires elevation on subsequent starts, including after Windows sign-in. Use the runtime identity that owns the data, upstream credential and CLI login.
 
+If you previously saved an upstream password with a pre-release build, enter it once in **Settings → Managed proxy** after upgrading. Repeat this step if you move or copy the database to a different data directory. Enabled tunnels that require a password stay suspended until the credential is available. Restarts using the same physical directory and Windows user can use the password saved in Windows Credential Manager.
+
 ### Recovery
 
 When the tunnel loses readiness, wait for Proxy to finish stopping the managed processes. Restore the upstream or reverse the interfering network change and use **Retry** in the managed proxy panel. Submit a new task after readiness returns. The panel can also disable managed TUN once route restoration succeeds.
