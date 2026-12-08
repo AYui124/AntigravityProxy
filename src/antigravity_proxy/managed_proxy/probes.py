@@ -76,6 +76,7 @@ class ProbeFailure(ProxyError):
 def proxy_url(
     scheme: str, config: ManagedProxyConfig, address: IPAddress, password: str | None
 ) -> str:
+    address = canonical_ip(address)
     host = f"[{address}]" if isinstance(address, IPv6Address) else str(address)
     auth = ""
     if config.username is not None or password is not None:
@@ -131,7 +132,7 @@ async def lookup_managed_dns(
         raise ProxyError("proxy_dns_failed") from None
     if not addresses:
         raise ProxyError("proxy_dns_failed")
-    return tuple(addresses)
+    return tuple(dict.fromkeys(map(canonical_ip, addresses)))
 
 
 class HttpsProbe(Protocol):
@@ -199,14 +200,12 @@ class TunnelProbes:
         if not addresses:
             raise ProxyError("proxy_upstream_unreachable")
         for address in addresses:
-            effective = address
-            if isinstance(address, IPv6Address):
-                if address.scope_id is not None:
-                    raise ProxyError("proxy_configuration_error")
-                effective = address.ipv4_mapped or address
+            if isinstance(address, IPv6Address) and address.scope_id is not None:
+                raise ProxyError("proxy_configuration_error")
+            effective = canonical_ip(address)
             if effective in TUN_IPV4.network or effective in TUN_IPV6.network:
                 raise ProxyError("proxy_configuration_error")
-        return addresses
+        return tuple(dict.fromkeys(map(canonical_ip, addresses)))
 
     async def upstream(
         self, config: ManagedProxyConfig, password: str | None
@@ -257,7 +256,8 @@ class TunnelProbes:
                 stage = "proxy_route_failed"
                 exclusions = {canonical_ip(ip) for ip in upstream_ips}
                 target = next(
-                    (ip for ip in answers if canonical_ip(ip) not in exclusions), None
+                    (ip for ip in map(canonical_ip, answers) if ip not in exclusions),
+                    None,
                 )
                 if target is None:
                     raise ProxyError(stage)

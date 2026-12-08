@@ -109,7 +109,7 @@ def test_executable_initializes_serves_and_discovers_external_agy(tmp_path):
                 ).fetchone() == (1,)
                 assert db.execute(
                     "SELECT version_num FROM alembic_version"
-                ).fetchone() == ("0006_task_lifecycle",)
+                ).fetchone() == ("0007_proxy_installation",)
                 row = db.execute(
                     "SELECT executable_path,version,status FROM cli_installations"
                 ).fetchone()

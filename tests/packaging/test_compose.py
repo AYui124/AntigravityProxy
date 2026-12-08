@@ -500,4 +500,4 @@ with sqlite3.connect(AppPaths.from_settings(load_settings()).database) as connec
         "0005_managed_proxy_audit",
     )
     compose("up", "-d", "--wait", "proxy")
-    compose("exec", "-T", "proxy", "python", "-c", verify, "0006_task_lifecycle")
+    compose("exec", "-T", "proxy", "python", "-c", verify, "0007_proxy_installation")

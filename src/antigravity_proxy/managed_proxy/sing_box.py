@@ -4,6 +4,7 @@ from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from typing import Literal
 from urllib.parse import urlsplit
 
+from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
 from antigravity_proxy.managed_proxy.types import (
     TUN_IPV4,
     TUN_IPV6,
@@ -68,15 +69,16 @@ class SingBoxCompiler:
         except ValueError:
             literal = None
         pins = []
-        for address in dict.fromkeys(upstream_ips):
-            effective = address
-            if isinstance(address, IPv6Address):
-                effective = address.ipv4_mapped or address
+        if any(
+            isinstance(ip, IPv6Address) and ip.scope_id is not None
+            for ip in upstream_ips
+        ):
+            raise ProxyError("proxy_configuration_error")
+        for address in dict.fromkeys(map(canonical_ip, upstream_ips)):
             if (
-                effective in TUN_IPV4.network
-                or effective in TUN_IPV6.network
+                address in TUN_IPV4.network
+                or address in TUN_IPV6.network
                 or (literal is not None and address != literal)
-                or (isinstance(address, IPv6Address) and address.scope_id is not None)
             ):
                 raise ProxyError("proxy_configuration_error")
             pins.append(f"{address}/{address.max_prefixlen}")
@@ -84,7 +86,7 @@ class SingBoxCompiler:
             "type": "socks",
             "tag": "upstream",
             "version": "5",
-            "server": str(upstream_ips[0]),
+            "server": str(canonical_ip(upstream_ips[0])),
             "server_port": config.upstream_port,
             "connect_timeout": f"{config.connect_timeout_seconds}s",
         }

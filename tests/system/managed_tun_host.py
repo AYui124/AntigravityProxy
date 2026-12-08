@@ -11,6 +11,8 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
+
 
 def endpoint(value):
     try:
@@ -23,7 +25,7 @@ def endpoint(value):
             and port
             and not (url.path or url.query or url.fragment or "%" in value)
         ):
-            return address, port
+            return canonical_ip(address), port
     except (ValueError, TypeError):
         pass
     raise ValueError("Supply the mixed upstream as a literal IP and port.")
@@ -58,6 +60,9 @@ class Gate:
             os.environ.get("ANTIGRAVITY_TEST_UPSTREAM", "")
         )
         self.managed = profile == "managed"
+        self.fault = os.environ.get("ANTIGRAVITY_TUN_FAULT", "upstream")
+        if self.fault not in {"upstream", "helper-exit", "route-loss"}:
+            raise ValueError("Unknown managed TUN fault mode")
         self.project = (
             "agy-tun-gate" if self.managed else f"agy-tun-base-{uuid.uuid4().hex[:10]}"
         )
@@ -109,7 +114,12 @@ class Gate:
         self.overlay.write_text(json.dumps({"services": {"proxy": service}}))
         (self.control / "inputs").write_text(
             json.dumps(
-                {"address": str(self.address), "port": self.port, "phase": self.phase}
+                {
+                    "address": str(self.address),
+                    "port": self.port,
+                    "phase": self.phase,
+                    "fault": self.fault,
+                }
             )
         )
 
@@ -194,9 +204,9 @@ class Gate:
     def observed_ip(self, marker):
         value = self.observe(marker)
         assert "%" not in value
-        return ip_address(value)
+        return canonical_ip(ip_address(value))
 
-    def outage(self, baseline):
+    def outage(self, baseline, fault="upstream"):
         interface = self.observe("interface")
         assert re.fullmatch(r"[a-zA-Z0-9_-]{1,15}", interface)
         resolver = self.observed_ip("resolver")
@@ -268,10 +278,48 @@ class Gate:
             self.observe("probed")
             google_packets = self.counters()["google"] - google_before
             assert google_packets > 0
-            self.observe("running-queued")
+            self.observe("health-ok", 120)
+            self.observe("fetch-ok", 180)
+            self.observe("running-queued", 150)
             before = self.counters()
             assert before["mixed"] > 0 and before["tun"] > 0 and before["direct"] == 0
             assert before["direct_dns"] == 0
+            if fault != "upstream":
+                started = time.monotonic()
+                if fault == "route-loss":
+                    # Match the pinned helper's private routing table and the
+                    # measured TUN link in the selected container namespace.
+                    for flag in ("-4", "-6"):
+                        command(
+                            *self.net[:-1],
+                            "ip",
+                            flag,
+                            "route",
+                            "flush",
+                            "table",
+                            "2022",
+                            "dev",
+                            interface,
+                        )
+                (self.control / ("induce-" + fault)).touch()
+                self.observe("fault-observed", 15)
+                self.observe("suspended", 30)
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                time.sleep(2)
+                after = self.counters()
+                assert after["direct"] == 0 and after["direct_dns"] == 0
+                assert host_routes() == baseline
+                print(
+                    fault + " evidence",
+                    json.dumps(
+                        {
+                            "detection_and_reap_ms": elapsed_ms,
+                            "direct_packets": after["direct"],
+                            "direct_dns_packets": after["direct_dns"],
+                        }
+                    ),
+                )
+                return
             command(
                 *self.net,
                 "-f",
@@ -291,7 +339,8 @@ class Gate:
             # across reconnection, automatic/manual retry, and the fresh ACP fetch.
             command(*self.net, "flush", "chain", "inet", self.table, "outage")
             (self.control / "reconnected").touch()
-            self.observe("recovered", 240)
+            self.observe("recovery-health-ok", 150)
+            self.observe("recovered", 180)
             recovered = self.counters()
             assert recovered["direct"] == 0 and recovered["direct_dns"] == 0
             assert (
@@ -333,8 +382,10 @@ class Gate:
             first = self.up()
             baseline = self.baseline()
             if self.managed:
-                self.outage(baseline)
+                self.outage(baseline, self.fault)
                 assert host_routes() == baseline
+                if self.fault != "upstream":
+                    return
                 self.phase = "recreate"
                 inputs = self.control / "inputs"
                 inputs.write_text(

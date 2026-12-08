@@ -71,7 +71,7 @@ def test_upgrade_empty_database_and_repeat(tmp_path: Path) -> None:
             "system_settings",
         } <= tables
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0006_task_lifecycle",
+            "0007_proxy_installation",
         )
         assert any(
             row[2:5] == ("responses", "parent_id", "id")
@@ -326,7 +326,7 @@ def test_upgrade_populated_previous_head_preserves_keys_and_links(
     command.upgrade(config, "head")
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0006_task_lifecycle",
+            "0007_proxy_installation",
         )
         assert db.execute(
             "SELECT id, prefix, key_hash, enabled, deleted_at FROM api_keys ORDER BY id"
@@ -364,9 +364,10 @@ os._exit(73)
     result = subprocess.run([sys.executable, "-c", child, str(database)], timeout=15)
     assert result.returncode == 73
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("SELECT key, value FROM system_settings").fetchall() == [
-            ("committed", 1)
-        ]
+        assert db.execute(
+            "SELECT key, value FROM system_settings "
+            "WHERE key IN ('committed', 'incomplete')"
+        ).fetchall() == [("committed", 1)]
         assert (
             db.execute("SELECT version_num FROM alembic_version").fetchone() == revision
         )

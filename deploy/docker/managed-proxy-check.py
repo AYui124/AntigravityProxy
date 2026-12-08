@@ -1,20 +1,22 @@
 """Build the locked helper or check its Linux Docker execution prerequisites."""
 
 import hashlib
-import os
 import platform
 import shutil
-import subprocess
 import sys
 import tarfile
 from pathlib import Path
 from tempfile import TemporaryFile
+from time import monotonic
 from urllib.request import urlopen
 
+import dns.resolver
+
 from antigravity_proxy.managed_proxy.assets import Asset, AssetManifest
+from antigravity_proxy.managed_proxy.platforms.base import IPAddress
 from antigravity_proxy.managed_proxy.platforms.linux import (
     LinuxKernel,
-    routable_nameservers,
+    verify_docker_environment,
 )
 from antigravity_proxy.managed_proxy.types import ProxyError
 
@@ -43,23 +45,27 @@ def install(asset: Asset, destination: Path) -> None:
                     shutil.copyfileobj(binary, target)
 
 
-def preflight() -> None:
+def preflight() -> tuple[IPAddress, ...]:
     kernel = LinuxKernel()
-    version = kernel.verify(HELPER)
-    if sys.platform != "linux":
-        raise ProxyError("proxy_privilege_required")
-    flags = os.statvfs(HELPER).f_flag
-    if flags & os.ST_NOSUID or not flags & os.ST_RDONLY:
-        raise ProxyError("proxy_privilege_required")
-    # Exercise file-capability exec under this mount/bounding set before serving.
-    result = subprocess.run(
-        [HELPER, "version"], capture_output=True, timeout=5, check=True
-    )
-    if f"sing-box version {version}".encode() not in result.stdout.splitlines():
-        raise ProxyError("proxy_helper_invalid")
-    # Durable network intent has not been loaded yet. Inspect routes without I/O
-    # to a resolver. The app's manager authorizes active DNS after restoration.
-    routable_nameservers(kernel)
+    return verify_docker_environment(kernel, HELPER, kernel.verify(HELPER))
+
+
+def probe_resolvers(servers: tuple[IPAddress, ...]) -> None:
+    deadline = monotonic() + 5
+    try:
+        for address in servers:
+            resolver = dns.resolver.Resolver(configure=False)
+            resolver.nameservers = [str(address)]
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not resolver.resolve(
+                "www.google.com.", "A", lifetime=remaining, search=False
+            ):
+                raise ProxyError("proxy_dns_failed")
+    except Exception:
+        pass
+    else:
+        return
+    raise ProxyError("proxy_dns_failed")
 
 
 if __name__ == "__main__":
@@ -68,7 +74,7 @@ if __name__ == "__main__":
             asset = AssetManifest.load().select("sing-box", "linux", platform.machine())
             install(asset, Path(sys.argv[2]))
         elif len(sys.argv) == 1:
-            preflight()
+            probe_resolvers(preflight())
         else:
             raise SystemExit(2)
     except ProxyError as exc:

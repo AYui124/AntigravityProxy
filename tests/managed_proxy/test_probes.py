@@ -10,6 +10,47 @@ from .fakes import Rig, config
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("host", ["mixed.example", "::ffff:192.0.2.44"])
+async def test_mapped_upstream_has_one_ipv4_family_through_activation(
+    database, tmp_path, platform, host, monkeypatch
+):
+    import json
+
+    from antigravity_proxy.managed_proxy.probes import TunnelProbes
+
+    rig = Rig(database, tmp_path)
+    rig.platform.name = platform
+    start = rig.platform.start
+
+    async def resolve(host, port):
+        assert (host, port) == ("mixed.example", 1080)
+        return tuple(map(ip_address, ("::ffff:192.0.2.44", "192.0.2.44")))
+
+    async def verify_pins(path, upstream_ips, claim, *, upstream_port):
+        # The native platform receives the exact pins that were compiled.
+        assert upstream_ips == (ip_address("192.0.2.44"),)
+        document = json.loads(path.read_bytes())
+        excluded = document["inbounds"][0]["route_exclude_address"]
+        assert "192.0.2.44/32" in excluded
+        assert not any("::ffff:" in cidr for cidr in excluded)
+        assert document["outbounds"][0]["server"] == "192.0.2.44"
+        await start(path, upstream_ips, claim, upstream_port=upstream_port)
+
+    monkeypatch.setattr(rig.platform, "start", verify_pins)
+    rig.manager.probes = TunnelProbes(resolve=resolve, request=rig.network.request)
+    await rig.manager.start()
+    try:
+        result = await rig.manager.apply(
+            config(upstream_host=host), None, confirm_global_route=True
+        )
+        assert result.phase == "ready" and result.checks.route
+        async with rig.manager.acquire("acp") as lease:
+            assert lease.environment["ALL_PROXY"] == "socks5h://192.0.2.44:1080"
+    finally:
+        await rig.manager.close()
+
+
 async def test_upstream_only_uses_explicit_socks_and_leaves_tun_disabled(
     database, tmp_path
 ):

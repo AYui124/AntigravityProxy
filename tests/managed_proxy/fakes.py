@@ -23,6 +23,8 @@ class Clock:
 
 
 class Helper:
+    interface = 17
+
     def __init__(self, events):
         self.events = events
         self.exit = asyncio.Event()

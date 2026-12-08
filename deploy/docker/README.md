@@ -130,7 +130,14 @@ dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
 
 The image build selects sing-box 1.14.8 from the project's asset lock and verifies the archive and executable SHA-256 values before installation. The base profile drops all capabilities and applies `no-new-privileges`. The overlay admits NET_ADMIN to the bounding set and permits the verified helper's file-capability transition. The entrypoint clears inheritable and ambient capabilities before running any application code. The image strips setuid/setgid bits from image executables. Use trusted workspace and data mounts, since the overlay permits file-capability transitions.
 
-Before starting D-Bus, the entrypoint verifies the helper, device, capability state and executable version and inspects the resolver routes locally. The Proxy then reads its durable network settings and resolves outstanding route ownership. For confirmed disabled provisioning, each supplied resolver must answer an A query for `www.google.com.` within a shared five-second deadline before the Agy monitor starts. For persisted managed enable, the manager first restores the helper and verifies its TUN interface and DNS routes. It queries each supplied resolver through the TUN and checks Google HTTPS before admitting work. A failed restoration leaves the managed runtime fenced.
+The entrypoint starts the private D-Bus session and unlocks the keyring. The Proxy reads its durable network settings and reconciles outstanding route ownership. A clean disabled startup leaves the device, helper, privileges and resolver untouched. Enable or enabled restoration checks those prerequisites, starts the helper, verifies its TUN interface and DNS routes, queries each supplied resolver through the TUN and checks Google HTTPS before admitting work. A failed restoration leaves the managed runtime fenced.
+
+For an explicit provisioning check, run the following command before enabling managed TUN. The separate container checks helper execution, locally inspects the resolver routes, then sends each supplied resolver an A query for `www.google.com.` within a shared five-second deadline.
+
+```sh
+dc --progress quiet run --rm --no-deps -T --entrypoint /usr/bin/setpriv proxy \
+    --inh-caps=-all --ambient-caps=-all -- python /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py
+```
 
 A configured upstream hostname retains its single-host bootstrap lookup. Use a literal upstream IP to verify zero direct DNS packets on restart. For the restart-during-outage evidence row, keep the test container's path to that endpoint unavailable across restart and start an independent packet counter on the isolated Docker bridge before restarting. Observe from process startup through suspension, then restore the test path and verify ready. Record only the counts and classifications. The harness's in-container counters begin after entrypoint execution.
 
@@ -138,7 +145,7 @@ In Admin → Settings, enter your mixed upstream's reachable address and port. I
 
 ## Disposable Linux outage and persistence gate
 
-Run on the disposable project's local, rootful Linux Docker Engine as host UID 1000 with standard UID mapping, `uv`, `sudo`, `nsenter` and `nft`. Prepare an authenticated mixed upstream and usable account quota for the real secret, login and ACP tests. Set global concurrency to **1** in Admin → Settings. For this timed test use the supplied upstream's literal IP, a managed probe interval of **10 seconds**, a probe timeout of **5 seconds**, and the default Google HTTPS target. Set the same IP and port in the shell without credentials (IPv4 `address:port` or IPv6 `[address]:port`). The harness never searches for an upstream or calls its control interface.
+Run on the disposable project's local, rootful Linux Docker Engine as host UID 1000 with standard UID mapping, `uv`, `sudo`, `nsenter`, `nft` and `ip` from iproute2. Prepare an authenticated mixed upstream and usable account quota for the real secret, login and ACP tests. Set global concurrency to **1** in Admin → Settings. For this timed test use the supplied upstream's literal IP, a managed probe interval of **10 seconds**, a probe timeout of **5 seconds**, and the default Google HTTPS target. Set the same IP and port in the shell without credentials (IPv4 `address:port` or IPv6 `[address]:port`). The harness never searches for an upstream or calls its control interface.
 
 ```sh
 : "${ANTIGRAVITY_TEST_UPSTREAM:?Export the literal mixed upstream IP and port}"
@@ -173,23 +180,34 @@ asyncio.run(provision())
 PY
 
 # Demonstrate fail-closed resolver handling before touching the healthy service.
-bad_resolver=$(mktemp)
-printf 'nameserver 127.0.0.11\n' > "$bad_resolver"
-chmod 0444 "$bad_resolver"
-if ANTIGRAVITY_RESOLV_CONF="$bad_resolver" dc run --rm --no-deps \
-    --entrypoint python proxy /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py; then
-    rm -f "$bad_resolver"; exit 1
-fi
-rm -f "$bad_resolver"
-# Record PASS only if the diagnostic above was proxy_dns_failed.
+(
+    bad_resolver=$(mktemp) || exit 1
+    trap 'rm -f "$bad_resolver"' EXIT
+    printf 'nameserver 127.0.0.11\n' > "$bad_resolver" || exit 1
+    chmod 0444 "$bad_resolver" || exit 1
+    if diagnostic=$(ANTIGRAVITY_RESOLV_CONF="$bad_resolver" dc --progress quiet run --rm --no-deps -T \
+        --entrypoint /usr/bin/setpriv proxy --inh-caps=-all --ambient-caps=-all \
+        -- python /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py 2>&1); then
+        exit 1
+    else
+        test "$?" -eq 1 || exit 1
+    fi
+    test "$diagnostic" = proxy_dns_failed
+) || { printf '%s\n' 'Negative resolver check did not return the expected diagnostic.' >&2; exit 1; }
 
 ANTIGRAVITY_DESTRUCTIVE_TUN=1 uv run --locked pytest \
-    tests/system/test_managed_tun_docker.py -q -s --tb=line
+    tests/system/test_managed_tun_docker.py -q -s --tb=line || exit 1
+ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT=helper-exit uv run --locked pytest \
+    'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
+ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT=route-loss uv run --locked pytest \
+    'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
 dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
 ```
 
 The default test builds a fresh project, checks disabled readiness, attempts enable and compares its route/rule fingerprint. The managed test recreates **only** the prepared Proxy service with a test driver mounted alongside the production ASGI factory. The driver uses the real manager, Secret Service, monitor, scheduler and ACP. Before inducing loss, it measures a deliberate DNS lookup to the supplied resolver and a TLS-verified Google HTTPS request to an address from that answer. The host counts both flows on the TUN interface and waits for a fetch event from the selected running turn while another task is queued. It then drops only traffic to the supplied mixed upstream IP and port inside the verified container network namespace. After suspension, the guest scans its private PID namespace for every process started after its pre-application baseline, including renamed or reparented children.
 
 Recovery removes the outage rule and keeps the packet counters active through retry, a fresh ACP fetch and verification that the old task rows remain terminal. The gate requires new TUN and upstream packets and zero unexpected direct egress or direct DNS before removing its observation table. The driver checks persisted state and fresh authenticated usage after both recreation and restart, then restores the normal service command. For recovery after an interrupted harness run use `dc up -d --force-recreate --wait proxy` on the disposable project. Recreating the container also discards its private network namespace and test table. Keep the volumes and the original unlock file.
+
+The two additional runs use fresh namespaces and the same active-turn, queued-task and packet barriers. `helper-exit` kills only the verified sing-box child with SIGKILL and observes the TUN disappear. `route-loss` removes the TUN's routes from sing-box's private table in that namespace and verifies the measured Google flow no longer selects the TUN. Keep the counters running from before the fault through task failure, process-tree reap and denied new admission. Both runs require zero direct egress and direct DNS packets. The harness recreates the service to recover from uncertain route ownership.
 
 Copy only the version summary, numeric counters, detection time and pass/fail observations into the [Linux release evidence](../../docs/deployment/evidence/managed-tun-linux.md). Record the interactive login under TUN separately. Native evidence remains pending until the Linux run completes.

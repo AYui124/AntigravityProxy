@@ -222,12 +222,15 @@ async def exercise(state, before):
         record("recreated" if inputs["phase"] == "recreate" else "restarted")
         return
 
-    record("interface", socket.if_indextoname(tunnel))
+    interface = socket.if_indextoname(tunnel)
+    record("interface", interface)
     await measured_probes(
         manager.platform, kernel.nameservers()[0], address, config.probe_timeout_seconds
     )
     await fresh_health(state)
+    record("health-ok")
     await fetch(state)
+    record("fetch-ok")
     # A long real prompt keeps an ACP turn active while one further task queues.
     spec = await task_spec(
         state,
@@ -245,8 +248,26 @@ async def exercise(state, before):
             and queued.id in state.scheduler.snapshot().queued
         )
         record("running-queued")
+        fault = inputs["fault"]
+        if fault != "upstream":
+            async with asyncio.timeout(10):
+                await wait_for("induce-" + fault)
+                if fault == "helper-exit":
+                    helpers[0].kill()
+                    while interface in {name for _, name in socket.if_nameindex()}:
+                        await asyncio.sleep(0.05)
+                else:
+                    google = ip_address((CONTROL / "google-target").read_text())
+                    route = await asyncio.to_thread(
+                        kernel.route, google, protocol=socket.IPPROTO_TCP, port=443
+                    )
+                    assert route != tunnel
+            record("fault-observed")
         async with asyncio.timeout(30):
-            while (await manager.status()).phase != "suspended":
+            terminal_phases = (
+                {"suspended"} if fault == "upstream" else {"suspended", "error"}
+            )
+            while (await manager.status()).phase not in terminal_phases:
                 await asyncio.sleep(0.05)
             for handle in (running, queued):
                 event = await handle.wait()
@@ -265,11 +286,14 @@ async def exercise(state, before):
     else:
         raise AssertionError("Outage admitted a new task")
     record("suspended")
+    if fault != "upstream":
+        return
     await wait_for("reconnected")
     if (await manager.status()).phase == "suspended":
         await manager.retry()
     assert (await manager.status()).phase == "ready"
     await fresh_health(state)
+    record("recovery-health-ok")
     await fetch(state)
     await failed_rows(state, ids)
     record("recovered")

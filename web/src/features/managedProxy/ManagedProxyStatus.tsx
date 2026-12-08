@@ -16,7 +16,8 @@ export function StatusLine({ view }: { view: ProxyView }) {
   const endpoint = host && (host.includes(':') ? '[' + host + ']' : host) + (config.upstream_port ? ':' + config.upstream_port : '');
   return <Group align="flex-start" justify="space-between">
     <Stack gap={2} miw={0} flex={1}><Text size="sm" c="dimmed">{platform === 'win32' ? 'Windows' : 'Linux / Docker'} · mixed 上游</Text>
-      <Text fw={600} style={{ overflowWrap: 'anywhere' }}>{endpoint || '尚未配置上游'}</Text></Stack>
+      <Text fw={600} style={{ overflowWrap: 'anywhere' }}>{endpoint || '尚未配置上游'}</Text>
+      {snapshot.interface_id && <Text size="sm" c="dimmed">TUN 接口 · {snapshot.interface_id}</Text>}</Stack>
     <Badge variant="light" color={color}>{phases[snapshot.phase]}</Badge>
   </Group>;
 }

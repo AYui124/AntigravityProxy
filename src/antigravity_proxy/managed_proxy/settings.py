@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,6 +24,7 @@ from antigravity_proxy.services.resources import ResourceError, ResourceService
 
 _CONFIG_KEY = "managed_proxy.config"
 _PENDING_KEY = "managed_proxy.pending_password"
+_INSTALLATION_KEY = "managed_proxy.installation"
 PasswordGuard = Callable[[AsyncSession], Awaitable[None]]
 
 
@@ -33,6 +34,13 @@ class _PendingPassword(BaseModel):
     operation_id: str
     action: PasswordAction
     was_present: bool
+
+
+class _Installation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
+    legacy_candidate: bool
 
 
 def _validate(values: object) -> ManagedProxyConfig:
@@ -140,6 +148,33 @@ class ManagedProxySettingsService(ResourceService):
         row.value = values
         add_event(db, action, "success")
 
+    @staticmethod
+    async def _installation(db: AsyncSession) -> tuple[SystemSetting, _Installation]:
+        row = await db.get(SystemSetting, _INSTALLATION_KEY)
+        if row is not None:
+            try:
+                return row, _Installation.model_validate(row.value)
+            except ValidationError:
+                pass
+        raise ProxyError("proxy_secret_unavailable")
+
+    async def password_value_in_transaction(self, db: AsyncSession) -> str | None:
+        """Read the installation credential, reconciling legacy state under a writer."""
+        row, installation = await self._installation(db)
+        if not installation.legacy_candidate:
+            return await self.credentials.get(PASSWORD_REF, installation.id)
+        value = await self.credentials.adopt_legacy(PASSWORD_REF, installation.id)
+        row.value = installation.model_dump() | {"legacy_candidate": False}
+        return value
+
+    async def password_value(self) -> str | None:
+        async with self.factory() as db:
+            _, installation = await self._installation(db)
+        if not installation.legacy_candidate:
+            return await self.credentials.get(PASSWORD_REF, installation.id)
+        async with self.writer() as db:
+            return await self.password_value_in_transaction(db)
+
     async def _recover(
         self, db: AsyncSession, row: SystemSetting, *, explicit_retry: bool = False
     ) -> None:
@@ -150,7 +185,7 @@ class ManagedProxySettingsService(ResourceService):
             pending = _PendingPassword.model_validate(marker.value)
         except ValidationError:
             raise ProxyError("proxy_configuration_error") from None
-        present = await self.credentials.get(PASSWORD_REF) is not None
+        present = await self.password_value_in_transaction(db) is not None
         if (pending.action == "password_cleared" and not present) or (
             pending.action == "password_set" and not pending.was_present and present
         ):
@@ -177,7 +212,7 @@ class ManagedProxySettingsService(ResourceService):
                 if action == "password_set" and not isinstance(password, str):
                     raise ProxyError("proxy_configuration_error")
                 await self._recover(db, row, explicit_retry=True)
-                was_present = await self.credentials.get(PASSWORD_REF) is not None
+                was_present = await self.password_value_in_transaction(db) is not None
                 if action == "password_cleared" and not was_present:
                     # No external mutation remains. Commit the reference and audit now.
                     self._complete(db, row, action)
@@ -205,10 +240,11 @@ class ManagedProxySettingsService(ResourceService):
                     # An explicit retry or conclusive recovery already consumed it.
                     raise ProxyCredentialRetryRequired(action)
                 row = await self._row(db)
+                _, installation = await self._installation(db)
                 if password is None:
-                    await self.credentials.delete(PASSWORD_REF)
+                    await self.credentials.delete(PASSWORD_REF, installation.id)
                 else:
-                    await self.credentials.set(PASSWORD_REF, password)
+                    await self.credentials.set(PASSWORD_REF, installation.id, password)
                 self._complete(db, row, action)
                 await db.delete(marker)
             return

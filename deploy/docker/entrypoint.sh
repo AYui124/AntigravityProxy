@@ -23,9 +23,7 @@ fi
 
 secret=/run/secrets/keyring_unlock
 case "${ANTIGRAVITY_DOCKER_MANAGED_TUN:-0}" in
-    0) ;;
-    1) python /opt/antigravity-proxy/deploy/docker/managed-proxy-check.py \
-        || fail 'Managed TUN preflight failed. Check the profile, helper, device and resolver mount.' ;;
+    0|1) ;;
     *) fail 'Invalid managed TUN profile setting.' ;;
 esac
 [ -f "$secret" ] && [ -r "$secret" ] && [ -s "$secret" ] \

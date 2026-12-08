@@ -59,7 +59,7 @@ def check_resolvers(addresses: tuple[IPAddress, ...]) -> None:
 
 
 def routable_nameservers(kernel: "LinuxKernel") -> tuple[IPAddress, ...]:
-    addresses = tuple(dict.fromkeys(kernel.nameservers()))
+    addresses = tuple(dict.fromkeys(map(canonical_ip, kernel.nameservers())))
     check_resolvers(addresses)
     loopback = socket.if_nametoindex("lo")
     for address in addresses:
@@ -67,6 +67,27 @@ def routable_nameservers(kernel: "LinuxKernel") -> tuple[IPAddress, ...]:
             if kernel.route(address, protocol=protocol, port=53) in (None, loopback):
                 raise ProxyError("proxy_dns_failed")
     return addresses
+
+
+def verify_docker_environment(
+    kernel: "LinuxKernel", helper: Path, version: str
+) -> tuple[IPAddress, ...]:
+    with _native_error("proxy_privilege_required"):
+        flags = os.statvfs(helper).f_flag  # type: ignore[attr-defined]
+        if flags & os.ST_NOSUID or not flags & os.ST_RDONLY:  # type: ignore[attr-defined]
+            raise ProxyError("proxy_privilege_required")
+    try:
+        result = subprocess.run(
+            [helper, "version"], capture_output=True, timeout=5, check=True
+        )
+    except PermissionError:
+        raise ProxyError("proxy_privilege_required") from None
+    except (OSError, subprocess.SubprocessError):
+        raise ProxyError("proxy_helper_invalid") from None
+    if f"sing-box version {version}".encode() not in result.stdout.splitlines():
+        raise ProxyError("proxy_helper_invalid")
+    # Provisioning is local inspection. Managed DNS is tested over the TUN.
+    return routable_nameservers(kernel)
 
 
 @contextmanager
@@ -168,7 +189,7 @@ class LinuxKernel:
                 if fields[:1] == ["nameserver"]:
                     if len(fields) != 2:
                         raise ValueError
-                    addresses.append(ip_address(fields[1]))
+                    addresses.append(canonical_ip(ip_address(fields[1])))
         except (OSError, ValueError):
             raise ProxyError("proxy_dns_failed") from None
         if not addresses:
@@ -482,6 +503,7 @@ class LinuxTunnelPlatform:
         helper: Path,
         state_directory: Path,
         *,
+        docker_profile: bool = False,
         kernel: LinuxKernel | None = None,
         spawn: Callable[[Path, Path], Awaitable[ChildGroup]] = _spawn,
         lookup: Callable[
@@ -489,6 +511,7 @@ class LinuxTunnelPlatform:
         ] = lookup_managed_dns,
     ):
         self._helper = helper
+        self._docker_profile = docker_profile
         self._kernel = kernel or LinuxKernel()
         self._journal = _Journal(state_directory)
         self._spawn = spawn
@@ -504,6 +527,10 @@ class LinuxTunnelPlatform:
 
     async def preflight(self) -> str:
         version = await asyncio.to_thread(self._kernel.verify, self._helper)
+        if self._docker_profile:
+            await asyncio.to_thread(
+                verify_docker_environment, self._kernel, self._helper, version
+            )
         try:
             previous = self._journal.read()
             namespace = self._kernel.namespace()

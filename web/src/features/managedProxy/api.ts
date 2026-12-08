@@ -31,7 +31,7 @@ type Checks = Record<'helper' | 'route' | 'dns' | 'https' | 'upstream', boolean>
   & { error_code: ProxyCode | null; duration_ms: number };
 export type ProxyView = { config: PublicConfig; platform: Platform; snapshot: {
   phase: Phase; error_code: ProxyCode | null; helper_version: string | null; last_success_at: string | null;
-  last_failure_at: string | null; duration_ms: number; checks: Checks;
+  last_failure_at: string | null; duration_ms: number; checks: Checks; interface_id: string | null;
 } };
 
 export function diagnostic(code: string | null | undefined, platform: Platform, phase?: Phase) {
@@ -127,6 +127,10 @@ export function publicView(value: unknown, requireUpstreamTest = false): ProxyVi
     if (!test.upstream || test.error_code !== null) throw new ApiError(0);
   }
   const version = snapshot.helper_version;
+  const phase = knownKey(snapshot.phase, phases);
+  const id = snapshot.interface_id;
+  const interfaceId = phase === 'ready' && typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id)
+    && BigInt(id) <= 18_446_744_073_709_551_615n ? id : null;
   return {
     platform: view.platform,
     config: {
@@ -139,7 +143,7 @@ export function publicView(value: unknown, requireUpstreamTest = false): ProxyVi
       probe_timeout_seconds: integer(config.probe_timeout_seconds, 1, 30),
     },
     snapshot: {
-      phase: knownKey(snapshot.phase, phases), error_code: code(snapshot.error_code),
+      phase, error_code: code(snapshot.error_code), interface_id: interfaceId,
       last_success_at: time(snapshot.last_success_at), last_failure_at: time(snapshot.last_failure_at),
       helper_version: typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : null,
       duration_ms: integer(snapshot.duration_ms, 0), checks: probeSummary(snapshot.checks),

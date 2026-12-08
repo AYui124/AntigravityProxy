@@ -58,7 +58,7 @@ def test_frozen_migrations_and_application_state_use_separate_roots(frozen, tmp_
         )
     with closing(sqlite3.connect(data / "antigravity_proxy.sqlite3")) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0006_task_lifecycle",
+            "0007_proxy_installation",
         )
     assert (data / "cli-home").is_dir()
     assert [p.name for p in frozen.iterdir()] == ["AntigravityProxy.exe"]

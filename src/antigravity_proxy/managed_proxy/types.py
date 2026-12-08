@@ -1,5 +1,5 @@
 import re
-from ipaddress import IPv6Address, ip_address, ip_interface
+from ipaddress import ip_address, ip_interface
 from typing import Literal, Self
 from unicodedata import category
 from urllib.parse import urlsplit
@@ -12,6 +12,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
 
 TUN_IPV4 = ip_interface("172.19.0.1/30")
 TUN_IPV6 = ip_interface("fdfe:dcba:9876::1/126")
@@ -80,12 +82,10 @@ def _host(value: str, *, upstream: bool) -> str:
         ):
             raise ValueError("Invalid host") from None
         return name
-    effective = (
-        address.ipv4_mapped or address if isinstance(address, IPv6Address) else address
-    )
+    effective = canonical_ip(address)
     if upstream and (effective in TUN_IPV4.network or effective in TUN_IPV6.network):
         raise ValueError("Upstream overlaps managed TUN")
-    return str(address)
+    return str(effective)
 
 
 class ManagedProxyConfig(BaseModel):

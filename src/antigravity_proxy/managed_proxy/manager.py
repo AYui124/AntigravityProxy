@@ -64,6 +64,7 @@ class ManagedProxySnapshot:
     duration_ms: int = 0
     helper_version: str | None = None
     checks: ProbeSummary = ProbeSummary()
+    interface_id: str | None = None
 
 
 def _public_candidate(candidate: ManagedProxyConfig) -> ManagedProxyConfig:
@@ -229,7 +230,17 @@ class ManagedTunnelManager:
         return unregister
 
     async def status(self) -> ManagedProxySnapshot:
+        if self._snapshot.interface_id is not None and (
+            self._snapshot.phase != "ready" or self._exit is None or self._exit.done()
+        ):
+            return replace(self._snapshot, interface_id=None)
         return self._snapshot
+
+    def _interface_id(self) -> str | None:
+        # Linux ifindex or Windows NET_LUID from the verified process. Keep the
+        # full integer in JSON without exposing system-provided names or paths.
+        value = getattr(self._process, "interface", None)
+        return str(value) if type(value) is int and 0 < value < 2**64 else None
 
     async def desired_config(self) -> ManagedProxyConfig:
         """Preserve a staged enable/credential intent during administrator repairs."""
@@ -295,7 +306,9 @@ class ManagedTunnelManager:
             self._pending.update(self._participants)
             self._drain_generation = self._generation
             self._drain_code = code or "proxy_lost"
-        self._snapshot = replace(self._snapshot, phase=phase, error_code=code)
+        self._snapshot = replace(
+            self._snapshot, phase=phase, error_code=code, interface_id=None
+        )
         for lease in self._leases:
             lease._revoke(code or "proxy_lost")
         self._password = None
@@ -366,6 +379,7 @@ class ManagedTunnelManager:
                     checks=checks,
                     last_success_at=datetime.now(UTC),
                     duration_ms=checks.duration_ms,
+                    interface_id=self._interface_id(),
                 )
             except Exception as exc:
                 await self._fail(exc, "proxy_lost")
@@ -442,7 +456,7 @@ class ManagedTunnelManager:
     async def _secret(self, config: ManagedProxyConfig) -> str | None:
         if config.password_secret_ref is None:
             return None
-        value = await self.settings.credentials.get(config.password_secret_ref)
+        value = await self.settings.password_value()
         if value is None:
             raise ProxyError("proxy_secret_unavailable")
         return value
@@ -573,6 +587,7 @@ class ManagedTunnelManager:
                 phase="ready",
                 error_code=None,
                 checks=checks,
+                interface_id=self._interface_id(),
                 last_success_at=datetime.now(UTC),
             )
         except Exception as exc:

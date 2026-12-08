@@ -15,7 +15,7 @@ const config = { enabled: false, upstream_host: 'mixed.example', upstream_port: 
 function view(phase = 'disabled', error: string | null = null, platform = 'win32', password = false) {
   const ready = phase === 'ready';
   return { platform, config: { ...config, enabled: ready, password_configured: password },
-    snapshot: { phase, error_code: error, helper_version: ready ? '1.14.8' : null, last_success_at: null, last_failure_at: null, duration_ms: 0,
+    snapshot: { phase, error_code: error, helper_version: ready ? '1.14.8' : null, interface_id: null, last_success_at: null, last_failure_at: null, duration_ms: 0,
       checks: { helper: ready, route: ready, dns: ready, https: ready, upstream: false, error_code: error, duration_ms: 0 } } };
 }
 type View = ReturnType<typeof view>;
@@ -141,6 +141,24 @@ test('only public fields and a verified helper version enter the status cache', 
   await screen.findByText(/上游连接成功/);
   expectNoRetention(client);
   expect(document.body).not.toHaveTextContent(privateDetail);
+});
+
+test.each([
+  ['ready', '18446744073709551615', true],
+  ['ready', '18446744073709551616', false],
+  ['ready', '203.0.113.3/private', false],
+  ['suspended', '17', false],
+])('renders only a bounded verified TUN identity (%s, %s)', async (phase, nativeId, visible) => {
+  const current = view(phase);
+  Object.assign(current.snapshot, { interface_id: nativeId });
+  const client = mount(current);
+  const panel = await screen.findByRole('region', { name: '受管代理' });
+  await waitFor(() => expect(panel).toHaveTextContent(phase === 'ready' ? '网络就绪' : '已暂停'));
+  if (visible) expect(within(panel).getByText('TUN 接口 · ' + nativeId)).toBeVisible();
+  else expect(panel).not.toHaveTextContent(nativeId);
+  const cached = JSON.stringify(client.getQueryData(['managed-proxy']));
+  if (visible) expect(cached).toContain(nativeId);
+  else expect(cached).not.toContain(nativeId);
 });
 
 test('a pagehide drops an unsubmitted password before a history restore', async () => {

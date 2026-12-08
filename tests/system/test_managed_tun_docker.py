@@ -20,17 +20,34 @@ def test_native_docker_network_gate(profile, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "missing", [None, "dns", "google", "recovery_traffic", "recovery_leak"]
+    ("fault", "missing"),
+    [
+        ("upstream", None),
+        ("upstream", "dns"),
+        ("upstream", "google"),
+        ("upstream", "recovery_traffic"),
+        ("upstream", "recovery_leak"),
+        ("helper-exit", None),
+        ("route-loss", None),
+        ("helper-exit", "fault_dns_leak"),
+        ("route-loss", "fault_dns_leak"),
+    ],
 )
-def test_measured_probes_and_observed_recovery(tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize("mapped", [False, True])
+def test_measured_probes_and_observed_recovery(
+    tmp_path, monkeypatch, fault, missing, mapped
+):
     from ipaddress import ip_address
 
     from . import managed_tun_host as host
 
     gate = object.__new__(host.Gate)
-    gate.control, gate.address, gate.port = tmp_path, ip_address("192.0.2.4"), 8080
+    upstream = "[::ffff:192.0.2.4]:8080" if mapped else "192.0.2.4:8080"
+    gate.address, gate.port = host.endpoint(upstream)
+    assert gate.address == ip_address("192.0.2.4")
+    gate.control = tmp_path
     gate.net, gate.table = ["nft"], "gate"
-    commands, stages = [], []
+    commands, stages, deadlines = [], [], {}
     packets = dict.fromkeys(
         ("mixed", "tun", "direct", "loss", "direct_dns", "dns", "google"), 0
     )
@@ -40,10 +57,11 @@ def test_measured_probes_and_observed_recovery(tmp_path, monkeypatch, missing):
 
     def observe(stage, seconds=180):
         stages.append(stage)
+        deadlines[stage] = seconds
         if stage == "interface":
             return "tun0"
         if stage == "resolver":
-            return "1.1.1.1"
+            return "::ffff:1.1.1.1" if mapped else "1.1.1.1"
         if stage == "google-target":
             assert (tmp_path / "armed").exists()
             assert any(
@@ -60,8 +78,23 @@ def test_measured_probes_and_observed_recovery(tmp_path, monkeypatch, missing):
             packets["google"] = int(missing != "google")
         if stage == "running-queued":
             packets.update(mixed=10, tun=11)
+        if stage == "fault-observed":
+            assert (tmp_path / ("induce-" + fault)).exists()
+            route_commands = [c for c in commands if "route flush" in c]
+            assert route_commands == (
+                [
+                    "ip -4 route flush table 2022 dev tun0",
+                    "ip -6 route flush table 2022 dev tun0",
+                ]
+                if fault == "route-loss"
+                else []
+            )
         if stage == "suspended":
-            packets["loss"] = 1
+            if fault == "upstream":
+                assert any("outage ip daddr 192.0.2.4" in c for c in commands)
+                packets["loss"] = 1
+            else:
+                packets["direct_dns"] = int(missing == "fault_dns_leak")
         if stage == "recovered":
             assert (tmp_path / "reconnected").exists()
             if any("delete table" in c for c in commands):
@@ -81,15 +114,29 @@ def test_measured_probes_and_observed_recovery(tmp_path, monkeypatch, missing):
     monkeypatch.setattr(gate, "counters", packets.copy)
     if missing:
         with pytest.raises(AssertionError):
-            gate.outage("baseline")
+            gate.outage("baseline", fault)
         # Failure has to occur at the measurement boundary that was corrupted.
-        assert stages[-1] == {"dns": "google-target", "google": "probed"}.get(
-            missing, "recovered"
-        )
+        assert stages[-1] == {
+            "dns": "google-target",
+            "google": "probed",
+            "fault_dns_leak": "suspended",
+        }.get(missing, "recovered")
     else:
-        gate.outage("baseline")
-        assert stages.index("probed") < stages.index("running-queued")
-        assert stages[-1] == "recovered"
+        gate.outage("baseline", fault)
+        barrier_end = "suspended" if fault == "upstream" else "fault-observed"
+        assert stages[stages.index("probed") + 1 : stages.index(barrier_end)] == [
+            "health-ok",
+            "fetch-ok",
+            "running-queued",
+        ]
+        assert all(
+            deadlines[stage] >= 120
+            for stage in ("health-ok", "fetch-ok", "running-queued")
+        )
+        if fault == "upstream":
+            assert stages[-2:] == ["recovery-health-ok", "recovered"]
+        else:
+            assert stages[-1] == "suspended"
     assert "delete table" in commands[-1]
 
 

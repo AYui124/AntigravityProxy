@@ -10,7 +10,6 @@ from antigravity_proxy.db.models import SystemSetting
 from antigravity_proxy.managed_proxy.settings import ManagedProxySettingsService
 from antigravity_proxy.managed_proxy.types import (
     CONFIG_FIELDS,
-    PASSWORD_REF,
     ManagedProxyConfig,
     ProxyError,
     SupersededTransition,
@@ -131,7 +130,7 @@ class ConfigTransitions:
                 row, current = await self._owned(db, intent.operation_id)
                 if password is None:
                     raise ProxyError("proxy_secret_unavailable")
-                if await self.settings.credentials.get(PASSWORD_REF) is None:
+                if await self.settings.password_value_in_transaction(db) is None:
                     current.was_absent = True
                     row.value = current.model_dump()
             await self.settings.set_password(password, guard=guard)
@@ -150,7 +149,9 @@ class ConfigTransitions:
                 db, current.candidate, require_password_recovery=check_password
             )
             if check_password:
-                present = await self.settings.credentials.get(PASSWORD_REF) is not None
+                present = (
+                    await self.settings.password_value_in_transaction(db) is not None
+                )
                 required = current.password_action == "set"
                 proved = (
                     not required or current.credential_committed or current.was_absent

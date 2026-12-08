@@ -139,6 +139,36 @@ def test_upstream_only_and_windows_mutations(tmp_path):
         assert keyring.value is None
 
 
+@pytest.mark.parametrize("native_id", [17, 2**64 - 1, 2**64, "private/path"])
+def test_status_returns_only_bounded_numeric_tunnel_identity(tmp_path, native_id):
+    from managed_proxy.fakes import Helper
+
+    platform, tokens = Platform(), []
+
+    class IdentifiedHelper(Helper):
+        interface = native_id
+
+    async def start(path, upstream_ips, claim, *, upstream_port):
+        claim(IdentifiedHelper(platform.events))
+
+    platform.start = start
+    app = proxy_app(tmp_path, platform, Network(platform), Keyring(), tokens)
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        assert client.get(ROOT).json()["snapshot"]["interface_id"] is None
+        client.patch(
+            ROOT + "/config",
+            json={"upstream_host": "mixed.example", "upstream_port": 1080},
+        )
+        result = client.post(ROOT + "/enable").json()["snapshot"]
+        assert result["phase"] == "ready"
+        expected = (
+            str(native_id) if isinstance(native_id, int) and native_id < 2**64 else None
+        )
+        assert result["interface_id"] == expected
+        assert client.post(ROOT + "/disable").json()["snapshot"]["interface_id"] is None
+
+
 def test_disabled_edits_preserve_existing_direct_work(tmp_path):
     import asyncio
 

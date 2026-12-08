@@ -60,6 +60,7 @@ async def test_disabled_defaults_and_subsequent_settings_survive_reopen(database
     ("host", "normalized"),
     [
         ("192.0.2.8", "192.0.2.8"),
+        ("::ffff:192.0.2.8", "192.0.2.8"),
         ("2001:0db8:0:0:0:0:0:8", "2001:db8::8"),
         ("LOCALHOST", "localhost"),
     ],

@@ -14,6 +14,29 @@ from .fakes import Rig, config
 pytestmark = pytest.mark.asyncio
 
 
+async def test_status_identifies_only_a_verified_live_tunnel(database, tmp_path):
+    rig = Rig(database, tmp_path)
+    manager = rig.manager
+    await manager.start()
+    try:
+        assert (await manager.status()).interface_id is None
+        rig.platform.dns_release.clear()
+        enable = asyncio.create_task(rig.enable())
+        async with asyncio.timeout(5):
+            await rig.platform.dns_started.wait()
+        assert (await manager.status()).interface_id is None
+        rig.platform.dns_release.set()
+        assert (await enable).interface_id == "17"
+        rig.platform.processes[-1].exit.set()
+        await rig.phase("suspended")
+        assert (await manager.status()).interface_id is None
+        assert (await manager.retry()).interface_id == "17"
+        assert (await manager.disable()).interface_id is None
+    finally:
+        rig.platform.dns_release.set()
+        await manager.close()
+
+
 async def audits(database):
     async with database() as db:
         rows = await db.scalars(select(ProxyAuditEvent).order_by(ProxyAuditEvent.id))

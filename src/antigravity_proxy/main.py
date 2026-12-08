@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -146,7 +147,11 @@ def _tunnel_platform(
         )
     from antigravity_proxy.managed_proxy.platforms.linux import LinuxTunnelPlatform
 
-    return LinuxTunnelPlatform(assets / "sing-box", paths.managed_proxy_state)
+    return LinuxTunnelPlatform(
+        assets / "sing-box",
+        paths.managed_proxy_state,
+        docker_profile=os.environ.get("ANTIGRAVITY_DOCKER_MANAGED_TUN") == "1",
+    )
 
 
 def create_app(
