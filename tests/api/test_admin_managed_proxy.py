@@ -155,7 +155,7 @@ def test_status_returns_only_bounded_numeric_tunnel_identity(tmp_path, native_id
     class IdentifiedHelper(Helper):
         interface = native_id
 
-    async def start(path, upstream_ips, claim, *, upstream_port):
+    async def start(path, upstream_ips, claim, *, upstream_port, route_mutation):
         claim(IdentifiedHelper(platform.events))
 
     platform.start = start

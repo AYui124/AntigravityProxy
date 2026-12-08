@@ -33,6 +33,7 @@ from antigravity_proxy.managed_proxy.types import (
 from antigravity_proxy.services.resources import ResourceError, ResourceService
 
 _CONFIG_KEY = "managed_proxy.config"
+_CONFIG_GENERATION_KEY = "managed_proxy.config_generation"
 _PENDING_KEY = "managed_proxy.pending_password"
 _INSTALLATION_KEY = "managed_proxy.installation"
 REPAIR_KEY = "managed_proxy.credential_repair_required"
@@ -181,15 +182,42 @@ class ManagedProxySettingsService(ResourceService):
         async with self.locked_config() as (_, config):
             return config
 
+    async def config_generation(
+        self, db: AsyncSession
+    ) -> tuple[ManagedProxyConfig, str | None]:
+        config = await db.get(SystemSetting, _CONFIG_KEY)
+        generation = await db.get(SystemSetting, _CONFIG_GENERATION_KEY)
+        if generation is not None and not isinstance(generation.value, str):
+            raise ProxyError("proxy_configuration_error")
+        return (
+            _validate(config.value) if config is not None else ManagedProxyConfig(),
+            generation.value if generation is not None else None,
+        )
+
+    async def _set_config_generation(self, db: AsyncSession, generation: str) -> None:
+        row = await db.get(SystemSetting, _CONFIG_GENERATION_KEY)
+        if row is None:
+            db.add(SystemSetting(key=_CONFIG_GENERATION_KEY, value=generation))
+        else:
+            row.value = generation
+
+    async def require_launch_credentials(self, db: AsyncSession) -> None:
+        await self.require_repaired(db)
+        if await db.get(SystemSetting, _PENDING_KEY) is not None:
+            raise ProxyError("proxy_secret_unavailable")
+
     @asynccontextmanager
     async def locked_config(
         self,
     ) -> AsyncIterator[tuple[AsyncSession, ManagedProxyConfig]]:
         """Hold the same SQLite writer used by configuration and keyring mutations."""
         async with self.writer() as db:
-            row = await self._row(db)
-            await self._recover(db, row)
-            yield db, _validate(row.value)
+            yield db, await self.recover_config(db)
+
+    async def recover_config(self, db: AsyncSession) -> ManagedProxyConfig:
+        row = await self._row(db)
+        await self._recover(db, row)
+        return _validate(row.value)
 
     async def update(self, patch: Mapping[str, object]) -> ManagedProxyConfig:
         try:
@@ -208,6 +236,7 @@ class ManagedProxySettingsService(ResourceService):
         patch: Mapping[str, object],
         *,
         require_password_recovery: bool = False,
+        operation_id: str | None = None,
     ) -> ManagedProxyConfig:
         """Apply the patch and its audit using the caller's SQLite writer."""
         if patch.keys() - CONFIG_FIELDS:
@@ -223,16 +252,19 @@ class ManagedProxySettingsService(ResourceService):
         row.value = config.stored_values()
         changed = tuple(key for key in patch if before[key] != row.value[key])
         add_event(db, "config_update", "success", changed)
+        await self._set_config_generation(db, operation_id or uuid4().hex)
         return config
 
-    @staticmethod
-    def _complete(db: AsyncSession, row: SystemSetting, action: PasswordAction) -> None:
+    async def _complete(
+        self, db: AsyncSession, row: SystemSetting, action: PasswordAction
+    ) -> None:
         values = _validate(row.value).stored_values()
         values["password_secret_ref"] = (
             PASSWORD_REF if action == "password_set" else None
         )
         row.value = values
         add_event(db, action, "success")
+        await self._set_config_generation(db, uuid4().hex)
 
     async def _credential_context(
         self, db: AsyncSession
@@ -310,7 +342,7 @@ class ManagedProxySettingsService(ResourceService):
                 pending.action == "password_set" and not pending.was_present and present
             )
         if proved:
-            self._complete(db, row, pending.action)
+            await self._complete(db, row, pending.action)
         elif explicit_retry:
             add_event(
                 db, pending.action, "failure", error_code="proxy_secret_unavailable"
@@ -346,7 +378,7 @@ class ManagedProxySettingsService(ResourceService):
                 if action == "password_cleared" and not was_present:
                     if _validate(row.value).password_configured:
                         raise ProxyError("proxy_secret_unavailable")
-                    self._complete(db, row, action)
+                    await self._complete(db, row, action)
                     return
                 pending = _PendingPassword(
                     operation_id=uuid4().hex,
@@ -393,7 +425,7 @@ class ManagedProxySettingsService(ResourceService):
                     repair = await db.get(SystemSetting, REPAIR_KEY)
                     if repair is not None:
                         await db.delete(repair)
-                self._complete(db, row, action)
+                await self._complete(db, row, action)
                 await db.delete(marker)
             return
         except SupersededTransition:

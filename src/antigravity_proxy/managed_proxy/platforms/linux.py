@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -23,6 +23,7 @@ from typing import Literal, Protocol
 from antigravity_proxy.managed_proxy.assets import AssetManifest, AssetVerifier
 from antigravity_proxy.managed_proxy.platforms.base import (
     IPAddress,
+    RouteMutation,
     TunnelProcess,
     canonical_ip,
 )
@@ -551,6 +552,7 @@ class LinuxTunnelPlatform:
         claim: Callable[[TunnelProcess], None],
         *,
         upstream_port: int | None = None,
+        route_mutation: RouteMutation = nullcontext,
     ) -> None:
         if not self._helper.is_absolute() or not path.is_absolute() or not upstream_ips:
             raise ProxyError("proxy_helper_invalid")
@@ -574,7 +576,6 @@ class LinuxTunnelPlatform:
             # Bootstrap DNS and config publication can span a routing change
             # after preflight. Check reserved resources again before arming.
             baseline = await asyncio.to_thread(self._unused_fingerprint)
-            self._journal.write(_Record(previous.namespace, baseline, True))
 
         async def create() -> _Process:
             try:
@@ -585,14 +586,17 @@ class LinuxTunnelPlatform:
                 raise
             return _Process(child, self._kernel, pins)
 
-        self._creation = asyncio.create_task(create())
-        try:
-            self._process = await asyncio.shield(self._creation)
-        except OSError:
-            raise ProxyError("proxy_tun_failed") from None
-        self._creation = None
-        claim(self._process)
-        self._transferred = True
+        async with route_mutation():
+            with _native_error("proxy_route_failed"):
+                self._journal.write(_Record(previous.namespace, baseline, True))
+            self._creation = asyncio.create_task(create())
+            try:
+                self._process = await asyncio.shield(self._creation)
+            except OSError:
+                raise ProxyError("proxy_tun_failed") from None
+            self._creation = None
+            claim(self._process)
+            self._transferred = True
 
     async def route_probe(self, address: IPAddress, port: int) -> None:
         process = self._process

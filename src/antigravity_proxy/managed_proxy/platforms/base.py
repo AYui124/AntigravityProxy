@@ -1,9 +1,11 @@
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
 type IPAddress = IPv4Address | IPv6Address
+type RouteMutation = Callable[[], AbstractAsyncContextManager[None]]
 
 
 def canonical_ip(address: IPAddress) -> IPAddress:
@@ -50,6 +52,7 @@ class TunnelPlatform(Protocol):
         claim: Callable[[TunnelProcess], None],
         *,
         upstream_port: int,
+        route_mutation: RouteMutation,
     ) -> None:
         """Hand the new process to claim synchronously before waiting for setup.
 

@@ -71,11 +71,12 @@ class Platform:
         self.check("privilege")
         return "1.14.8"
 
-    async def start(self, path, upstream_ips, claim, *, upstream_port):
-        assert path.exists() and upstream_ips == (ip_address("192.0.2.44"),)
-        process = Helper(self.events)
-        self.processes.append(process)
-        claim(process)
+    async def start(self, path, upstream_ips, claim, *, upstream_port, route_mutation):
+        async with route_mutation():
+            assert path.exists() and upstream_ips == (ip_address("192.0.2.44"),)
+            process = Helper(self.events)
+            self.processes.append(process)
+            claim(process)
 
     async def dns_probe(self, hostname):
         self.events.append(("dns", hostname))

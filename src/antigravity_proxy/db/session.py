@@ -1,4 +1,5 @@
 import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from antigravity_proxy.db.sqlite_file import SQLiteIdentityError as SQLiteIdentityError
-from antigravity_proxy.db.sqlite_file import verify_sqlite_file
+from antigravity_proxy.db.sqlite_file import connect_linux, verify_sqlite_file
 from antigravity_proxy.paths import ensure_private_data_dir, frozen_root
 from antigravity_proxy.settings import Settings
 
@@ -87,8 +88,8 @@ def _verify_open_file(
 def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
     @event.listens_for(engine, "do_connect")
     def before_open(
-        _: Any, record: Any, args: list[Any], options: dict[str, Any]
-    ) -> None:
+        dialect: Any, record: Any, args: list[Any], options: dict[str, Any]
+    ) -> Any:
         database = args[0]
         if database == ":memory:":
             return
@@ -113,6 +114,25 @@ def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
         identity = SQLiteDatabaseIdentity.capture(database, configured_path)
         identity.verify()
         record.info[_SQLITE_IDENTITY] = identity
+        if sys.platform == "linux":
+            checked = False
+
+            def open_file(*params: Any, **kwargs: Any) -> sqlite3.Connection:
+                nonlocal checked
+                connection = connect_linux(
+                    lambda: sqlite3.Connection(*params, **kwargs), identity.file_id
+                )
+                checked = True
+                return connection
+
+            # DBAPI calls its factory synchronously on the opening thread.
+            # With aiosqlite this is the connection's worker, too.
+            connection = dialect.connect(*args, **(options | {"factory": open_file}))
+            if not checked:
+                connection.close()
+                raise SQLiteIdentityError("SQLite file identity unavailable")
+            return connection
+        return None
 
     @event.listens_for(engine, "connect")
     def on_connect(connection: Any, record: Any) -> None:
@@ -127,7 +147,8 @@ def _configure_sqlite(engine: Engine, configured_path: Path) -> None:
                     raise SQLiteIdentityError(
                         "SQLite file identity changed during open"
                     )
-                _verify_open_file(connection, actual)
+                if sys.platform != "linux":
+                    _verify_open_file(connection, actual)
                 actual.verify()
             elif expected is not None:
                 raise SQLiteIdentityError("SQLite file identity unavailable")

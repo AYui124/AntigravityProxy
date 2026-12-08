@@ -29,6 +29,7 @@ from antigravity_proxy.managed_proxy.sing_box import SingBoxCompiler
 from antigravity_proxy.managed_proxy.transitions import (
     ConfigTransitions,
     PasswordIntent,
+    RouteState,
     StaleTransition,
     Transition,
 )
@@ -322,7 +323,9 @@ class ManagedTunnelManager:
         self._password = None
         self._environment.clear()
 
-    async def _teardown(self, transition: Transition | None = None) -> None:
+    async def _teardown(
+        self, transition: Transition | None, expected_routes: RouteState | None
+    ) -> None:
         async def notify(key: int, participant: FailClosedParticipant) -> None:
             await participant.proxy_lost(self._drain_code, self._drain_generation)
             self._pending.pop(key, None)
@@ -342,7 +345,9 @@ class ManagedTunnelManager:
             if exit_task is not None:
                 await asyncio.gather(exit_task, return_exceptions=True)
             self._process = None
-        restoration = await self._transitions.route_restoration(transition)
+        restoration = await self._transitions.route_restoration(
+            transition, expected_routes
+        )
         if restoration is not None:
             await self.platform.stop()
             await self._transitions.retire_routes(restoration)
@@ -408,7 +413,7 @@ class ManagedTunnelManager:
             self._exit_handler = asyncio.create_task(self._helper_lost(task))
 
     async def _launch(
-        self, path: Path, addresses: tuple[IPAddress, ...], port: int
+        self, path: Path, addresses: tuple[IPAddress, ...], port: int, state: RouteState
     ) -> None:
         accepting = True
 
@@ -420,7 +425,13 @@ class ManagedTunnelManager:
             self._exit.add_done_callback(self._on_exit)
 
         try:
-            await self.platform.start(path, addresses, claim, upstream_port=port)
+            await self.platform.start(
+                path,
+                addresses,
+                claim,
+                upstream_port=port,
+                route_mutation=lambda: self._transitions.native_launch(state),
+            )
         finally:
             # Native creation can finish later, even while stop() is joining it.
             accepting = False
@@ -482,9 +493,14 @@ class ManagedTunnelManager:
                 return exc
         return None
 
-    async def _restore_routes(self, transition: Transition | None = None) -> bool:
+    async def _restore_routes(
+        self,
+        transition: Transition | None = None,
+        *,
+        expected_routes: RouteState | None = None,
+    ) -> bool:
         try:
-            await self._teardown(transition)
+            await self._teardown(transition, expected_routes)
             return True
         except Exception as exc:
             code = exc.code if isinstance(exc, ProxyError) else "proxy_route_failed"
@@ -492,7 +508,13 @@ class ManagedTunnelManager:
         self._snapshot = replace(self._snapshot, last_failure_at=datetime.now(UTC))
         return False
 
-    async def _fail(self, exc: Exception, fallback: ProxyErrorCode) -> None:
+    async def _fail(
+        self,
+        exc: Exception,
+        fallback: ProxyErrorCode,
+        *,
+        expected_routes: RouteState | None = None,
+    ) -> None:
         code = exc.code if isinstance(exc, ProxyError) else fallback
         self._fence("degraded", code)
         checks = (
@@ -503,7 +525,9 @@ class ManagedTunnelManager:
         self._snapshot = replace(
             self._snapshot, checks=checks, last_failure_at=datetime.now(UTC)
         )
-        if await self._restore_routes():
+        if (
+            expected_routes is not None and expected_routes.owner is None
+        ) or await self._restore_routes(expected_routes=expected_routes):
             self._snapshot = replace(self._snapshot, phase="suspended")
         await self._record("fail_closed", self._snapshot.error_code)
 
@@ -528,6 +552,7 @@ class ManagedTunnelManager:
         self._fence("starting", None)
         began = monotonic()
         stage: ProxyErrorCode = "proxy_configuration_error"
+        state: RouteState | None = None
         try:
             await self.settings.ensure_credential_binding()
             pending = restored_transition
@@ -542,12 +567,20 @@ class ManagedTunnelManager:
                 self._snapshot, checks=ProbeSummary(), helper_version=None
             )
             if pending is not None:
-                self._config = await self._transitions.commit(pending)
+                state = await self._transitions.commit(pending)
+                self._config = state.config
                 self._intended_enabled = self._config.enabled
                 if not self._intended_enabled:
                     await self._publish_disabled(action)
                     return
-            config = await self.settings.get()
+            elif self._intended_enabled is False:
+                self._config = await self.settings.get_nonsecret()
+                if not self._config.enabled:
+                    await self._publish_disabled(action)
+                    return
+            if state is None:
+                state = await self._transitions.prepare_launch()
+            config = state.config
             if not config.enabled and self._intended_enabled is True:
                 # An enabled recovery still needs an explicit disable transition.
                 raise ProxyError(stage)
@@ -556,7 +589,8 @@ class ManagedTunnelManager:
             if not config.enabled:
                 await self._publish_disabled(action)
                 return
-            password = await self.settings.password_for_config(config)
+            launch = self._transitions.launch_authorization(state)
+            password = await self._transitions.launch_password(state)
             stage = "proxy_helper_invalid"
             version = await self.platform.preflight()
             self._snapshot = replace(self._snapshot, helper_version=version)
@@ -567,11 +601,12 @@ class ManagedTunnelManager:
             )
             stage = "proxy_tun_failed"
             async with self.files.write_config(document) as path:
-                await self._transitions.mark_routes_owned()
+                await self._transitions.mark_routes_owned(launch)
+                state = launch
                 self._upstream_ips = addresses
                 async with asyncio.timeout(config.connect_timeout_seconds):
                     assert config.upstream_port is not None
-                    await self._launch(path, addresses, config.upstream_port)
+                    await self._launch(path, addresses, config.upstream_port, state)
                     if self._process is None or self._exit is None:
                         raise ProxyError("proxy_tun_failed")
                     await self._alive(self._process.wait_ready())
@@ -584,11 +619,15 @@ class ManagedTunnelManager:
             environment = proxy_environment(config, addresses[0], password)
             if self._exit.done():
                 raise ProxyError("proxy_lost")
+            await self._transitions.verify_launch(state)
             await self._record(action, None)
+            await self._transitions.verify_launch(state)
             if self._exit.done():
                 # Verification succeeded, then the helper exited during commit.
                 # Record the distinct loss without ever publishing a ready lease.
-                await self._fail(ProxyError("proxy_lost"), "proxy_lost")
+                await self._fail(
+                    ProxyError("proxy_lost"), "proxy_lost", expected_routes=state
+                )
                 self._arm_timer()
                 return
             self._environment = environment
@@ -604,7 +643,7 @@ class ManagedTunnelManager:
                 last_success_at=datetime.now(UTC),
             )
         except Exception as exc:
-            await self._fail(exc, stage)
+            await self._fail(exc, stage, expected_routes=state)
             await self._record(action, self._snapshot.error_code)
         self._snapshot = replace(
             self._snapshot, duration_ms=int((monotonic() - began) * 1000)
@@ -786,15 +825,15 @@ class ManagedTunnelManager:
                 self._arm_timer()
                 return self._snapshot
             await self._transitions.write_credential(intent, password)
-            self._config = await self._transitions.commit(intent)
-            self._intended_enabled = self._config.enabled
             if not candidate.enabled:
+                self._config = (await self._transitions.commit(intent)).config
+                self._intended_enabled = False
                 self._generation += 1
                 await self._publish_disabled(action)
                 return self._snapshot
         except Exception as exc:
             return await self._change_failed(action, exc)
-        await self._activate(action)
+        await self._activate(action, restored_transition=intent)
         return self._snapshot
 
     async def _change_failed(

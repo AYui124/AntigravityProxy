@@ -27,7 +27,7 @@ async def test_mapped_upstream_has_one_ipv4_family_through_activation(
         assert (host, port) == ("mixed.example", 1080)
         return tuple(map(ip_address, ("::ffff:192.0.2.44", "192.0.2.44")))
 
-    async def verify_pins(path, upstream_ips, claim, *, upstream_port):
+    async def verify_pins(path, upstream_ips, claim, *, upstream_port, route_mutation):
         # The native platform receives the exact pins that were compiled.
         assert upstream_ips == (ip_address("192.0.2.44"),)
         document = json.loads(path.read_bytes())
@@ -35,7 +35,13 @@ async def test_mapped_upstream_has_one_ipv4_family_through_activation(
         assert "192.0.2.44/32" in excluded
         assert not any("::ffff:" in cidr for cidr in excluded)
         assert document["outbounds"][0]["server"] == "192.0.2.44"
-        await start(path, upstream_ips, claim, upstream_port=upstream_port)
+        await start(
+            path,
+            upstream_ips,
+            claim,
+            upstream_port=upstream_port,
+            route_mutation=route_mutation,
+        )
 
     monkeypatch.setattr(rig.platform, "start", verify_pins)
     rig.manager.probes = TunnelProbes(resolve=resolve, request=rig.network.request)

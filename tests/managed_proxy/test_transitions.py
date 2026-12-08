@@ -70,7 +70,7 @@ async def test_transition_retirement_failure_rolls_back_configuration_and_audit(
 
     async with database.begin() as db:
         await db.execute(text("DROP TRIGGER refuse_retirement"))
-    assert await transitions.commit(intent) == config()
+    assert (await transitions.commit(intent)).config == config()
     committed = await stored_state(database)
     with pytest.raises(ProxyError, match="^proxy_configuration_error$"):
         await transitions.commit(intent)
@@ -140,7 +140,7 @@ async def test_commit_uses_durable_credential_checkpoint_for_same_operation(data
 
     committed = await transitions.commit(reader)
 
-    assert committed.enabled and committed.password_configured
+    assert committed.config.enabled and committed.config.password_configured
     assert keyring.value == "replacement"
     assert await transitions.pending() is None
 

@@ -8,7 +8,7 @@ import shutil
 import stat
 import zipfile
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from tempfile import mkstemp
@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 from antigravity_proxy.managed_proxy.assets import Asset, AssetManifest, AssetVerifier
 from antigravity_proxy.managed_proxy.platforms.base import (
     IPAddress,
+    RouteMutation,
     TunnelProcess,
     canonical_ip,
 )
@@ -751,6 +752,7 @@ class WindowsTunnelPlatform:
         claim: Callable[[TunnelProcess], None],
         *,
         upstream_port: int,
+        route_mutation: RouteMutation = nullcontext,
     ) -> None:
         if not path.is_absolute() or not self._helper.is_absolute() or not upstream_ips:
             raise ProxyError("proxy_helper_invalid")
@@ -758,32 +760,33 @@ class WindowsTunnelPlatform:
             raise ProxyError("proxy_tun_failed")
         endpoint = PinnedUpstream(upstream_ips, upstream_port)
         await asyncio.to_thread(self.kernel.prepare)
-        with _errors("proxy_route_failed"):
-            self._claim_owner()
-            previous = self._journal.read()
-            if previous is None or previous[1] or previous[0] != self._group:
-                raise ProxyError("proxy_route_failed")
-            physical, rows, baseline = await asyncio.to_thread(self._capture)
-            pins = {
-                dest: await asyncio.to_thread(self.kernel.best_route, dest)
-                for dest in dict.fromkeys(_direct_destinations(rows, upstream_ips))
-            }
-            self._journal.write(previous[0], True, baseline)
-            self._upstream = endpoint
-        self._creation = asyncio.create_task(
-            asyncio.to_thread(self._spawn, self._helper, path)
-        )
-        with _errors("proxy_tun_failed"):
-            job = await asyncio.shield(self._creation)
-            defaults: set[int] = {
-                ip_network(prefix).version
-                for luid, prefix, _, _ in rows
-                if luid in physical and ip_network(prefix).prefixlen == 0
-            }
-            self._process = _Process(job, self, pins, physical, defaults)
-            self._creation = None
-            claim(self._process)
-            self._transferred = True
+        async with route_mutation():
+            with _errors("proxy_route_failed"):
+                self._claim_owner()
+                previous = self._journal.read()
+                if previous is None or previous[1] or previous[0] != self._group:
+                    raise ProxyError("proxy_route_failed")
+                physical, rows, baseline = await asyncio.to_thread(self._capture)
+                pins = {
+                    dest: await asyncio.to_thread(self.kernel.best_route, dest)
+                    for dest in dict.fromkeys(_direct_destinations(rows, upstream_ips))
+                }
+                self._journal.write(previous[0], True, baseline)
+                self._upstream = endpoint
+            self._creation = asyncio.create_task(
+                asyncio.to_thread(self._spawn, self._helper, path)
+            )
+            with _errors("proxy_tun_failed"):
+                job = await asyncio.shield(self._creation)
+                defaults: set[int] = {
+                    ip_network(prefix).version
+                    for luid, prefix, _, _ in rows
+                    if luid in physical and ip_network(prefix).prefixlen == 0
+                }
+                self._process = _Process(job, self, pins, physical, defaults)
+                self._creation = None
+                claim(self._process)
+                self._transferred = True
 
     async def route_probe(self, address: IPAddress, port: int) -> None:
         process = self._process

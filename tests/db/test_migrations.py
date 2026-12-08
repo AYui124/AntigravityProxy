@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -19,6 +20,7 @@ from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from antigravity_proxy.db import sqlite_file
 from antigravity_proxy.db.models import (
     ApiKey,
     KeyWorkspaceBinding,
@@ -602,9 +604,12 @@ def test_open_capture_rejects_replaced_sqlite_path(tmp_path, windows_junction_ch
         engine.dispose()
 
 
+@pytest.mark.parametrize("lookup_sees_transient", [False, True])
 def test_open_rejects_aba_path_swap_during_dbapi_open(
-    tmp_path, windows_junction_chain, monkeypatch
+    tmp_path, windows_junction_chain, monkeypatch, lookup_sees_transient
 ):
+    if lookup_sees_transient and sys.platform != "linux":
+        pytest.skip("The second swap targets SQLite's Unix VFS identity lookup")
     source, transient = tmp_path / "source", tmp_path / "transient"
     for directory, owner in ((source, "expected"), (transient, "transient")):
         settings = Settings(data_dir=directory)
@@ -645,8 +650,25 @@ def test_open_rejects_aba_path_swap_during_dbapi_open(
     connect = engine.dialect.connect
     opened = []
 
+    if lookup_sees_transient:
+        # A separate VFS pathname stat can see B even when both surrounding
+        # pathname checks see A. Only the descriptor can settle its identity.
+        original = sqlite_file._file_control()
+
+        def control(db, name, operation, output):
+            assert operation == 20
+            swap()
+            try:
+                return original(db, name, operation, output)
+            finally:
+                restore()
+
+        monkeypatch.setattr(sqlite_file, "_file_control", lambda: control)
+
     def open_transient(*args, **kwargs):
         swap()
+        assert file.stat().st_ino != before.st_ino
+        opened.append(True)
         try:
             connection = connect(*args, **kwargs)
             assert connection.execute("SELECT name FROM open_owner").fetchone() == (
@@ -654,9 +676,8 @@ def test_open_rejects_aba_path_swap_during_dbapi_open(
             )
         finally:
             restore()
-        opened.append(True)
-        after = file.stat()
-        assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+            after = file.stat()
+            assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
         return connection
 
     monkeypatch.setattr(engine.dialect, "connect", open_transient)
@@ -667,3 +688,59 @@ def test_open_rejects_aba_path_swap_during_dbapi_open(
         assert opened == [True]
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("component", ["device", "inode"])
+def test_linux_identity_requires_actual_device_and_inode(
+    tmp_path, monkeypatch, component
+):
+    file = tmp_path / "main.db"
+    with closing(sqlite3.connect(file)) as connection, file.open("rb") as descriptor:
+        stat_result = file.stat()
+        expected = (
+            stat_result.st_dev + (component == "device"),
+            stat_result.st_ino + (component == "inode"),
+        )
+
+        def vfs_lookup_matches_opened_file(_db, database, operation, output):
+            assert (database, operation) == (b"main", 20)
+            output._obj.value = 0
+            return 0
+
+        monkeypatch.setattr(
+            sqlite_file,
+            "sys",
+            SimpleNamespace(
+                platform="linux",
+                implementation=sys.implementation,
+                version_info=sys.version_info,
+            ),
+        )
+        monkeypatch.setattr(
+            sqlite_file, "_file_control", lambda: vfs_lookup_matches_opened_file
+        )
+        sqlite_file.verify_sqlite_file(
+            connection,
+            (stat_result.st_dev, stat_result.st_ino),
+            descriptor=descriptor.fileno(),
+        )
+        with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+            sqlite_file.verify_sqlite_file(
+                connection, expected, descriptor=descriptor.fileno()
+            )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="requires the actual SQLite Unix VFS"
+)
+@pytest.mark.parametrize("component", ["device", "inode"])
+def test_linux_dbapi_open_compares_actual_descriptor(tmp_path, component):
+    file = tmp_path / "main.db"
+    file.touch()
+    identity = file.stat()
+    actual = (identity.st_dev, identity.st_ino)
+    with closing(sqlite_file.connect_linux(lambda: sqlite3.connect(file), actual)):
+        pass
+    expected = (actual[0] + (component == "device"), actual[1] + (component == "inode"))
+    with pytest.raises(SQLiteIdentityError, match="SQLite file identity"):
+        sqlite_file.connect_linux(lambda: sqlite3.connect(file), expected)

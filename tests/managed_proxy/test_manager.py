@@ -1,6 +1,7 @@
 import asyncio
 import json
 from dataclasses import asdict
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -541,7 +542,9 @@ async def stage_interrupted_disable(rig):
     await rig.settings.update(
         config().model_dump(include={"enabled", "upstream_host", "upstream_port"})
     )
-    await transitions.mark_routes_owned()
+    await transitions.mark_routes_owned(
+        transitions.launch_authorization(await transitions.prepare_launch())
+    )
     await transitions.stage(config(enabled=False), "unchanged", restore_required=True)
     return transitions
 
@@ -735,7 +738,7 @@ async def test_startup_preserves_newer_commit_during_route_restoration(
                 enabled=enabled, upstream_host="newer.example", upstream_port=9999
             )
             intent = await transitions.stage(newer, "unchanged", restore_required=False)
-            assert await transitions.commit(intent) == newer
+            assert (await transitions.commit(intent)).config == newer
             resume.set()
             await startup
 
@@ -748,7 +751,7 @@ async def test_startup_preserves_newer_commit_during_route_restoration(
             9999,
         )
         assert await transitions.pending() is None
-        assert not await transitions.routes_owned()
+        assert await transitions.routes_owned()
 
         recovered = await rig.manager.retry()
         if enabled:
@@ -1017,7 +1020,7 @@ async def test_partial_native_launch_is_reaped_before_route_restore(
     await rig.manager.start()
     provisional = Helper(rig.platform.events)
 
-    async def partial(path, upstream_ips, claim=None, *, upstream_port):
+    async def partial(path, upstream_ips, claim=None, *, upstream_port, route_mutation):
         if claim is not None:
             claim(provisional)
         await asyncio.Event().wait()
@@ -1053,7 +1056,7 @@ async def test_native_claim_during_stop_is_rejected_and_reaped_by_adapter(
             rejected.append(exc.code)
             await provisional.terminate()
 
-    async def start(path, upstream_ips, claim, *, upstream_port):
+    async def start(path, upstream_ips, claim, *, upstream_port, route_mutation):
         nonlocal creation
         creation = asyncio.create_task(create_native(claim))
         # Native creation outlives cancellation of the launcher's await.
@@ -1278,7 +1281,9 @@ async def test_stale_transition_replay_cannot_restore_routes(
     rig = Rig(database, tmp_path)
     transitions = ConfigTransitions(rig.settings)
     if route_marker:
-        await transitions.mark_routes_owned()
+        await transitions.mark_routes_owned(
+            transitions.launch_authorization(await transitions.prepare_launch())
+        )
     await stage_stale_transition(rig, database)
     try:
         await rig.manager.start()
@@ -1468,17 +1473,189 @@ async def test_restore_does_not_retire_marker_after_binding_drift_during_stop(
         await rig.manager.close()
 
 
-@pytest.mark.parametrize("recovery", ["timer", "retry"])
-async def test_disabled_intent_recovers_after_audit_identity_failure(
-    database, tmp_path, monkeypatch, recovery
+@pytest.mark.parametrize("drift", ["binding", "transition", "config", "config_aba"])
+async def test_preflight_cannot_authorize_prereplacement_configuration(
+    database, tmp_path, drift
 ):
     rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    rig.platform.preflight_release.clear()
+    enabling = asyncio.create_task(rig.enable())
+    try:
+        await asyncio.wait_for(rig.platform.preflight_started.wait(), 5)
+        staged = None
+        if drift == "binding":
+            async with database.begin() as db:
+                row = await db.get(SystemSetting, "managed_proxy.installation")
+                row.value = row.value | {"installation_id": str(uuid4())}
+        elif drift == "transition":
+            staged = await ConfigTransitions(rig.settings).stage(
+                config(upstream_host="new.example"), "unchanged", restore_required=False
+            )
+        else:
+            await rig.settings.update({"upstream_host": "new.example"})
+            if drift == "config_aba":
+                await rig.settings.update({"upstream_host": config().upstream_host})
+        rig.platform.preflight_release.set()
+        result = await asyncio.wait_for(enabling, 5)
+        assert result.phase in {"suspended", "error"}
+        assert rig.manager.network_admission()[1] is not None
+        assert not rig.platform.processes
+        assert "restored" not in rig.platform.events
+        async with database() as db:
+            assert await db.get(SystemSetting, "managed_proxy.route_ownership") is None
+            if staged is not None:
+                pending = await db.get(SystemSetting, "managed_proxy.transition")
+                assert pending.value == staged.model_dump()
+    finally:
+        rig.platform.preflight_release.set()
+        await enabling
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("drift", ["binding", "transition"])
+async def test_launch_preparation_rechecks_authority_before_route_mutation(
+    database, tmp_path, monkeypatch, drift
+):
+    from types import SimpleNamespace
+
+    from antigravity_proxy.managed_proxy.platforms.linux import LinuxTunnelPlatform
+
+    rig = Rig(database, tmp_path)
+    entered_start = asyncio.Event()
+    continue_preparation = asyncio.Event()
+    original_to_thread = asyncio.to_thread
+    spawned = []
+    verified = False
+
+    def verify(path):
+        return "1.14.8"
+
+    async def pause_launch_check(function, *args, **kwargs):
+        nonlocal verified
+        if function is verify:
+            if verified:
+                entered_start.set()
+                await continue_preparation.wait()
+            verified = True
+        return await original_to_thread(function, *args, **kwargs)
+
+    async def spawn(helper, path):
+        spawned.append(path)
+        raise OSError
+
+    kernel = SimpleNamespace(
+        verify=verify,
+        namespace=lambda: "00000000-0000-0000-0000-000000000001:1:2",
+        tunnel=lambda: None,
+        route=lambda address: 2,
+        fingerprint=lambda **_: "1" * 64,
+    )
+    rig.manager.platform = LinuxTunnelPlatform(
+        tmp_path / "helper", tmp_path / "native", kernel=kernel, spawn=spawn
+    )
+    # The second asset verification is inside LinuxTunnelPlatform.start(),
+    # after the manager has written the durable route marker.
+    monkeypatch.setattr(asyncio, "to_thread", pause_launch_check)
+    await rig.manager.start()
+    enabling = asyncio.create_task(rig.enable())
+    try:
+        await asyncio.wait_for(entered_start.wait(), 5)
+        async with database.begin() as db:
+            marker = await db.get(SystemSetting, "managed_proxy.route_ownership")
+            assert marker is not None
+            owner = marker.value
+            if drift == "binding":
+                row = await db.get(SystemSetting, "managed_proxy.installation")
+                row.value = row.value | {"installation_id": str(uuid4())}
+        staged = None
+        if drift == "transition":
+            staged = await ConfigTransitions(rig.settings).stage(
+                config(upstream_host="new.example"), "unchanged", restore_required=False
+            )
+        continue_preparation.set()
+        result = await asyncio.wait_for(enabling, 5)
+        assert result.phase in {"suspended", "error"} and not spawned
+        async with database() as db:
+            assert (await db.get(SystemSetting, marker.key)).value == owner
+            if staged is not None:
+                pending = await db.get(SystemSetting, "managed_proxy.transition")
+                assert pending.value == staged.model_dump()
+    finally:
+        continue_preparation.set()
+        await enabling
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("drift", ["replaced", "missing", "same_operation_edited"])
+async def test_restore_retirement_requires_exact_transition(
+    database, tmp_path, monkeypatch, drift
+):
+    rig = Rig(database, tmp_path)
+    await stage_interrupted_disable(rig)
+    async with database() as db:
+        owner = (await db.get(SystemSetting, "managed_proxy.route_ownership")).value
+    stop = rig.platform.stop
+
+    async def stop_and_change_intent():
+        await stop()
+        async with database.begin() as db:
+            row = await db.get(SystemSetting, "managed_proxy.transition")
+            if drift == "missing":
+                await db.delete(row)
+            elif drift == "replaced":
+                row.value = row.value | {"operation_id": uuid4().hex}
+            else:
+                row.value = row.value | {
+                    "candidate": row.value["candidate"] | {"probe_interval_seconds": 36}
+                }
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(rig.platform, "stop", stop_and_change_intent)
+            await rig.manager.start()
+        assert rig.platform.events.count("restored") == 1
+        assert rig.manager.network_admission()[1] is not None
+        async with database() as db:
+            assert (
+                await db.get(SystemSetting, "managed_proxy.route_ownership")
+            ).value == owner
+    finally:
+        await rig.manager.close()
+
+
+@pytest.mark.parametrize("with_pending_password", [False, True])
+@pytest.mark.parametrize("recovery", ["timer", "retry"])
+async def test_disabled_intent_recovers_after_audit_identity_failure(
+    database, tmp_path, monkeypatch, recovery, with_pending_password
+):
+    rig = Rig(database, tmp_path)
+    pending_key = "managed_proxy.pending_password"
+    if with_pending_password:
+        await rig.settings.update({"enabled": False})
+        binding = await rig.settings.ensure_credential_binding()
+        pending = {
+            "operation_id": uuid4().hex,
+            "credential_binding": binding.model_dump(),
+            "action": "password_set",
+            "was_present": True,
+        }
+        async with database.begin() as db:
+            db.add(SystemSetting(key=pending_key, value=pending))
+        # A replacement cannot be proven from keyring presence alone.
+        rig.keyring.value = "ambiguous replacement"
     await rig.manager.start()
     assert rig.manager.network_admission()[1] is None
     guard = rig.settings.audit._write_guard
     record = rig.settings.audit.record
     completed = asyncio.Event()
     audited = []
+    keyring_reads = []
+    get_password = rig.keyring.get_password
+
+    def observe_keyring(service, username):
+        keyring_reads.append((service, username))
+        return get_password(service, username)
 
     async def unavailable_identity(db):
         connection = await db.connection()
@@ -1502,6 +1679,7 @@ async def test_disabled_intent_recovers_after_audit_identity_failure(
         assert probe.error_code == "proxy_secret_unavailable"
         assert rig.manager.network_admission()[1] == "proxy_secret_unavailable"
         monkeypatch.setattr(rig.settings.audit, "record", observe)
+        monkeypatch.setattr(rig.keyring, "get_password", observe_keyring)
         if recovery == "timer":
             await asyncio.wait_for(rig.clock.tick(30), 5)
             await asyncio.wait_for(completed.wait(), 5)
@@ -1512,5 +1690,9 @@ async def test_disabled_intent_recovers_after_audit_identity_failure(
         assert snapshot.error_code is None
         assert rig.manager.network_admission()[1] is None
         assert not rig.platform.processes
+        assert keyring_reads == []
+        if with_pending_password:
+            async with database() as db:
+                assert (await db.get(SystemSetting, pending_key)).value == pending
     finally:
         await rig.manager.close()

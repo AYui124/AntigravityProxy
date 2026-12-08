@@ -465,7 +465,10 @@ async def test_profile_restart_defers_resolver_packets_until_restored(
         engine = create_engine(Settings(data_dir=tmp_path / "data"))
         try:
             settings = ManagedProxySettingsService(session_factory(engine))
-            await ConfigTransitions(settings).mark_routes_owned()
+            transitions = ConfigTransitions(settings)
+            await transitions.mark_routes_owned(
+                transitions.launch_authorization(await transitions.prepare_launch())
+            )
         finally:
             await engine.dispose()
         platform.faults["stop"] = "proxy_route_failed"
