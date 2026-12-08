@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 from contextlib import asynccontextmanager
 from typing import get_args
 from uuid import uuid4
@@ -12,6 +13,7 @@ from managed_proxy.fakes import Rig, config
 
 from antigravity_proxy.acp import process
 from antigravity_proxy.acp.session import AcpRuntimeError
+from antigravity_proxy.agy import commands
 from antigravity_proxy.agy.locator import AgyLocator
 from antigravity_proxy.agy.login import AgyLoginSession, LoginSlot
 from antigravity_proxy.agy.manager import AgyManager
@@ -159,6 +161,54 @@ async def invoke(rig, kind):
         finally:
             await acp.stop()
     return await rig.agy.run_readonly(kind)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses Windows CREATE_SUSPENDED")
+async def test_windows_cli_revocation_between_scheduling_and_native_creation(
+    lifecycle, tmp_path, monkeypatch
+):
+    rig = lifecycle
+    loop = asyncio.get_running_loop()
+    prior_factory = loop.get_task_factory()
+    native_create = asyncio.create_subprocess_exec
+    children = []
+
+    async def observe_native_create(*argv, **options):
+        assert options["creationflags"] == 0x00000004
+        child = await native_create(*argv, **options)
+        children.append(child)
+        return child
+
+    async def operation(lease):
+        def fence_before_spawn(loop, coro, context=None):
+            if (
+                coro.cr_code.co_name == "spawn"
+                and coro.cr_code.co_filename == commands.__file__
+            ):
+                loop.call_soon(
+                    rig.manager.fence_generation, lease.generation, "proxy_lost"
+                )
+            if prior_factory is not None:
+                return prior_factory(loop, coro, context=context)
+            return asyncio.Task(coro, loop=loop, context=context)
+
+        loop.set_task_factory(fence_before_spawn)
+        try:
+            return await commands.run_process(
+                (sys.executable, "-I", "-c", "pass"),
+                cwd=tmp_path,
+                env=os.environ.copy(),
+                timeout=5,
+            )
+        finally:
+            loop.set_task_factory(prior_factory)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_native_create)
+    with pytest.raises(DomainError, match="^proxy_lost$"):
+        async with asyncio.timeout(8):
+            await rig.provider.run("models", operation)
+    assert all(child.returncode is not None for child in children)
+    assert not children, "a revoked lease created a suspended Windows process"
 
 
 @pytest.mark.parametrize("enabled", [False, True])

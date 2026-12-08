@@ -219,7 +219,7 @@ class ManagedTunnelManager:
         self._snapshot = ManagedProxySnapshot("starting")
         self._generation = 0
         self._admitted: RouteState | None = None
-        self._before_publication: ManagedProxySnapshot | None = None
+        self._committing_helper: asyncio.Task[int] | None = None
         self._config = ManagedProxyConfig()
         self._intended_enabled: bool | None = None
         self._password: str | None = None
@@ -248,11 +248,6 @@ class ManagedTunnelManager:
 
     async def status(self) -> ManagedProxySnapshot:
         snapshot = self._snapshot
-        if self._before_publication is not None and snapshot.phase in {
-            "ready",
-            "disabled",
-        }:
-            snapshot = self._before_publication
         if snapshot.interface_id is not None and (
             snapshot.phase != "ready" or self._exit is None or self._exit.done()
         ):
@@ -281,7 +276,6 @@ class ManagedTunnelManager:
         if (
             not self._started
             or self._closed
-            or self._before_publication is not None
             or self._snapshot.phase not in {"ready", "disabled"}
             or (self._exit is not None and self._exit.done())
         ):
@@ -514,6 +508,10 @@ class ManagedTunnelManager:
             self._arm_timer()
 
     def _on_exit(self, task: asyncio.Task[int]) -> None:
+        if self._committing_helper is task:
+            # The publication already reached its synchronous commit checkpoint.
+            # Its owner will settle this exit after the commit outcome is known.
+            return
         if self._exit is task and self._snapshot.phase in {
             "verifying",
             "starting",
@@ -665,33 +663,46 @@ class ManagedTunnelManager:
             async with self._transitions.admission(state):
                 pass
             await self._pending_disabled_check()
+
+        def publish() -> None:
+            self._snapshot = replace(
+                self._snapshot,
+                phase="disabled",
+                error_code=None,
+                checks=ProbeSummary(),
+            )
+            self._admitted = state
+            self._pending_disabled_check = None
+
         try:
-            async with self._publication(state, action):
-                self._snapshot = replace(
-                    self._snapshot,
-                    phase="disabled",
-                    error_code=None,
-                    checks=ProbeSummary(),
-                )
-                self._admitted = state
-                self._pending_disabled_check = None
+            await self._publication(state, action, publish)
         except SupersededTransition:
             raise ProxyError("proxy_lost") from None
 
-    @asynccontextmanager
     async def _publication(
-        self, state: RouteState, action: ProxyAuditAction | None
-    ) -> AsyncIterator[None]:
-        # Keep public readiness closed until the writer commits the success event.
-        self._before_publication = self._snapshot
+        self,
+        state: RouteState,
+        action: ProxyAuditAction | None,
+        publish: Callable[[], None],
+        *,
+        helper: asyncio.Task[int] | None = None,
+    ) -> None:
+        def prepare() -> None:
+            if helper is not None:
+                if self._exit is not helper or helper.done():
+                    raise ProxyError("proxy_lost")
+                self._committing_helper = helper
+
         try:
-            async with self._transitions.publication(state, action):
-                yield
-        except BaseException:
-            self._admitted = None
-            raise
+            async with self._transitions.publication(state, action, prepare, publish):
+                pass
         finally:
-            self._before_publication = None
+            if (claimed := self._committing_helper) is not None:
+                self._committing_helper = None
+                if claimed.done():
+                    # Let the current operation report its commit outcome before
+                    # the separate helper loss transition runs.
+                    asyncio.get_running_loop().call_soon(self._on_exit, claimed)
 
     async def _activate(
         self, action: ProxyAuditAction, *, restored_transition: Transition | None = None
@@ -767,25 +778,28 @@ class ManagedTunnelManager:
             if await self.settings.password_for_config(config) != password:
                 raise ProxyError("proxy_secret_unavailable")
             environment = proxy_environment(config, addresses[0], password)
-            if self._exit.done():
+            helper = self._exit
+            if helper.done():
                 raise ProxyError("proxy_lost")
             await self._transitions.verify_launch(state)
-            async with self._publication(state, action):
-                if self._exit.done():
-                    raise ProxyError("proxy_lost")
+            ready = replace(
+                self._snapshot,
+                phase="ready",
+                error_code=None,
+                checks=checks,
+                interface_id=self._interface_id(),
+                last_success_at=datetime.now(UTC),
+            )
+
+            def publish() -> None:
                 self._environment = environment
                 self._password = password
                 # Enabled startup verified the resolvers over the managed route.
                 self._pending_disabled_check = None
-                self._snapshot = replace(
-                    self._snapshot,
-                    phase="ready",
-                    error_code=None,
-                    checks=checks,
-                    interface_id=self._interface_id(),
-                    last_success_at=datetime.now(UTC),
-                )
+                self._snapshot = ready
                 self._admitted = state
+
+            await self._publication(state, action, publish, helper=helper)
         except asyncio.CancelledError:
             await _finish(self._fail(ProxyError(stage), stage, expected_routes=state))
             raise

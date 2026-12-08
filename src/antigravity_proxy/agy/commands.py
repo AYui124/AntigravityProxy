@@ -71,6 +71,8 @@ if sys.platform == "win32":
         async def spawn() -> asyncio.subprocess.Process:
             with nullcontext(cwd) if isinstance(cwd, Path) else cwd() as directory:
                 assert isinstance(directory, Path)
+                if cli:
+                    check_cli_launch()
                 return await asyncio.create_subprocess_exec(
                     *argv,
                     cwd=directory,

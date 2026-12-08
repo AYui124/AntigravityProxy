@@ -27,6 +27,9 @@ from antigravity_proxy.services.workspaces import ResolvedWorkspace
 _TYPED_CLIENT_METHODS = frozenset(CLIENT_METHODS.values())
 # A 4 MiB UTF-8 file may use six JSON bytes per ASCII control character.
 MAX_WIRE_FRAME_BYTES = 24 * 1024 * 1024 + 64 * 1024
+# An unsent prompt must release its SQLite writer before the default 5-second
+# SQLite busy timeout can deny concurrent admission.
+PROMPT_SENDER_WAIT_SECONDS = 1.0
 
 
 def parse_session_update(message: dict[str, Any]) -> SessionNotification:
@@ -104,13 +107,18 @@ class AcpClient(Client):
 
 
 class PromptNotAdmitted(Exception):
-    """The sender acquired its lock and discarded this unsent prompt."""
+    """The transport definitively discarded an unsent prompt."""
+
+
+class PromptSenderTimeout(PromptNotAdmitted):
+    """A preceding frame held the sender lock past the prompt's deadline."""
 
 
 @dataclass
 class _PromptFrame:
     admit: Callable[[], bool]
     authority: AsyncExitStack
+    sender_wait: asyncio.Timeout
     written: bool = False
 
 
@@ -125,8 +133,12 @@ class _AdmittingWriter:
 
     def write(self, data: bytes) -> None:
         frame = self.frame.get()
-        if frame is not None and not frame.admit():
-            return
+        if frame is not None:
+            # The SDK has acquired its lock. This write and its final stop check
+            # are synchronous, and the drain must not inherit the lock deadline.
+            frame.sender_wait.reschedule(None)
+            if not frame.admit():
+                return
         self.writer.write(data)
         if frame is not None:
             frame.written = True
@@ -216,11 +228,18 @@ class SessionUpdateTransport(NdjsonTransport):
                 admit = await authority.enter_async_context(
                     self._hold_prompt(session_id)
                 )
-                frame = _PromptFrame(admit, authority)
+                sender_wait = asyncio.timeout(PROMPT_SENDER_WAIT_SECONDS)
+                frame = _PromptFrame(admit, authority, sender_wait)
                 self._prompt_requests[message["id"]] = session_id
                 token = self._writer.frame.set(frame)
                 try:
-                    await super().send(message)
+                    async with sender_wait:
+                        await super().send(message)
+                except TimeoutError:
+                    if sender_wait.expired() and not frame.written:
+                        # The SDK drops this request without a wire cancel.
+                        raise PromptSenderTimeout() from None
+                    raise
                 finally:
                     self._writer.frame.reset(token)
         except asyncio.CancelledError:

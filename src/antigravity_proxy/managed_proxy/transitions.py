@@ -2,14 +2,16 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from json import dumps
 from typing import Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from antigravity_proxy.agy.commands import wait_for_cleanup
 from antigravity_proxy.db.models import SystemSetting
@@ -161,21 +163,48 @@ class ConfigTransitions:
 
     @asynccontextmanager
     async def admission(
-        self, state: RouteState, *, action: ProxyAuditAction | None = None
+        self,
+        state: RouteState,
+        *,
+        action: ProxyAuditAction | None = None,
+        commit: tuple[Callable[[], None], Callable[[], None]] | None = None,
     ) -> AsyncIterator[None]:
-        async with self.settings.writer() as db:
-            await self._require_state(db, state)
-            if state.config.enabled:
-                await self.settings.require_launch_credentials(db)
-            if action is not None:
-                add_event(db, action, "success")
-                await db.flush()
-            yield
+        with ExitStack() as listeners:
+            async with self.settings.writer() as db:
+                await self._require_state(db, state)
+                if state.config.enabled:
+                    await self.settings.require_launch_credentials(db)
+                if action is not None:
+                    add_event(db, action, "success")
+                    await db.flush()
+                if commit is not None:
+                    prepare, publish = commit
+
+                    def before_commit(_: Session) -> None:
+                        prepare()
+
+                    def after_commit(_: Session) -> None:
+                        publish()
+
+                    session = db.sync_session
+                    event.listen(session, "before_commit", before_commit, once=True)
+                    listeners.callback(
+                        event.remove, session, "before_commit", before_commit
+                    )
+                    event.listen(session, "after_commit", after_commit, once=True)
+                    listeners.callback(
+                        event.remove, session, "after_commit", after_commit
+                    )
+                yield
 
     def publication(
-        self, state: RouteState, action: ProxyAuditAction | None
+        self,
+        state: RouteState,
+        action: ProxyAuditAction | None,
+        prepare: Callable[[], None],
+        publish: Callable[[], None],
     ) -> AbstractAsyncContextManager[None]:
-        return self.admission(state, action=action)
+        return self.admission(state, action=action, commit=(prepare, publish))
 
     @staticmethod
     async def _route_owner(

@@ -1,6 +1,8 @@
 import asyncio
 import json
+import sqlite3
 import sys
+from contextlib import asynccontextmanager, closing
 from ipaddress import ip_address
 from uuid import uuid4
 
@@ -10,7 +12,7 @@ from managed_proxy.fakes import Keyring, Network, Platform, config
 from sqlalchemy import select
 from test_runtime_gate import runtime_app  # noqa: F401
 
-from antigravity_proxy.acp.events import TaskError
+from antigravity_proxy.acp.events import TaskCompleted, TaskError
 from antigravity_proxy.acp.session import AcpRuntimeError
 from antigravity_proxy.agy.commands import run_process
 from antigravity_proxy.agy.process_registry import AgyLaunchImage
@@ -163,6 +165,100 @@ async def test_reused_acp_service_discards_superseded_prompt_after_allocation(
             for frame in frames
             if frame["method"] == "session/prompt"
         ] == ["hold", "hold"]
+
+
+@pytest.mark.asyncio
+async def test_slow_sdk_drain_releases_waiting_prompt_writer_before_busy_timeout(
+    runtime_app,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    app, _, _ = runtime_app
+    async with app.router.lifespan_context(app), asyncio.timeout(15):
+        scheduler, tunnel = app.state.scheduler, app.state.managed_proxy
+        workspace = ResolvedWorkspace("work", "work", tmp_path, tmp_path)
+        sessions = scheduler._manager
+        first = await sessions.create_session(workspace, "gemini")
+        second = await sessions.create_session(workspace, "gemini")
+        generation, denial = tunnel.network_admission()
+        assert denial is None
+        sender = sessions.process._service.transport._sender
+        writer = sender._writer.writer
+        real_send, real_write, real_drain = sender.send, writer.write, writer.drain
+        draining, unblock, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        drain_owner = None
+        wire = []
+
+        @asynccontextmanager
+        async def authority():
+            async with tunnel.hold_admission(generation):
+                yield lambda: None
+
+        def assert_writer_excluded():
+            with (
+                closing(sqlite3.connect(app.state.paths.database, timeout=0)) as db,
+                pytest.raises(sqlite3.OperationalError, match="database is locked"),
+            ):
+                db.execute("BEGIN IMMEDIATE")
+
+        async def send(message):
+            if message.get("method") == "session/prompt" and (
+                message["params"]["prompt"][0]["text"] == "unsent"
+            ):
+                waiting.set()
+            await real_send(message)
+
+        def write(data):
+            nonlocal drain_owner
+            message = json.loads(data)
+            wire.append(message)
+            if message.get("method") == "session/prompt":
+                assert_writer_excluded()
+                if message["params"]["prompt"][0]["text"] == "hold":
+                    drain_owner = asyncio.current_task()
+            real_write(data)
+
+        async def drain():
+            if asyncio.current_task() is drain_owner:
+                draining.set()
+                await unblock.wait()
+            await real_drain()
+
+        monkeypatch.setattr(sender, "send", send)
+        monkeypatch.setattr(writer, "write", write)
+        monkeypatch.setattr(writer, "drain", drain)
+        first_stream = first.prompt("hold", before_send=authority)
+        second_stream = second.prompt("unsent", before_send=authority)
+        try:
+            assert (await anext(first_stream)).kind == "started"
+            await draining.wait()
+            assert await tunnel.verify_admission() == generation
+            assert (await anext(second_stream)).kind == "started"
+            await waiting.wait()
+            assert sender._lock.locked()
+            assert_writer_excluded()
+            # The same SQLite writer needed by other requests must become
+            # available while the preceding frame stays blocked in drain.
+            assert await tunnel.verify_admission() == generation
+            assert [event async for event in second_stream] == [
+                TaskError("prompt_failed")
+            ]
+            assert tunnel.network_admission() == (generation, None)
+        finally:
+            unblock.set()
+            await first_stream.aclose()
+            await second_stream.aclose()
+
+        fresh = [event async for event in second.prompt("fresh", before_send=authority)]
+        assert fresh[-1] == TaskCompleted("end_turn")
+        assert [
+            message["params"]["prompt"][0]["text"]
+            for message in wire
+            if message.get("method") == "session/prompt"
+        ] == ["hold", "fresh"]
+        assert not any(message.get("method") == "$/cancel_request" for message in wire)
+        await first.retire()
+        await second.retire()
 
 
 @pytest.mark.asyncio

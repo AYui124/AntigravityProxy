@@ -1262,6 +1262,73 @@ async def test_verified_generation_waits_for_success_audit_before_admitting_work
         await rig.manager.close()
 
 
+@pytest.mark.parametrize(
+    "commit_first", [False, True], ids=["exit-first", "commit-first"]
+)
+async def test_helper_exit_and_publication_commit_settle_in_order(
+    database, tmp_path, monkeypatch, commit_first
+):
+    rig = Rig(database, tmp_path)
+    await rig.manager.start()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    writer = rig.settings.writer
+
+    @asynccontextmanager
+    async def pause_publication_commit():
+        async with writer() as db:
+            yield db
+            publishing = not entered.is_set() and bool(
+                await db.scalar(
+                    select(ProxyAuditEvent.id).where(
+                        ProxyAuditEvent.action == "enable",
+                        ProxyAuditEvent.outcome == "success",
+                    )
+                )
+            )
+            if publishing and not commit_first:
+                entered.set()
+                await resume.wait()
+        if publishing and commit_first:
+            entered.set()
+            await resume.wait()
+
+    monkeypatch.setattr(rig.settings, "writer", pause_publication_commit)
+    enabling = asyncio.create_task(rig.enable())
+    try:
+        async with asyncio.timeout(6):
+            await entered.wait()
+            assert (await rig.manager.status()).phase == (
+                "ready" if commit_first else "verifying"
+            )
+            helper_exit = rig.manager._exit
+            assert helper_exit is not None
+            rig.platform.processes[0].exit.set()
+            await asyncio.shield(helper_exit)
+            assert rig.manager.network_admission()[1] == "proxy_lost"
+            resume.set()
+            result = await enabling
+        assert (result.phase, result.error_code) == (
+            ("ready", None) if commit_first else ("suspended", "proxy_lost")
+        )
+        await rig.phase("suspended")
+        if commit_first:
+            handler = rig.manager._exit_handler
+            assert handler is not None
+            await handler
+        events = await audits(database)
+        assert [audit for audit in events if audit[0] == "enable"] == [
+            ("enable", "success", None)
+            if commit_first
+            else ("enable", "failure", "proxy_lost")
+        ]
+        assert ("fail_closed", "failure", "proxy_lost") in events
+        assert not await ConfigTransitions(rig.settings).routes_owned()
+    finally:
+        resume.set()
+        await asyncio.gather(enabling, return_exceptions=True)
+        await rig.manager.close()
+
+
 @pytest.mark.parametrize("startup_failure", ["preflight", "missing_secret"])
 async def test_crashed_ready_routes_block_direct_on_restart(
     database, tmp_path, startup_failure

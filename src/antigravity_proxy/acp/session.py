@@ -26,7 +26,7 @@ from acp.schema import (
 )
 from pydantic import ValidationError
 
-from antigravity_proxy.acp.client import PromptNotAdmitted
+from antigravity_proxy.acp.client import PromptNotAdmitted, PromptSenderTimeout
 from antigravity_proxy.acp.events import (
     RuntimeEvent,
     TaskCancelled,
@@ -310,6 +310,9 @@ class AcpSession:
             return None
         try:
             return await self._agent.prompt(session_id=self.id, prompt=blocks)
+        except PromptSenderTimeout:
+            turn.finish(TaskError("prompt_failed"))
+            return None
         except PromptNotAdmitted:
             return None
 
