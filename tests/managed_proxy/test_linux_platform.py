@@ -1,5 +1,5 @@
 import asyncio
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 
 import pytest
 
@@ -43,6 +43,9 @@ class Kernel:
 
     def route(self, ip, *, protocol=None, port=None):
         return self.interfaces.get(ip, self.defaults[ip.version])
+
+    def has_managed_capture(self, interface, exclusions):
+        return self.defaults == {4: interface, 6: interface}
 
 
 class Child:
@@ -210,6 +213,99 @@ async def test_upstream_using_a_fixed_sentinel_cannot_replace_family_evidence(tm
         await rig.adapter.stop()
 
 
+async def test_startup_waits_for_capture_before_arming_the_route_watcher(tmp_path):
+    rig = Rig(tmp_path)
+    rig.kernel.defaults[6] = 2
+    process = await rig.launch()
+    pending = asyncio.create_task(process.wait_ready())
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(pending), 0.15)
+        rig.kernel.defaults[6] = 7
+        await asyncio.wait_for(pending, 1)
+        await process.check_route_admission()
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await process.terminate()
+        await rig.adapter.stop()
+
+
+@pytest.mark.parametrize(
+    ("family", "upstream", "management", "missing"),
+    [
+        (4, "192.0.2.5", "10.0.0.0/8", "192.0.2.4/32"),
+        (6, "2001:db8::11", "fe80::/10", "2001:db8::10/128"),
+    ],
+)
+async def test_private_route_table_requires_complete_capture_around_exclusions(
+    monkeypatch, family, upstream, management, missing
+):
+    import socket
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    class Route(dict):
+        def get_attr(self, name):
+            return self["attrs"].get(name)
+
+    route_family = socket.AF_INET if family == 4 else socket.AF_INET6
+    default = ip_network("0.0.0.0/0" if family == 4 else "::/0")
+    pin = ip_network(upstream)
+    partitions = [
+        entry
+        for part in default.address_exclude(ip_network(management))
+        for entry in (part.address_exclude(pin) if pin.subnet_of(part) else (part,))
+    ]
+    assert ip_network(missing) in partitions
+
+    def get_routes(*, family, table):
+        assert table == 2022
+        if family != route_family:
+            return [
+                Route(
+                    type=1,
+                    dst_len=0,
+                    src_len=0,
+                    tos=0,
+                    table=0,
+                    attrs={"RTA_TABLE": 2022, "RTA_OIF": 7},
+                )
+            ]
+        return [
+            Route(
+                type=1,
+                dst_len=entry.prefixlen,
+                src_len=0,
+                tos=0,
+                table=0,
+                attrs={
+                    "RTA_DST": str(entry.network_address),
+                    "RTA_OIF": 7,
+                    "RTA_TABLE": 2022,
+                },
+            )
+            for entry in partitions
+        ] + [
+            Route(type=1, dst_len=0, src_len=0, tos=0, table=254, attrs={"RTA_OIF": 2})
+        ]
+
+    ipr = SimpleNamespace(get_routes=get_routes)
+    kernel = linux.LinuxKernel()
+    upstream = ip_address(upstream)
+    monkeypatch.setattr(linux, "_netlink", lambda: nullcontext(ipr))
+    monkeypatch.setattr(kernel, "tunnel", lambda: 7)
+    monkeypatch.setattr(
+        kernel, "route", lambda address: 2 if address == upstream else 7
+    )
+    process = linux._Process(Child(Kernel()), kernel, {upstream: 2})
+    await process.wait_ready()
+    await process.check_route_admission()
+    partitions.remove(ip_network(missing))
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await process.check_route_admission()
+
+
 class Egress:
     def __init__(self):
         self.table = False
@@ -338,8 +434,11 @@ async def test_guard_child_inherits_the_journal_lock_for_crash_recovery(
 
 @pytest.mark.parametrize("family", [4, 6])
 @pytest.mark.parametrize("detector", ["admission", "watcher"])
+@pytest.mark.parametrize(
+    "sentinel_survives", [False, True], ids=["fallback", "specific"]
+)
 async def test_one_family_route_loss_fences_and_drains_with_guard_armed(
-    database, tmp_path, monkeypatch, family, detector
+    database, tmp_path, monkeypatch, family, detector, sentinel_survives
 ):
     from antigravity_proxy.managed_proxy.manager import ManagedTunnelManager
     from antigravity_proxy.managed_proxy.probes import TunnelProbes
@@ -350,6 +449,14 @@ async def test_one_family_route_loss_fences_and_drains_with_guard_armed(
 
     rig = Rig(tmp_path)
     egress = Egress()
+    sentinel, ordinary = map(
+        ip_address,
+        ("192.0.2.129", "192.0.2.130")
+        if family == 4
+        else ("2001:db8:2022::1", "2001:db8:2022::2"),
+    )
+    if sentinel_survives:
+        rig.kernel.interfaces[sentinel] = 7
 
     async def spawn(helper, path):
         assert helper == rig.helper and path.is_file()
@@ -403,6 +510,8 @@ async def test_one_family_route_loss_fences_and_drains_with_guard_armed(
                 rig.kernel.defaults[family] = (
                     2  # Only this default now selects physical egress.
                 )
+                assert rig.kernel.route(sentinel) == (7 if sentinel_survives else 2)
+                assert rig.kernel.route(ordinary) == 2
                 if detector == "admission":
                     await reject()
                 await asyncio.wait_for(reaped.wait(), 1)
@@ -662,7 +771,7 @@ async def test_resolver_udp_route_may_differ_from_ordinary_https_route(tmp_path)
     def route(dest, *, protocol=None, port=None):
         if dest == DNS and protocol == 17 and port == 53:
             return 2
-        return rig.kernel.interfaces.get(dest)
+        return rig.kernel.interfaces.get(dest, rig.kernel.defaults[dest.version])
 
     rig.kernel.route = route
     process = await rig.launch()
@@ -806,7 +915,7 @@ async def test_tcp_policy_for_custom_https_port_cannot_select_direct(tmp_path):
     def route(dest, *, protocol=None, port=None):
         if (dest, protocol, port) == (TARGET, 6, 8443):
             return 2
-        return rig.kernel.interfaces.get(dest)
+        return rig.kernel.interfaces.get(dest, rig.kernel.defaults[dest.version])
 
     rig.kernel.route = route
     process = await rig.launch()

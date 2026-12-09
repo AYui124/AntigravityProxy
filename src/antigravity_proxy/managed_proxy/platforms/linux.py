@@ -15,7 +15,13 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
-from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from ipaddress import (
+    IPv4Network,
+    IPv6Network,
+    collapse_addresses,
+    ip_address,
+    ip_network,
+)
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal, Protocol
@@ -56,6 +62,11 @@ _POLL = 0.05
 _ROUTE_POLL = 0.25
 _NET_ADMIN = 1 << 12
 _GUARD_TABLE = "antigravity_proxy"
+_MANAGED_ROUTE_TABLE = 2022
+_DEFAULT_NETWORKS = (
+    (socket.AF_INET, IPv4Network("0.0.0.0/0")),
+    (socket.AF_INET6, IPv6Network("::/0")),
+)
 TUN_NAME = "agp-tun"
 
 
@@ -287,6 +298,40 @@ class LinuxKernel:
                     return index
         return None
 
+    def has_managed_capture(
+        self, interface: int, exclusions: tuple[IPv4Network | IPv6Network, ...]
+    ) -> bool:
+        with _netlink() as ipr:
+            for family, default in _DEFAULT_NETWORKS:
+                # The pinned sing-tun expands a default minus its exclusions
+                # into CIDRs. Their union with those exclusions must fill /0.
+                prefixes = [net for net in exclusions if net.version == default.version]
+                for row in ipr.get_routes(family=family, table=_MANAGED_ROUTE_TABLE):
+                    table = row.get_attr("RTA_TABLE")
+                    if (
+                        row["table"] if table is None else table
+                    ) != _MANAGED_ROUTE_TABLE:
+                        continue
+                    if (
+                        row["type"] != 1  # Unicast
+                        or row["src_len"] != 0
+                        or row["tos"] != 0
+                        or row.get_attr("RTA_OIF") != interface
+                        or row.get_attr("RTA_MULTIPATH") is not None
+                    ):
+                        return False
+                    destination, length = row.get_attr("RTA_DST"), row["dst_len"]
+                    if destination is None:
+                        if length != 0:
+                            return False
+                        prefixes.append(default)
+                    else:
+                        prefixes.append(type(default)((destination, length)))
+                # The family filter and parser keep this list homogeneous.
+                if tuple(collapse_addresses(prefixes)) != (default,):  # type: ignore[type-var]
+                    return False
+        return True
+
     def fingerprint(self, *, require_unused: bool = False) -> str:
         # Store a digest of forwarding state. Volatile cache counters, request
         # headers and expiration timers change even in a quiescent namespace.
@@ -312,7 +357,7 @@ class LinuxKernel:
                             fields = dict(attrs)
                             if 9000 <= fields.get(
                                 "FRA_PRIORITY", -1
-                            ) <= 9010 or 2022 in (
+                            ) <= 9010 or _MANAGED_ROUTE_TABLE in (
                                 fields.get("RTA_TABLE"),
                                 fields.get("FRA_TABLE"),
                                 fixed.get("table"),
@@ -513,6 +558,10 @@ class _Process:
         self.child = child
         self.kernel = kernel
         self.pins = pins
+        self._route_exclusions = (
+            *map(ip_network, management_bypass()),
+            *map(ip_network, pins),
+        )
         self.interface: int | None = None
         self.target: tuple[IPAddress, int] | None = None
         self.resolvers: tuple[IPAddress, ...] = ()
@@ -547,8 +596,15 @@ class _Process:
         return index
 
     async def wait_ready(self) -> None:
-        # The manager owns the startup deadline. An interface may not exist yet.
-        while (index := await asyncio.to_thread(self._evidence)) is None:
+        def prepared_interface() -> int | None:
+            index = self._evidence()
+            if index is not None and self._capture_is_ready(index):
+                return index
+            return None
+
+        # The pinned helper adds route partitions and then rules. Start route
+        # supervision after both are usable within the manager's deadline.
+        while (index := await asyncio.to_thread(prepared_interface)) is None:
             await asyncio.sleep(_POLL)
         self.interface = index
 
@@ -558,13 +614,20 @@ class _Process:
     def _check_default_routes(self) -> None:
         if self.interface is None or self._evidence() is None:
             raise ProxyError("proxy_tun_failed")
+        if not self._capture_is_ready(self.interface):
+            raise ProxyError("proxy_route_failed")
+
+    def _capture_is_ready(self, interface: int) -> bool:
         with _native_error("proxy_route_failed"):
+            if not self.kernel.has_managed_capture(interface, self._route_exclusions):
+                return False
             for family in _DEFAULT_ROUTE_SENTINELS:
                 sentinel = next(
                     (address for address in family if address not in self.pins), None
                 )
-                if sentinel is None or self.kernel.route(sentinel) != self.interface:
-                    raise ProxyError("proxy_route_failed")
+                if sentinel is None or self.kernel.route(sentinel) != interface:
+                    return False
+            return True
 
     async def check_route_admission(self) -> None:
         routes = [
