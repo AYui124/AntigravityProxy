@@ -15,6 +15,7 @@ from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
 from antigravity_proxy.managed_proxy.sing_box import MANAGEMENT_NETWORKS
 
 ROUTE_LOSS_FAMILIES = {"route-loss-v4": "-4", "route-loss-v6": "-6"}
+HOST_NETNS = "/opt/antigravity-proxy/namespace-authority/host-net"
 
 
 def endpoint(value):
@@ -34,7 +35,7 @@ def endpoint(value):
     raise ValueError("Supply the mixed upstream as a literal IP and port.")
 
 
-def command(*args, data=None, timeout=180, env=None):
+def command(*args, data=None, timeout=180, env=None, expected_error=None):
     result = subprocess.run(
         args,
         input=data,
@@ -43,16 +44,112 @@ def command(*args, data=None, timeout=180, env=None):
         timeout=timeout,
         env=env,
     )
-    if result.returncode:
+    if expected_error is not None:
+        if (result.returncode, result.stdout, result.stderr) != (
+            1,
+            "",
+            expected_error + "\n",
+        ):
+            raise RuntimeError("Host network preflight did not refuse as expected")
+    elif result.returncode:
         # Never print diagnostics, container logs, expanded config or API bodies.
         raise RuntimeError(f"{Path(args[0]).name} gate command failed")
     return result.stdout.strip()
 
 
-def host_routes():
+def host_routes(*, require_unused=False):
     from antigravity_proxy.managed_proxy.platforms.linux import LinuxKernel
 
-    return LinuxKernel().fingerprint()
+    return LinuxKernel().fingerprint(require_unused=require_unused)
+
+
+def host_namespace_gate(root, work):
+    if sys.platform != "linux" or os.getuid() != 1000 or not __debug__:
+        raise RuntimeError(
+            "Run with assertions on the disposable Linux host as UID 1000."
+        )
+    context = json.loads(command("docker", "context", "inspect"))[0]
+    assert os.environ.get(
+        "DOCKER_HOST", context["Endpoints"]["docker"]["Host"]
+    ).startswith("unix://"), "Use a local Linux Engine."
+    assert command("sudo", "-n", "stat", "-Lc", "%d:%i", "/proc/1/ns/net") == command(
+        "stat", "-Lc", "%d:%i", "/proc/self/ns/net"
+    ), "Run from the initial host network namespace."
+
+    override = work / "host-network.yml"
+    override.write_text(
+        "services:\n  proxy:\n    network_mode: host\n"
+        "    ports: !reset []\n    sysctls: !reset {}\n"
+    )
+    compose = (
+        "docker",
+        "compose",
+        "-p",
+        "agy-host-netns-" + uuid.uuid4().hex[:10],
+        "-f",
+        str(root / "compose.yml"),
+        "-f",
+        str(root / "compose.managed-tun.yml"),
+        "--progress",
+        "quiet",
+    )
+    host = (*compose, "-f", str(override))
+    run = (
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "/usr/bin/setpriv",
+        "proxy",
+        "--inh-caps=-all",
+        "--ambient-caps=-all",
+        "--",
+    )
+
+    def unused_state():
+        tables = json.loads(command("sudo", "-n", "nft", "-j", "list", "tables"))
+        assert not any(
+            table.get("family") == "inet" and table.get("name") == "antigravity_proxy"
+            for item in tables["nftables"]
+            if (table := item.get("table")) is not None
+        ), "The production guard table is present on the host."
+        return host_routes(require_unused=True)
+
+    try:
+        command(*compose, "build", "proxy", timeout=900)
+        # This same image and managed mount must first prove a private namespace.
+        command(
+            *compose,
+            *run,
+            "/opt/antigravity-proxy/managed-proxy-assets/managed-egress",
+            "verify-namespace",
+        )
+        baseline = unused_state()
+        try:
+            command(
+                *host,
+                *run,
+                "python",
+                "-c",
+                "from os import ST_RDONLY, stat, statvfs; "
+                "from os.path import samestat; "
+                f"host = {HOST_NETNS!r}; "
+                "assert statvfs(host).f_flag & ST_RDONLY; "
+                "assert samestat(stat('/proc/self/ns/net'), stat(host))",
+            )
+            command(
+                *host,
+                *run,
+                "python",
+                "/opt/antigravity-proxy/deploy/docker/managed-proxy-check.py",
+                expected_error="proxy_route_failed",
+            )
+        finally:
+            assert unused_state() == baseline, "Host forwarding state changed."
+        print("host networking preflight refused; host network state unchanged")
+    finally:
+        command(*compose, "down", "--volumes")
 
 
 class Gate:
@@ -164,6 +261,11 @@ class Gate:
         if self.managed:
             assert mounts["/etc/resolv.conf"]["Type"] == "bind"
             assert mounts["/etc/resolv.conf"]["RW"] is False
+            assert mounts[HOST_NETNS]["Type"] == "bind"
+            assert mounts[HOST_NETNS]["Source"] == "/proc/1/ns/net"
+            assert mounts[HOST_NETNS]["RW"] is False
+        else:
+            assert HOST_NETNS not in mounts
         sandbox = info["NetworkSettings"]["SandboxKey"]
         assert re.fullmatch(r"/(?:var/)?run/docker/netns/[0-9a-f]+", sandbox)
         assert command("sudo", "-n", "stat", "-Lc", "%d:%i", sandbox) != command(

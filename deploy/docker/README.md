@@ -130,13 +130,15 @@ dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
 
 The image build selects sing-box 1.14.8 from the project's asset lock and verifies the archive and executable SHA-256 values before installation. The base profile drops all capabilities and applies `no-new-privileges`. The overlay admits NET_ADMIN to the bounding set for sing-box and the fixed namespace egress helper. The entrypoint clears inheritable and ambient capabilities before running any application code. The image strips setuid/setgid bits from image executables. Use trusted workspace and data mounts, since the overlay permits file-capability transitions.
 
+The managed overlay bind-mounts the local Engine host's `/proc/1/ns/net` read-only at a fixed, root-owned image path. The native helper validates both network namespace handles and refuses preflight, inspection, installation and removal when the active namespace matches the host or the reference is unusable. Managed TUN requires a private container network namespace. If preflight reports `proxy_route_failed`, check that the managed overlay and its namespace mount are present and that the service uses a private network before retrying.
+
 The entrypoint starts the private D-Bus session and unlocks the keyring. The Proxy reads its durable network settings and reconciles outstanding route ownership. A clean disabled startup leaves the device, helper, privileges and resolver untouched. Enable or enabled restoration arms an nftables output guard in the private container network namespace before starting sing-box. The guard permits the TUN, pinned upstream TCP endpoint, local management traffic and replies to inbound connections. It blocks public and DNS fallback over the physical interface through process drain. The Proxy verifies the interface, DNS routes, and Google HTTPS before admitting work. A failed restoration leaves the managed runtime fenced.
 
 If you previously saved an upstream password with a pre-release build, enter it once in **Settings → Managed proxy** after upgrading. Enter it again when you move or copy the database to a different data directory inside the container. When a live backup carries a route ownership record, select **Recover copied database** (恢复复制的数据库) in the target's managed proxy panel and confirm that it came from another data directory. The target checks its journal, namespace, TUN and routing state before clearing the copied record. After recovery, enter the upstream password on the target to verify and enable the tunnel with its own keyring item.
 
 If the target cannot prove that its namespace is clear, keep it fenced. On the source, select **Disable** and wait for the panel to show **Disabled** after route verification. Stop the source before taking the replacement backup so another enable cannot overlap it. Use SQLite's online backup command `.backup` on the source's `antigravity_proxy.sqlite3` to make a new standalone database copy. Start the target with this file in a fresh data volume and a fresh container network namespace. Enter the upstream password in the target panel and enable it explicitly. Preserve the original backup and route journal. For ordinary restarts and recreation of the same installation, retain the data and keyring volumes and the same data directory inside the container.
 
-For an explicit provisioning check, run the following command before enabling managed TUN. The separate container checks helper execution, locally inspects the resolver routes, then sends each supplied resolver an A query for `www.google.com.` within a shared five-second deadline.
+For an explicit provisioning check, run the following command before enabling managed TUN. The separate container proves private namespace authority, checks helper execution, locally inspects the resolver routes, then sends each supplied resolver an A query for `www.google.com.` within a shared five-second deadline.
 
 ```sh
 dc --progress quiet run --rm --no-deps -T --entrypoint /usr/bin/setpriv proxy \
@@ -207,6 +209,8 @@ for fault in route-loss-v4 route-loss-v6; do
     ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT="$fault" uv run --locked pytest \
         'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
 done
+ANTIGRAVITY_HOST_NETNS_GATE=1 uv run --locked pytest \
+    tests/system/test_managed_tun_docker.py::test_native_docker_refuses_host_networking -q -s --tb=line || exit 1
 dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
 ```
 
@@ -215,5 +219,7 @@ The default test builds a fresh project, checks disabled readiness, attempts ena
 Recovery removes the outage rule and keeps the packet counters active through retry, a fresh ACP fetch and verification that the old task rows remain terminal. The gate requires new TUN and upstream packets and zero unexpected direct egress or direct DNS before removing its observation table. The driver checks persisted state and fresh authenticated usage after both recreation and restart, then restores the normal service command. For recovery after an interrupted harness run use `dc up -d --force-recreate --wait proxy` on the disposable project. Recreating the container also discards its private network namespace and test table. Keep the volumes and the original unlock file.
 
 The three additional runs use fresh namespaces and the same active-turn, queued-task and packet barriers. `helper-exit` kills only the verified sing-box child with SIGKILL and observes the TUN disappear. Each route-loss run removes one family's TUN routes from sing-box's private table. For the removed family, the guest confirms HTTPS and DNS flows would select a physical interface. The other family's flows must still select the TUN. All three runs require zero unexpected direct egress and zero direct DNS packets through task failure, process-tree reap and denied new admission. The harness recreates the service to recover from uncertain route ownership.
+
+The separate host-network check builds a throwaway Compose project on the disposable host. It verifies that the managed mount supports proof in a private namespace, then runs the operator preflight with host networking and the same read-only reference. It requires the fixed `proxy_route_failed` diagnostic, absence of the production nftables table and TUN interface, and an unchanged host route/rule fingerprint.
 
 Copy only the version summary, numeric counters, detection time and pass/fail observations into the [Linux release evidence](../../docs/deployment/evidence/managed-tun-linux.md). Record the interactive login under TUN separately. Native evidence remains pending until the Linux run completes.

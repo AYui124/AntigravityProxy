@@ -41,6 +41,12 @@ def test_overlay_limits_changes_to_network_prerequisites():
     assert 'net.ipv6.conf.default.disable_ipv6: "0"' in profile
     assert "${ANTIGRAVITY_RESOLV_CONF:?" in profile
     assert "target: /etc/resolv.conf" in profile and "read_only: true" in profile
+    authority = "/opt/antigravity-proxy/namespace-authority/host-net"
+    assert "/proc/1/ns/net" not in base and authority not in base
+    assert (
+        f"source: /proc/1/ns/net\n        target: {authority}\n"
+        "        read_only: true\n        bind:\n          create_host_path: false"
+    ) in profile
     # Engine health checks are separate execs and do not run the image entrypoint.
     health = profile.partition("healthcheck:")[2].partition("volumes:")[0]
     assert (
@@ -211,6 +217,7 @@ def test_native_gate_requires_explicit_upstream_without_credentials():
 
 def fake_profile_preflight(check, monkeypatch):
     import os
+    import subprocess
     from types import SimpleNamespace
 
     kernel = SimpleNamespace(
@@ -230,7 +237,8 @@ def fake_profile_preflight(check, monkeypatch):
         linux,
         "subprocess",
         SimpleNamespace(
-            run=lambda *a, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n")
+            run=lambda *a, **kw: SimpleNamespace(stdout=b"sing-box version 1.14.8\n"),
+            DEVNULL=subprocess.DEVNULL,
         ),
     )
     return kernel
@@ -266,6 +274,8 @@ def test_operator_preflight_queries_all_resolvers_with_one_deadline(monkeypatch)
 async def test_disabled_docker_startup_does_not_preflight_or_query_dns(
     monkeypatch, capsys, tmp_path, existing_disabled
 ):
+    import io
+    import os
     from functools import partial
 
     import dns.asyncresolver
@@ -276,6 +286,20 @@ async def test_disabled_docker_startup_does_not_preflight_or_query_dns(
     def forbidden(*args, **kwargs):
         pytest.fail("Disabled Docker startup inspected TUN or resolved DNS")
 
+    def observe_paths(operation):
+        def observe(path, *args, **kwargs):
+            if not isinstance(path, int):
+                assert (
+                    os.fsdecode(path)
+                    != "/opt/antigravity-proxy/namespace-authority/host-net"
+                )
+            return operation(path, *args, **kwargs)
+
+        return observe
+
+    for module, method in ((os, "stat"), (os, "open"), (io, "open")):
+        monkeypatch.setattr(module, method, observe_paths(getattr(module, method)))
+    monkeypatch.setattr(linux.LinuxEgressGuard, "_run", forbidden)
     monkeypatch.setattr(dns.resolver.Resolver, "resolve", forbidden)
     monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", forbidden)
     monkeypatch.setenv("ANTIGRAVITY_DOCKER_MANAGED_TUN", "1")

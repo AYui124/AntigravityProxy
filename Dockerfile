@@ -45,6 +45,8 @@ RUN apt-get update \
        /srv/antigravity-proxy/data/cli-home/.local/bin \
        /srv/antigravity-proxy/data/cli-home/.local/share \
        /srv/antigravity-proxy/data/cli-home/.local/share/keyrings \
+    && install -d -o root -g root -m 0555 /opt/antigravity-proxy/namespace-authority \
+    && install -o root -g root -m 0444 /dev/null /opt/antigravity-proxy/namespace-authority/host-net \
     && mkdir -p /workspaces
 
 WORKDIR /opt/antigravity-proxy

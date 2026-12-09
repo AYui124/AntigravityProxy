@@ -9,6 +9,16 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.skipif(
+    os.environ.get("ANTIGRAVITY_HOST_NETNS_GATE") != "1",
+    reason="requires opt-in and a disposable local rootful Linux Docker Engine",
+)
+def test_native_docker_refuses_host_networking(tmp_path):
+    from .managed_tun_host import host_namespace_gate
+
+    host_namespace_gate(ROOT, tmp_path)
+
+
+@pytest.mark.skipif(
     os.environ.get("ANTIGRAVITY_DESTRUCTIVE_TUN") != "1",
     reason="requires explicitly provisioned Linux Docker outage gate",
 )

@@ -100,6 +100,15 @@ def verify_docker_environment(
         flags = os.statvfs(helper).f_flag  # type: ignore[attr-defined]
         if flags & os.ST_NOSUID or not flags & os.ST_RDONLY:  # type: ignore[attr-defined]
             raise ProxyError("proxy_privilege_required")
+    with _native_error("proxy_route_failed"):
+        subprocess.run(
+            [helper.with_name("managed-egress"), "verify-namespace"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=3,
+            check=True,
+            env={},
+        )
     try:
         result = subprocess.run(
             [helper, "version"], capture_output=True, timeout=5, check=True

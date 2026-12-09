@@ -1,18 +1,24 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/magic.h>
+#include <linux/nsfs.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 /* The Linux uapi capability helper is limited to one table in a private netns. */
-#define INITIAL_NETNS_INODE 0xf0000000UL
+#define HOST_NETNS "/opt/antigravity-proxy/namespace-authority/host-net"
 #define MAX_PINS 64
 #define MAX_MANAGEMENT 160
 #define TABLE "antigravity_proxy"
@@ -25,6 +31,39 @@ static const char *const management_networks[] = {
 
 _Static_assert(sizeof(management_networks) / sizeof(*management_networks) <= MAX_MANAGEMENT,
                "management network limit exceeded");
+
+static int open_network_namespace(const char *path, int flags, struct stat *identity)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | flags);
+    if (fd < 0)
+        return -1;
+
+    struct statfs fs;
+    if (fstat(fd, identity) == 0 && S_ISREG(identity->st_mode)
+            && fstatfs(fd, &fs) == 0 && fs.f_type == NSFS_MAGIC
+            && ioctl(fd, NS_GET_NSTYPE, 0) == CLONE_NEWNET)
+        return fd;
+
+    close(fd);
+    return -1;
+}
+
+static int private_network_namespace(void)
+{
+    struct stat active, host;
+    int current = open_network_namespace("/proc/self/ns/net", 0, &active);
+    if (current < 0)
+        return 0;
+
+    /* Only the launcher can place the bind mount at this image-owned path. */
+    int reference = open_network_namespace(HOST_NETNS, O_NOFOLLOW, &host);
+    int distinct = reference >= 0
+        && (active.st_dev != host.st_dev || active.st_ino != host.st_ino);
+    if (reference >= 0)
+        close(reference);
+    close(current);
+    return distinct;
+}
 
 static int nft_capability(void)
 {
@@ -90,10 +129,12 @@ static int write_rules(FILE *rules, unsigned long port, int pin_count, char **pi
 
 int main(int argc, char **argv)
 {
-    struct stat netns;
     char *const environment[] = {NULL};
-    if (argc < 2 || stat("/proc/self/ns/net", &netns) != 0
-            || netns.st_ino == INITIAL_NETNS_INODE || !nft_capability())
+    if (argc < 2 || !private_network_namespace())
+        return EXIT_FAILURE;
+    if (argc == 2 && strcmp(argv[1], "verify-namespace") == 0)
+        return EXIT_SUCCESS;
+    if (!nft_capability())
         return EXIT_FAILURE;
 
     if (argc == 2 && strcmp(argv[1], "inspect") == 0) {

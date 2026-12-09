@@ -18,6 +18,8 @@ prompts, command output, application logs and traffic payloads private.
 | --- | --- |
 | Default image built; Proxy healthy and disabled; enable reported `proxy_privilege_required`; namespace routes unchanged | PENDING |
 | Opt-in Compose merged successfully; UID 1000, read-only root, original four named volumes, workspace and unlock file retained | PENDING |
+| Managed override mounted the host namespace reference read-only; private namespace proof succeeded | PENDING |
+| Host network preflight with the trusted mount refused with exactly `proxy_route_failed`; production nftables table and TUN interface absent, host route/rule fingerprint unchanged | PENDING |
 | Managed profile started disabled without TUN preflight or DNS traffic; explicit operator provisioning rejected the Docker loopback resolver with exactly `proxy_dns_failed`; each configured resolver answered and TCP/UDP routes passed after enable | PENDING |
 | Restart during a sustained upstream outage with persisted managed enable and a literal upstream: zero direct resolver packets from process startup through suspension; on restoration each supplied resolver answered through the verified TUN | PENDING |
 | NET_ADMIN was confined to sing-box and the fixed native guard boundary; Proxy had none in effective, permitted, inheritable or ambient sets | PENDING |

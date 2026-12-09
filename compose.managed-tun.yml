@@ -13,6 +13,12 @@ services:
       test: ["CMD", "/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--", "python", "/opt/antigravity-proxy/deploy/docker/healthcheck.py"]
     volumes:
       - type: bind
+        source: /proc/1/ns/net
+        target: /opt/antigravity-proxy/namespace-authority/host-net
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: "${ANTIGRAVITY_RESOLV_CONF:?Set the absolute path of the routable resolver file}"
         target: /etc/resolv.conf
         read_only: true
