@@ -16,9 +16,9 @@ class PrivateRuntimeFiles:
         self._published = directory / "config.json"
 
     @contextmanager
-    def _lease(self) -> Iterator[None]:
-        # A process crash releases the OS lock. Keep the lock file across launches
-        # so a waiting process can never acquire a different inode at the same path.
+    def _lease(self) -> Iterator[int]:
+        # Keep the lock file across launches so contenders always lock the same
+        # inode. A native guard may inherit the descriptor until command exit.
         with ExitStack() as stack:
             try:
                 if sys.platform == "win32":
@@ -62,7 +62,7 @@ class PrivateRuntimeFiles:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, ValueError):
                 raise ProxyError("proxy_helper_invalid") from None
-            yield
+            yield fd
 
     def _clear(self) -> None:
         self._pending.unlink(missing_ok=True)

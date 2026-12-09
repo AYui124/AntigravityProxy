@@ -24,10 +24,11 @@ RUN mkdir /build-assets \
          .venv/bin/python deploy/docker/managed-proxy-check.py --install /build-assets/sing-box; \
        fi
 
-FROM debian:bookworm-slim AS linux-egress
+FROM python-deps AS linux-egress
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
 COPY deploy/docker/managed-egress.c /build/managed-egress.c
-RUN cc -O2 -Wall -Wextra -Werror /build/managed-egress.c -o /build/managed-egress
+RUN .venv/bin/python -c 'import json; from antigravity_proxy.managed_proxy.sing_box import management_bypass; print("".join(json.dumps(cidr) + ",\n" for cidr in management_bypass()))' > /build/managed-egress-networks.h \
+    && cc -O2 -Wall -Wextra -Werror /build/managed-egress.c -o /build/managed-egress
 
 FROM python:3.12-slim-bookworm AS runtime
 RUN apt-get update \

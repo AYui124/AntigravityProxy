@@ -648,7 +648,7 @@ class WindowsTunnelPlatform:
         self._owner_files = PrivateRuntimeFiles(
             state_directory.with_name(state_directory.name + "-owner")
         )
-        self._owner: AbstractContextManager[None] | None = None
+        self._owner: AbstractContextManager[int] | None = None
         self._group: UUID | None = None
         self.verified_executable = verified_executable
         self.descendants_reaped = descendants_reaped

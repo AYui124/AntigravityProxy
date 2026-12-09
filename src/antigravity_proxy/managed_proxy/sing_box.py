@@ -24,7 +24,7 @@ MANAGEMENT_NETWORKS = (
 )
 
 
-def _management_bypass() -> list[str]:
+def management_bypass() -> list[str]:
     bypass: list[str] = []
     for cidr in MANAGEMENT_NETWORKS:
         network = ip_network(cidr)
@@ -101,7 +101,7 @@ class SingBoxCompiler:
             "auto_route": True,
             "strict_route": True,
             "dns_mode": "hijack",
-            "route_exclude_address": [*_management_bypass(), *pins],
+            "route_exclude_address": [*management_bypass(), *pins],
         }
         if platform == "win32":
             tun["interface_name"] = "AntigravityProxy"

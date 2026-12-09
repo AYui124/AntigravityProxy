@@ -28,9 +28,12 @@ def test_native_docker_network_gate(profile, tmp_path):
         ("upstream", "recovery_traffic"),
         ("upstream", "recovery_leak"),
         ("helper-exit", None),
-        ("route-loss", None),
+        ("route-loss-v4", None),
+        ("route-loss-v6", None),
         ("helper-exit", "fault_dns_leak"),
-        ("route-loss", "fault_dns_leak"),
+        ("route-loss-v4", "fault_dns_leak"),
+        ("route-loss-v6", "fault_dns_leak"),
+        ("route-loss-v6", "fault_direct_leak"),
     ],
 )
 @pytest.mark.parametrize("mapped", [False, True])
@@ -81,20 +84,17 @@ def test_measured_probes_and_observed_recovery(
         if stage == "fault-observed":
             assert (tmp_path / ("induce-" + fault)).exists()
             route_commands = [c for c in commands if "route flush" in c]
-            assert route_commands == (
-                [
-                    "ip -4 route flush table 2022 dev tun0",
-                    "ip -6 route flush table 2022 dev tun0",
-                ]
-                if fault == "route-loss"
-                else []
-            )
+            assert route_commands == {
+                "route-loss-v4": ["ip -4 route flush table 2022 dev tun0"],
+                "route-loss-v6": ["ip -6 route flush table 2022 dev tun0"],
+            }.get(fault, [])
         if stage == "suspended":
             if fault == "upstream":
                 assert any("outage ip daddr 192.0.2.4" in c for c in commands)
                 packets["loss"] = 1
             else:
                 packets["direct_dns"] = int(missing == "fault_dns_leak")
+                packets["direct"] = int(missing == "fault_direct_leak")
         if stage == "recovered":
             assert (tmp_path / "reconnected").exists()
             if any("delete table" in c for c in commands):
@@ -120,6 +120,7 @@ def test_measured_probes_and_observed_recovery(
             "dns": "google-target",
             "google": "probed",
             "fault_dns_leak": "suspended",
+            "fault_direct_leak": "suspended",
         }.get(missing, "recovered")
     else:
         gate.outage("baseline", fault)

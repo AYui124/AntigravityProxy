@@ -17,6 +17,7 @@ class Kernel:
     def __init__(self):
         self.tun = None
         self.interfaces = {PIN: 2, PIN6: 3, DNS: 7, TARGET: 7}
+        self.defaults = {4: 7, 6: 7}
         self.baseline = "1" * 64
         self.identity = "00000000-0000-0000-0000-000000000001:1:2"
         self.ok = True
@@ -41,7 +42,7 @@ class Kernel:
         return self.tun
 
     def route(self, ip, *, protocol=None, port=None):
-        return self.interfaces.get(ip)
+        return self.interfaces.get(ip, self.defaults[ip.version])
 
 
 class Child:
@@ -98,13 +99,14 @@ class Rig:
         self.queries.append(hostname)
         return (TARGET,)
 
-    def new(self):
+    def new(self, egress=None):
         return linux.LinuxTunnelPlatform(
             self.helper,
             self.dir,
             kernel=self.kernel,
             spawn=self.spawn,
             lookup=self.lookup,
+            egress=egress,
         )
 
     async def launch(self, pins=(PIN,)):
@@ -190,6 +192,260 @@ async def test_watcher_detects_loss_of_verified_route_while_helper_lives(tmp_pat
     finally:
         await process.terminate()
         await rig.adapter.stop()
+
+
+async def test_upstream_using_a_fixed_sentinel_cannot_replace_family_evidence(tmp_path):
+    rig = Rig(tmp_path)
+    upstream = ip_address("2001:db8:2022::1")
+    rig.kernel.interfaces[upstream] = 2
+    process = await rig.launch((upstream,))
+    try:
+        await process.wait_ready()
+        await process.check_route_admission()
+        rig.kernel.defaults[6] = 2
+        with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+            await process.check_route_admission()
+    finally:
+        await process.terminate()
+        await rig.adapter.stop()
+
+
+class Egress:
+    def __init__(self):
+        self.table = False
+
+    def present(self):
+        return self.table
+
+    def install(self, pins, port):
+        self.table = True
+
+    def remove(self):
+        self.table = False
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_failed_guard_install_recovers_an_unchanged_namespace(tmp_path, partial):
+    rig = Rig(tmp_path)
+    removed = []
+
+    class FailingEgress(Egress):
+        def install(self, pins, port):
+            self.table = partial
+            raise ProxyError("proxy_route_failed")
+
+        def remove(self):
+            assert self.table
+            removed.append(True)
+            super().remove()
+
+    egress = FailingEgress()
+    adapter = rig.new(egress)
+    await adapter.preflight()
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await adapter.start(rig.path, (PIN,), rig.claimed.append, upstream_port=1080)
+    assert not egress.present() and removed == ([True] if partial else [])
+    assert not rig.children and rig.kernel.fingerprint() == "1" * 64
+    await adapter.stop()
+    assert await rig.new(egress).preflight() == "1.14.8"
+
+
+@pytest.mark.parametrize("failure", ["remove", "inspect", "routing"])
+async def test_pending_guard_keeps_ownership_until_native_absence_is_proven(
+    tmp_path, failure
+):
+    rig = Rig(tmp_path)
+
+    class BadEgress(Egress):
+        uncertain = False
+
+        def install(self, pins, port):
+            self.table = True
+            if failure == "routing":
+                rig.kernel.baseline = "2" * 64
+            self.uncertain = True
+            raise ProxyError("proxy_route_failed")
+
+        def remove(self):
+            if self.uncertain and failure == "remove":
+                raise ProxyError("proxy_route_failed")
+            super().remove()
+
+        def present(self):
+            if self.uncertain and failure == "inspect" and not self.table:
+                raise ProxyError("proxy_route_failed")
+            return super().present()
+
+    egress = BadEgress()
+    adapter = rig.new(egress)
+    await adapter.preflight()
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await adapter.start(rig.path, (PIN,), rig.claimed.append, upstream_port=1080)
+    assert not rig.children
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await adapter.stop()
+    restarted = rig.new(egress)
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await restarted.prove_no_route_ownership()
+    if failure == "routing":
+        assert egress.table  # A baseline mismatch must retain the guard.
+        rig.kernel.baseline = "1" * 64
+    egress.uncertain = False
+    await restarted.stop()
+    assert not egress.present()
+    await restarted.prove_no_route_ownership()
+
+
+async def test_success_without_proven_guard_presence_cannot_start_helper(tmp_path):
+    rig = Rig(tmp_path)
+
+    class MissingEgress(Egress):
+        def install(self, pins, port):
+            pass
+
+    adapter = rig.new(MissingEgress())
+    await adapter.preflight()
+    with pytest.raises(ProxyError, match="^proxy_route_failed$"):
+        await adapter.start(rig.path, (PIN,), rig.claimed.append, upstream_port=1080)
+    assert not rig.children
+    await adapter.stop()
+
+
+async def test_guard_child_inherits_the_journal_lock_for_crash_recovery(
+    tmp_path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    rig = Rig(tmp_path)
+    guard = linux.LinuxEgressGuard(rig.helper, rig.dir)
+    monkeypatch.setattr(linux, "sys", SimpleNamespace(platform="linux"))
+    inherited = []
+
+    def run(argv, **options):
+        assert argv == [str(rig.helper), "inspect"]
+        for fd in options.get("pass_fds", ()):
+            inherited.append(fd)
+            assert os.fstat(fd).st_ino == (rig.dir / "config.lock").stat().st_ino
+            with pytest.raises(ProxyError):
+                rig.adapter._journal.read()
+        return SimpleNamespace(stdout=b'{"nftables": []}')
+
+    monkeypatch.setattr(linux.subprocess, "run", run)
+    assert guard.present() is False
+    assert len(inherited) == 1
+
+
+@pytest.mark.parametrize("family", [4, 6])
+@pytest.mark.parametrize("detector", ["admission", "watcher"])
+async def test_one_family_route_loss_fences_and_drains_with_guard_armed(
+    database, tmp_path, monkeypatch, family, detector
+):
+    from antigravity_proxy.managed_proxy.manager import ManagedTunnelManager
+    from antigravity_proxy.managed_proxy.probes import TunnelProbes
+    from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
+
+    from .fakes import Rig as ManagerRig
+    from .fakes import config
+
+    rig = Rig(tmp_path)
+    egress = Egress()
+
+    async def spawn(helper, path):
+        assert helper == rig.helper and path.is_file()
+        child = Child(rig.kernel)
+        rig.children.append(child)
+        rig.kernel.tun = 7
+        return child
+
+    async def request(url, *, target, proxy, timeout):
+        assert target == TARGET and proxy is None
+
+    if detector == "admission":
+        monkeypatch.setattr(linux, "_ROUTE_POLL", 60)
+    adapter = linux.LinuxTunnelPlatform(
+        rig.helper,
+        rig.dir,
+        kernel=rig.kernel,
+        spawn=spawn,
+        lookup=rig.lookup,
+        egress=egress,
+    )
+    dependencies = ManagerRig(database, tmp_path)
+    manager = ManagedTunnelManager(
+        dependencies.settings,
+        adapter,
+        PrivateRuntimeFiles(tmp_path / "runtime"),
+        probes=TunnelProbes(request=request),
+    )
+    reaped = asyncio.Event()
+    release = asyncio.Event()
+
+    async def child():
+        return object()
+
+    async def terminate(_):
+        assert egress.present() and rig.children[0].status() is None
+        reaped.set()
+        await release.wait()
+
+    async def reject():
+        with pytest.raises(ProxyError):
+            await manager.verify_admission()
+
+    await manager.start()
+    try:
+        snapshot = await manager.apply(config(upstream_host=str(PIN)), None, True)
+        assert snapshot.phase == "ready", snapshot
+        async with manager.acquire("acp") as lease, lease.child(child, terminate):
+            try:
+                assert rig.kernel.route(TARGET) == rig.kernel.route(DNS) == 7
+                rig.kernel.defaults[family] = (
+                    2  # Only this default now selects physical egress.
+                )
+                if detector == "admission":
+                    await reject()
+                await asyncio.wait_for(reaped.wait(), 1)
+                await reject()
+                assert egress.present()
+            finally:
+                release.set()
+        async with asyncio.timeout(2):
+            while egress.present():
+                await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        await manager.close()
+
+
+async def test_tunnel_identity_requires_the_guarded_interface_name(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    class Row(dict):
+        def get_attr(self, name):
+            return self["attributes"][name]
+
+    link = Row(
+        flags=1,
+        attributes={
+            "IFLA_LINKINFO": Row(attributes={"IFLA_INFO_KIND": "tun"}),
+            "IFLA_IFNAME": "agp-tun",
+        },
+    )
+    ipr = SimpleNamespace(
+        get_addr=lambda: [
+            Row(index=7, prefixlen=30, attributes={"IFA_ADDRESS": "172.19.0.1"}),
+            Row(
+                index=7, prefixlen=126, attributes={"IFA_ADDRESS": "fdfe:dcba:9876::1"}
+            ),
+        ],
+        get_links=lambda index: [link],
+    )
+    monkeypatch.setattr(linux, "_netlink", lambda: nullcontext(ipr))
+    assert linux.LinuxKernel().tunnel() == 7
+    link["attributes"]["IFLA_IFNAME"] = "different-tun"
+    assert linux.LinuxKernel().tunnel() is None
 
 
 async def test_new_launch_replaces_pins_after_hostname_answer_changes(tmp_path):

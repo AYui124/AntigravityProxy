@@ -12,6 +12,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from antigravity_proxy.managed_proxy.platforms.base import canonical_ip
+from antigravity_proxy.managed_proxy.sing_box import MANAGEMENT_NETWORKS
+
+ROUTE_LOSS_FAMILIES = {"route-loss-v4": "-4", "route-loss-v6": "-6"}
 
 
 def endpoint(value):
@@ -61,7 +64,7 @@ class Gate:
         )
         self.managed = profile == "managed"
         self.fault = os.environ.get("ANTIGRAVITY_TUN_FAULT", "upstream")
-        if self.fault not in {"upstream", "helper-exit", "route-loss"}:
+        if self.fault not in {"upstream", "helper-exit", *ROUTE_LOSS_FAMILIES}:
             raise ValueError("Unknown managed TUN fault mode")
         self.project = (
             "agy-tun-gate" if self.managed else f"agy-tun-base-{uuid.uuid4().hex[:10]}"
@@ -213,10 +216,7 @@ class Gate:
         dns_family = "ip" if resolver.version == 4 else "ip6"
         assert host_routes() == baseline
         family = "ip" if self.address.version == 4 else "ip6"
-        upstream = (
-            f"{family} daddr {self.address} meta l4proto {{ tcp, udp }} "
-            f"th dport {self.port}"
-        )
+        upstream = f"{family} daddr {self.address} tcp dport {self.port}"
         table = f"inet {self.table}"
         rules = [
             f"create table {table}",
@@ -251,7 +251,11 @@ class Gate:
                 f"{chain} {upstream} counter name mixed return",
                 f'{chain} oifname "lo" return',
                 f"{chain} ct direction reply return",
-                f"{chain} ip6 daddr {{ fe80::/10, ff00::/8 }} return",
+                f"{chain} ip6 daddr ff02::/16 return",
+                *(
+                    f"{chain} {'ip6' if ':' in cidr else 'ip'} daddr {cidr} return"
+                    for cidr in MANAGEMENT_NETWORKS
+                ),
                 f"{chain} counter name direct",
             ]
         )
@@ -286,24 +290,23 @@ class Gate:
             assert before["direct_dns"] == 0
             if fault != "upstream":
                 started = time.monotonic()
-                if fault == "route-loss":
+                if flag := ROUTE_LOSS_FAMILIES.get(fault):
                     # Match the pinned helper's private routing table and the
                     # measured TUN link in the selected container namespace.
-                    for flag in ("-4", "-6"):
-                        command(
-                            *self.net[:-1],
-                            "ip",
-                            flag,
-                            "route",
-                            "flush",
-                            "table",
-                            "2022",
-                            "dev",
-                            interface,
-                        )
+                    command(
+                        *self.net[:-1],
+                        "ip",
+                        flag,
+                        "route",
+                        "flush",
+                        "table",
+                        "2022",
+                        "dev",
+                        interface,
+                    )
                 (self.control / ("induce-" + fault)).touch()
                 self.observe("fault-observed", 15)
-                if fault == "route-loss":
+                if flag:
                     # The client continues TCP and DNS attempts with a usable
                     # physical route while its drain barrier retains the helper.
                     time.sleep(1)

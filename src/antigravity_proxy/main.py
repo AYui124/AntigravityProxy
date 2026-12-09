@@ -154,7 +154,7 @@ def _tunnel_platform(
         assets / "sing-box",
         paths.managed_proxy_state,
         docker_profile=os.environ.get("ANTIGRAVITY_DOCKER_MANAGED_TUN") == "1",
-        egress=LinuxEgressGuard(assets / "managed-egress"),
+        egress=LinuxEgressGuard(assets / "managed-egress", paths.managed_proxy_state),
     )
 
 

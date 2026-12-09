@@ -145,11 +145,11 @@ dc --progress quiet run --rm --no-deps -T --entrypoint /usr/bin/setpriv proxy \
 
 A configured upstream hostname retains its single-host bootstrap lookup. Use a literal upstream IP to verify zero direct DNS packets on restart. For the restart-during-outage evidence row, keep the test container's path to that endpoint unavailable across restart and start an independent packet counter on the isolated Docker bridge before restarting. Observe from process startup through suspension, then restore the test path and verify ready. Record only the counts and classifications. The harness's in-container counters begin after entrypoint execution.
 
-In Admin → Settings, enter your mixed upstream's reachable address and port. It must support SOCKS5. A host-local upstream needs a host address reachable **from this container**. Configure any upstream credentials privately in the console. Enable managed proxy and wait for helper, route, DNS and HTTPS checks to pass. Then install agy and complete CLI login in Admin → Agy. Refresh health to perform an authenticated `/usage`. The upstream process remains under the deployer's control.
+In Admin → Settings, enter your mixed upstream's reachable address and port. It must support SOCKS5 on a port other than 53, which the Linux guard reserves for DNS through the TUN. A host-local upstream needs a host address reachable **from this container**. Configure any upstream credentials privately in the console. Enable managed proxy and wait for helper, route, DNS and HTTPS checks to pass. Then install agy and complete CLI login in Admin → Agy. Refresh health to perform an authenticated `/usage`. The upstream process remains under the deployer's control.
 
 ## Disposable Linux outage and persistence gate
 
-Run on the disposable project's local, rootful Linux Docker Engine as host UID 1000 with standard UID mapping, `uv`, `sudo`, `nsenter`, `nft` and `ip` from iproute2. Prepare an authenticated mixed upstream and usable account quota for the real secret, login and ACP tests. Set global concurrency to **1** in Admin → Settings. For this timed test use the supplied upstream's literal IP, a managed probe interval of **10 seconds**, a probe timeout of **5 seconds**, and the default Google HTTPS target. Set the same IP and port in the shell without credentials (IPv4 `address:port` or IPv6 `[address]:port`). The harness never searches for an upstream or calls its control interface.
+Run on the disposable project's local, rootful Linux Docker Engine as host UID 1000 with standard UID mapping, `uv`, `sudo`, `nsenter`, `nft` and `ip` from iproute2. Configure the disposable Engine's Compose bridge to provide usable IPv4 and IPv6 physical default routes for the two single-family route-loss trials. Prepare an authenticated mixed upstream and usable account quota for the real secret, login and ACP tests. Set global concurrency to **1** in Admin → Settings. For this timed test use the supplied upstream's literal IP, a managed probe interval of **10 seconds**, a probe timeout of **5 seconds**, and the default Google HTTPS target. Set the same IP and port in the shell without credentials (IPv4 `address:port` or IPv6 `[address]:port`). The harness never searches for an upstream or calls its control interface.
 
 ```sh
 : "${ANTIGRAVITY_TEST_UPSTREAM:?Export the literal mixed upstream IP and port}"
@@ -203,8 +203,10 @@ ANTIGRAVITY_DESTRUCTIVE_TUN=1 uv run --locked pytest \
     tests/system/test_managed_tun_docker.py -q -s --tb=line || exit 1
 ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT=helper-exit uv run --locked pytest \
     'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
-ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT=route-loss uv run --locked pytest \
-    'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
+for fault in route-loss-v4 route-loss-v6; do
+    ANTIGRAVITY_DESTRUCTIVE_TUN=1 ANTIGRAVITY_TUN_FAULT="$fault" uv run --locked pytest \
+        'tests/system/test_managed_tun_docker.py::test_native_docker_network_gate[managed]' -q -s --tb=line || exit 1
+done
 dc exec -T proxy /usr/local/bin/proxy-entrypoint --check
 ```
 
@@ -212,6 +214,6 @@ The default test builds a fresh project, checks disabled readiness, attempts ena
 
 Recovery removes the outage rule and keeps the packet counters active through retry, a fresh ACP fetch and verification that the old task rows remain terminal. The gate requires new TUN and upstream packets and zero unexpected direct egress or direct DNS before removing its observation table. The driver checks persisted state and fresh authenticated usage after both recreation and restart, then restores the normal service command. For recovery after an interrupted harness run use `dc up -d --force-recreate --wait proxy` on the disposable project. Recreating the container also discards its private network namespace and test table. Keep the volumes and the original unlock file.
 
-The two additional runs use fresh namespaces and the same active-turn, queued-task and packet barriers. `helper-exit` kills only the verified sing-box child with SIGKILL and observes the TUN disappear. `route-loss` removes the TUN's routes from sing-box's private table in that namespace and verifies the measured Google flow no longer selects the TUN. Keep the counters running from before the fault through task failure, process-tree reap and denied new admission. Both runs require zero direct egress and direct DNS packets. The harness recreates the service to recover from uncertain route ownership.
+The three additional runs use fresh namespaces and the same active-turn, queued-task and packet barriers. `helper-exit` kills only the verified sing-box child with SIGKILL and observes the TUN disappear. Each route-loss run removes one family's TUN routes from sing-box's private table. For the removed family, the guest confirms HTTPS and DNS flows would select a physical interface. The other family's flows must still select the TUN. All three runs require zero unexpected direct egress and zero direct DNS packets through task failure, process-tree reap and denied new admission. The harness recreates the service to recover from uncertain route ownership.
 
 Copy only the version summary, numeric counters, detection time and pass/fail observations into the [Linux release evidence](../../docs/deployment/evidence/managed-tun-linux.md). Record the interactive login under TUN separately. Native evidence remains pending until the Linux run completes.

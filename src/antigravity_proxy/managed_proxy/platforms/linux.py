@@ -15,7 +15,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal, Protocol
@@ -32,7 +32,10 @@ from antigravity_proxy.managed_proxy.probes import (
     private_transport_logs,
 )
 from antigravity_proxy.managed_proxy.runtime_files import PrivateRuntimeFiles
-from antigravity_proxy.managed_proxy.sing_box import MANAGEMENT_NETWORKS
+from antigravity_proxy.managed_proxy.sing_box import (
+    MANAGEMENT_NETWORKS,
+    management_bypass,
+)
 from antigravity_proxy.managed_proxy.types import (
     TUN_IPV4,
     TUN_IPV6,
@@ -41,6 +44,12 @@ from antigravity_proxy.managed_proxy.types import (
 )
 
 _DNS = ip_address("8.8.8.8")
+# These documentation addresses are used only by local FIB lookups. Each
+# family has more candidates than the native helper can pin as upstreams.
+_DEFAULT_ROUTE_SENTINELS: tuple[tuple[IPAddress, ...], ...] = (
+    tuple(IPv4Network("192.0.2.128/25").hosts()),
+    tuple(IPv6Network("2001:db8:2022::/121").hosts()),
+)
 _RESOLV_CONF = Path("/etc/resolv.conf")
 _TERM_SECONDS = 3.0
 _POLL = 0.05
@@ -256,6 +265,7 @@ class LinuxKernel:
                     info = link.get_attr("IFLA_LINKINFO")
                     if (
                         link["flags"] & 1
+                        and link.get_attr("IFLA_IFNAME") == TUN_NAME
                         and info
                         and info.get_attr("IFLA_INFO_KIND") == "tun"
                     ):
@@ -383,7 +393,7 @@ async def _spawn(helper: Path, config: Path) -> ChildGroup:
 class _Record:
     namespace: str
     fingerprint: str
-    active: bool
+    phase: Literal["clean", "pending", "active"]
 
 
 class _Journal:
@@ -408,7 +418,13 @@ class _Journal:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 1024:
                     raise ValueError("invalid namespace record")
-                data = _Record(**json.load(stream))
+                fields = json.load(stream)
+                # Legacy active records can already own a live native child.
+                if fields.keys() == {"namespace", "fingerprint", "active"}:
+                    if type(fields["active"]) is not bool:
+                        raise ValueError("invalid namespace record")
+                    fields["phase"] = "active" if fields.pop("active") else "clean"
+                data = _Record(**fields)
             if (
                 not isinstance(data.namespace, str)
                 or not re.fullmatch(
@@ -417,7 +433,7 @@ class _Journal:
                 )
                 or not isinstance(data.fingerprint, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", data.fingerprint)
-                or type(data.active) is not bool
+                or data.phase not in ("clean", "pending", "active")
             ):
                 raise ValueError("invalid namespace record")
             return data
@@ -444,36 +460,50 @@ class _Journal:
 class LinuxEgressGuard:
     """Use only the container's fixed, file-capability nftables helper."""
 
-    def __init__(self, helper: Path):
+    def __init__(self, helper: Path, state_directory: Path):
         self.helper = helper
+        self._files = PrivateRuntimeFiles(state_directory)
 
     def _run(self, *args: str) -> bytes:
-        with _native_error("proxy_route_failed"):
-            result = subprocess.run(
-                [str(self.helper), *args],
-                capture_output=True,
-                timeout=3,
-                check=True,
-                env={},
-                stdin=subprocess.DEVNULL,
-            )
-            return result.stdout
+        try:
+            with self._files._lease() as lease:
+                # Recovery cannot inspect and retire the journal while an
+                # orphaned helper or its nft exec still owns this descriptor.
+                result = subprocess.run(
+                    [str(self.helper), *args],
+                    capture_output=True,
+                    timeout=3,
+                    check=True,
+                    env={},
+                    stdin=subprocess.DEVNULL,
+                    pass_fds=(lease,) if sys.platform == "linux" else (),
+                )
+                return result.stdout
+        except Exception:
+            raise ProxyError("proxy_route_failed") from None
 
     def present(self) -> bool:
         with _native_error("proxy_route_failed"):
-            data = json.loads(self._run("inspect"))
+            tables = json.loads(self._run("inspect"))["nftables"]
+            if not isinstance(tables, list):
+                raise ProxyError("proxy_route_failed")
             return any(
                 item.get("table", {}).get("family") == "inet"
                 and item["table"].get("name") == _GUARD_TABLE
-                for item in data["nftables"]
+                for item in tables
             )
 
     def install(self, pins: tuple[IPAddress, ...], port: int) -> None:
-        self._run("install", str(port), *map(str, map(canonical_ip, pins)))
+        self._run(
+            "install",
+            str(port),
+            *map(str, map(canonical_ip, pins)),
+            "--management",
+            *management_bypass(),
+        )
 
     def remove(self) -> None:
-        if self.present():
-            self._run("remove")
+        self._run("remove")
 
 
 class _Process:
@@ -523,8 +553,18 @@ class _Process:
         self.interface = index
 
     async def check_ready(self) -> None:
-        if self.interface is None or await asyncio.to_thread(self._evidence) is None:
+        await asyncio.to_thread(self._check_default_routes)
+
+    def _check_default_routes(self) -> None:
+        if self.interface is None or self._evidence() is None:
             raise ProxyError("proxy_tun_failed")
+        with _native_error("proxy_route_failed"):
+            for family in _DEFAULT_ROUTE_SENTINELS:
+                sentinel = next(
+                    (address for address in family if address not in self.pins), None
+                )
+                if sentinel is None or self.kernel.route(sentinel) != self.interface:
+                    raise ProxyError("proxy_route_failed")
 
     async def check_route_admission(self) -> None:
         routes = [
@@ -537,8 +577,7 @@ class _Process:
             routes.extend(((address, None, 0), (address, socket.IPPROTO_TCP, port)))
 
         def check() -> None:
-            if self.interface is None or self._evidence() is None:
-                raise ProxyError("proxy_tun_failed")
+            self._check_default_routes()
             with _native_error("proxy_route_failed"):
                 if any(
                     self.kernel.route(address, protocol=protocol, port=port)
@@ -603,6 +642,34 @@ class LinuxTunnelPlatform:
             raise ProxyError("proxy_route_failed")
         return self._kernel.fingerprint(require_unused=True)
 
+    def _restore_baseline(self, record: _Record) -> None:
+        with _native_error("proxy_route_failed"):
+            if (
+                self._kernel.namespace() != record.namespace
+                or self._kernel.tunnel() is not None
+                or self._kernel.fingerprint(require_unused=True) != record.fingerprint
+                or (record.phase == "pending" and self._egress is None)
+            ):
+                raise ProxyError("proxy_route_failed")
+            if self._egress is not None and self._egress.present():
+                self._egress.remove()
+            if (
+                self._unused_fingerprint() != record.fingerprint
+                or self._kernel.namespace() != record.namespace
+            ):
+                raise ProxyError("proxy_route_failed")
+            self._journal.write(_Record(record.namespace, record.fingerprint, "clean"))
+
+    def _install_guard(
+        self, record: _Record, pins: tuple[IPAddress, ...], port: int
+    ) -> None:
+        assert self._egress is not None
+        with _native_error("proxy_route_failed"):
+            self._egress.install(pins, port)
+            if not self._egress.present():
+                raise ProxyError("proxy_route_failed")
+            self._journal.write(_Record(record.namespace, record.fingerprint, "active"))
+
     async def prove_no_route_ownership(self) -> None:
         with _native_error("proxy_route_failed"):
             if self._process is not None or self._creation is not None:
@@ -611,7 +678,7 @@ class LinuxTunnelPlatform:
             if (
                 previous
                 and previous.namespace == self._kernel.namespace()
-                and previous.active
+                and previous.phase != "clean"
             ):
                 raise ProxyError("proxy_route_failed")
             await asyncio.to_thread(self._unused_fingerprint)
@@ -625,10 +692,14 @@ class LinuxTunnelPlatform:
         try:
             previous = self._journal.read()
             namespace = self._kernel.namespace()
-            if previous and previous.namespace == namespace and previous.active:
+            if (
+                previous
+                and previous.namespace == namespace
+                and previous.phase != "clean"
+            ):
                 raise ProxyError("proxy_route_failed")
             baseline = await asyncio.to_thread(self._unused_fingerprint)
-            self._journal.write(_Record(namespace, baseline, False))
+            self._journal.write(_Record(namespace, baseline, "clean"))
         except ProxyError:
             raise
         except Exception:
@@ -652,42 +723,53 @@ class LinuxTunnelPlatform:
         previous = self._journal.read()
         if (
             previous is None
-            or previous.active
+            or previous.phase != "clean"
             or previous.namespace != self._kernel.namespace()
         ):
             raise ProxyError("proxy_route_failed")
         pins = {}
+        if self._egress is not None and upstream_port is None:
+            raise ProxyError("proxy_configuration_error")
         with _native_error("proxy_route_failed"):
             for address in upstream_ips:
                 direct = await asyncio.to_thread(self._kernel.route, address)
                 if direct is None:
                     raise ProxyError("proxy_route_failed")
                 pins[address] = direct
-            # Bootstrap DNS and config publication can span a routing change
-            # after preflight. Check reserved resources again before arming.
-            baseline = await asyncio.to_thread(self._unused_fingerprint)
 
-        async def create() -> _Process:
-            if self._egress is not None:
-                if upstream_port is None:
-                    raise ProxyError("proxy_configuration_error")
-                await asyncio.to_thread(
-                    self._egress.install, tuple(pins), upstream_port
-                )
+        async def create(record: _Record) -> _Process:
+            if record.phase == "pending":
+                assert upstream_port is not None
+                try:
+                    await asyncio.to_thread(
+                        self._install_guard, record, tuple(pins), upstream_port
+                    )
+                except Exception:
+                    # No child has run. Leave the pending record for a later
+                    # retry if the original baseline cannot be proven now.
+                    with suppress(Exception):
+                        await asyncio.to_thread(self._restore_baseline, record)
+                    raise
             try:
                 child = await self._spawn(self._helper, path)
             except OSError:
                 # Popen waited for its exec-error pipe. No helper ran.
-                if self._egress is not None:
-                    await asyncio.to_thread(self._egress.remove)
-                self._journal.write(_Record(previous.namespace, baseline, False))
+                await asyncio.to_thread(self._restore_baseline, record)
                 raise
             return _Process(child, self._kernel, pins)
 
         async with route_mutation():
             with _native_error("proxy_route_failed"):
-                self._journal.write(_Record(previous.namespace, baseline, True))
-            self._creation = asyncio.create_task(create())
+                # Bootstrap DNS and config publication can span a routing
+                # change after preflight. Recheck under the launch writer.
+                baseline = await asyncio.to_thread(self._unused_fingerprint)
+                record = _Record(
+                    previous.namespace,
+                    baseline,
+                    "pending" if self._egress is not None else "active",
+                )
+                self._journal.write(record)
+            self._creation = asyncio.create_task(create(record))
             try:
                 self._process = await asyncio.shield(self._creation)
             except OSError:
@@ -773,29 +855,27 @@ class LinuxTunnelPlatform:
             previous = self._journal.read()
             if previous is None:
                 raise ProxyError("proxy_route_failed")
-            if not previous.active and process is None:
-                # The active checkpoint is durable before spawn. This clean
+            if previous.phase == "clean" and process is None:
+                # Ownership is durable before spawn. This clean
                 # record proves creation never ran or cleanup already finished.
                 # Any later routing changes belong to the namespace owner.
                 return
             namespace = self._kernel.namespace()
             if namespace == previous.namespace:
-                if previous.active and (process is None or not process.clean):
-                    raise ProxyError("proxy_route_failed")
-                if (
-                    await asyncio.to_thread(self._kernel.tunnel) is not None
-                    or await asyncio.to_thread(self._kernel.fingerprint)
-                    != previous.fingerprint
+                if previous.phase == "active" and (
+                    process is None or not process.clean
                 ):
                     raise ProxyError("proxy_route_failed")
-                if self._egress is not None:
-                    await asyncio.to_thread(self._egress.remove)
+                await asyncio.to_thread(self._restore_baseline, previous)
             else:
                 # The old namespace's forwarding state cannot affect this one.
-                previous = _Record(
-                    namespace, await asyncio.to_thread(self._kernel.fingerprint), False
+                self._journal.write(
+                    _Record(
+                        namespace,
+                        await asyncio.to_thread(self._unused_fingerprint),
+                        "clean",
+                    )
                 )
-            self._journal.write(_Record(namespace, previous.fingerprint, False))
             self._process = None
             self._transferred = False
         except Exception:

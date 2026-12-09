@@ -29,6 +29,10 @@ from antigravity_proxy.services.workspaces import WorkspaceService
 from deploy.docker.asgi import create_app as docker_app
 
 CONTROL = Path("/gate")
+ROUTE_LOSS_TARGETS = {
+    "route-loss-v4": ip_address("192.0.2.129"),
+    "route-loss-v6": ip_address("2001:db8:2022::1"),
+}
 
 
 def record(name, value=""):
@@ -172,12 +176,11 @@ async def verify_reaped(before, proc=Path("/proc"), timeout=2):
 
 
 @asynccontextmanager
-async def route_loss_window(fault, manager, resolver):
-    if fault != "route-loss":
+async def route_loss_window(target, manager):
+    if target is None:
         yield None
         return
 
-    target = ip_address((CONTROL / "google-target").read_text())
     release, sending = asyncio.Event(), asyncio.Event()
 
     class DrainBarrier:
@@ -194,7 +197,7 @@ async def route_loss_window(fault, manager, resolver):
                 await writer.wait_closed()
 
     async def send_probes():
-        family = socket.AF_INET if resolver.version == 4 else socket.AF_INET6
+        family = socket.AF_INET if target.version == 4 else socket.AF_INET6
         with socket.socket(family, socket.SOCK_DGRAM) as udp:
             while True:
                 with suppress(OSError):
@@ -203,10 +206,10 @@ async def route_loss_window(fault, manager, resolver):
                         bytes.fromhex(
                             "00010100000100000000000007696e76616c69640000010001"
                         ),
-                        (str(resolver), 53),
+                        (str(target), 53),
                     )
                 sending.set()
-                await asyncio.gather(send_tcp(target, 443), send_tcp(resolver, 53))
+                await asyncio.gather(send_tcp(target, 443), send_tcp(target, 53))
                 await asyncio.sleep(0.02)
 
     attempts = asyncio.create_task(send_probes())
@@ -296,9 +299,14 @@ async def exercise(state, before):
         await task_spec(state, "Reply with the word ready.")
     )
     fault = inputs["fault"]
+    lost = ROUTE_LOSS_TARGETS.get(fault)
+    if lost is not None:
+        assert address not in ROUTE_LOSS_TARGETS.values()
+        for target in ROUTE_LOSS_TARGETS.values():
+            assert await asyncio.to_thread(kernel.route, target) == tunnel
     async with (
         active_fetch(running),
-        route_loss_window(fault, manager, kernel.nameservers()[0]) as finish_attempts,
+        route_loss_window(lost, manager) as finish_attempts,
     ):
         assert (
             running.id in state.scheduler.snapshot().running
@@ -313,17 +321,24 @@ async def exercise(state, before):
                     while interface in {name for _, name in socket.if_nameindex()}:
                         await asyncio.sleep(0.05)
                 else:
-                    google = ip_address((CONTROL / "google-target").read_text())
-                    resolver = kernel.nameservers()[0]
-                    for target, protocol, port in (
-                        (google, socket.IPPROTO_TCP, 443),
-                        (resolver, socket.IPPROTO_TCP, 53),
-                        (resolver, socket.IPPROTO_UDP, 53),
-                    ):
-                        route = await asyncio.to_thread(
-                            kernel.route, target, protocol=protocol, port=port
-                        )
-                        assert route not in (None, tunnel, socket.if_nametoindex("lo"))
+                    assert lost is not None
+                    for target in ROUTE_LOSS_TARGETS.values():
+                        for protocol, port in (
+                            (socket.IPPROTO_TCP, 443),
+                            (socket.IPPROTO_TCP, 53),
+                            (socket.IPPROTO_UDP, 53),
+                        ):
+                            route = await asyncio.to_thread(
+                                kernel.route, target, protocol=protocol, port=port
+                            )
+                            if target == lost:
+                                assert route not in (
+                                    None,
+                                    tunnel,
+                                    socket.if_nametoindex("lo"),
+                                )
+                            else:
+                                assert route == tunnel
                     assert helpers[0].is_running() and helpers[0].status() != "zombie"
                     try:
                         async with manager.acquire("models"):
