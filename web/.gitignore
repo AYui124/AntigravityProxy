@@ -1,0 +1,5 @@
+node_modules/
+.npm-cache/
+.playwright/
+test-results/
+playwright-report/

@@ -143,3 +143,71 @@ def test_websocket_handshake_logs_hide_target(
         "level": "INFO",
     }
     assert error["message"] == "Transport unavailable"
+
+
+def test_managed_proxy_failure_canaries_stay_private(tmp_path, capsys, caplog):
+    import sqlite3
+
+    from api.test_admin_managed_proxy import ROOT, proxy_app, sign_in
+    from fastapi.exceptions import RequestValidationError
+    from managed_proxy.fakes import Keyring, Network, Platform
+
+    from antigravity_proxy.api.errors import DomainError
+
+    user, password, raw = "canary-username", "canary-password", "canary-probe-body"
+    platform = Platform()
+    network = Network(platform)
+    network.failures.append(OSError(raw))
+    app = proxy_app(tmp_path, platform, network, Keyring(), tokens := [])
+    exceptions = []
+    for kind in (DomainError, RequestValidationError):
+        original = app.exception_handlers[kind]
+
+        async def capture(request, error, handler=original):
+            exceptions.append(repr(error))
+            return await handler(request, error)
+
+        app.add_exception_handler(kind, capture)
+    with TestClient(app, base_url="https://testserver") as client:
+        client.headers["X-CSRF-Token"] = sign_in(client, tokens[0])
+        responses = [
+            client.patch(
+                ROOT + "/config",
+                json={
+                    "upstream_host": "mixed.example",
+                    "upstream_port": 1080,
+                    "username": user,
+                },
+            ),
+            client.put(ROOT + "/password", json={"password": password}),
+            client.post(ROOT + "/test"),
+            client.patch(
+                ROOT + "/config",
+                json={"probe_url": f"https://{user}:{password}@test.invalid/"},
+            ),
+            client.get(ROOT),
+            client.put(ROOT + "/password", json={"password": {"invalid": password}}),
+        ]
+        assert [r.status_code for r in responses] == [200, 200, 503, 422, 200, 422]
+        assert responses[2].json()["error"]["code"] == "proxy_upstream_unreachable"
+        assert responses[4].json()["config"]["username_configured"]
+        from pydantic import ValidationError
+
+        from antigravity_proxy.managed_proxy.types import ManagedProxyConfig
+
+        with pytest.raises(ValidationError) as caught:
+            ManagedProxyConfig(probe_url=f"https://{user}:{password}@test.invalid/")
+        with sqlite3.connect(app.state.paths.database) as db:
+            audit = db.execute("select * from proxy_audit_events").fetchall()
+        assert any("upstream_test" in row for row in audit)
+        assert exceptions
+        emitted = (
+            "".join(r.text for r in responses)
+            + repr(audit)
+            + repr(caught.value)
+            + repr(exceptions)
+        )
+    emitted += capsys.readouterr().err + caplog.text
+    assert all(
+        private not in emitted for private in (user, password, raw, "203.0.113.8")
+    )

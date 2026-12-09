@@ -9,29 +9,42 @@ description = "FastAPI service for Antigravity CLI"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "agent-client-protocol==1.1.0",
     "aiosqlite",
     "alembic",
     "argon2-cffi",
     "cryptography",
+    "dnspython>=2.7,<3",
     "fastapi",
+    "httpx",
+    "keyring>=25.7.0",
+    "psutil>=7.2.2",
     "pydantic",
     "pydantic-settings",
     "pyotp",
+    "pyroute2>=0.9,<1; sys_platform == 'linux'",
+    "socksio>=1.0.0",
     "sqlalchemy[asyncio]>=2.1,<3",
     "uvicorn",
+    "websockets>=17.4",
 ]
 
 [project.scripts]
 antigravity-proxy = "antigravity_proxy.cli:main"
 
+[tool.hatch.build.targets.wheel.force-include]
+"packaging/managed-proxy-assets.lock.json" = "antigravity_proxy/managed_proxy/managed-proxy-assets.lock.json"
+
 [dependency-groups]
 dev = [
-    "httpx",
     "httpx2>=2",
     "mypy",
     "pytest",
     "pytest-asyncio",
     "ruff",
+]
+windows-build = [
+    "pyinstaller==6.22.3 ; sys_platform == 'win32'",
 ]
 
 [tool.ruff]
@@ -47,3 +60,4 @@ check_untyped_defs = true
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["managed_tun_linux: opt-in isolated Linux TUN and SOCKS5 integration", "managed_tun_windows: opt-in elevated disposable Windows VM integration"]

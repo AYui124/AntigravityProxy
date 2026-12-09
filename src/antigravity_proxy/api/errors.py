@@ -1,13 +1,17 @@
 """Public error vocabulary shared by the services and HTTP boundary."""
 
 from http import HTTPStatus
+from typing import get_args
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from antigravity_proxy.managed_proxy.types import ProxyErrorCode
+
 _MESSAGES = {
+    **{code: "Managed proxy unavailable." for code in get_args(ProxyErrorCode)},
     "authentication_failed": "Authentication failed.",
     "authentication_required": "Authentication required.",
     "invalid_csrf": "Invalid CSRF token.",

@@ -78,7 +78,7 @@ def _forwarded_hops(fields: list[str]) -> list[tuple[Address, str | None]]:
         params.clear()
 
 
-def _identity(
+def client_identity(
     scope: Scope, headers: Headers, networks: Networks
 ) -> tuple[str | None, str]:
     peer = scope.get("client")
@@ -170,7 +170,9 @@ class RequestMiddleware:
             and not _ISSUED_API_KEY.search(supplied[0])
             else token_hex(16)
         )
-        client_ip, scheme = _identity(scope, headers, scope["app"].state.proxy_networks)
+        client_ip, scheme = client_identity(
+            scope, headers, scope["app"].state.proxy_networks
+        )
         scope.setdefault("state", {}).update(
             request_id=request_id, client_ip=client_ip, scheme=scheme
         )

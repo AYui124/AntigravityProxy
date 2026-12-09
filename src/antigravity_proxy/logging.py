@@ -98,6 +98,11 @@ def _format_arg(value: object) -> object:
     return value if isinstance(value, str) else _clean(value)
 
 
+def redact_fields(value: object) -> object:
+    """Apply the structured logging credential policy to diagnostic evidence."""
+    return _clean(value)
+
+
 def _websocket_handshake(record: logging.LogRecord) -> None:
     # All three Uvicorn WebSocket backends include the peer and raw target in
     # these records. Use only the status from the original, unformatted event.
@@ -170,6 +175,10 @@ def configure_logging(settings: Settings | PublicSettings) -> None:
     # ServerErrorMiddleware re-raises after sending its sanitized response.
     # Uvicorn reports that exception through this separate logger.
     server = logging.getLogger("uvicorn.error")
+    # Protocol tracing can contain signed URLs, frames and the raw ASGI scope.
+    # Keep transport diagnostics at INFO or the operator's higher threshold.
+    for transport in (server, logging.getLogger("uvicorn.asgi")):
+        transport.setLevel(max(logging.INFO, transport.getEffectiveLevel()))
     server.handlers = [handler]
     server.propagate = False
     logger.handlers = [handler]

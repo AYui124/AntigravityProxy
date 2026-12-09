@@ -11,6 +11,12 @@ if TYPE_CHECKING:
     from antigravity_proxy.settings import Settings
 
 
+def frozen_root() -> Path | None:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return None
+
+
 def ensure_private_data_dir(data_dir: Path) -> None:
     directory = data_dir.expanduser()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -34,6 +40,27 @@ def ensure_private_data_dir(data_dir: Path) -> None:
 class AppPaths:
     data_dir: Path
     database: Path
+
+    @property
+    def managed_proxy_assets(self) -> Path:
+        return self.data_dir / "managed-proxy-assets"
+
+    @property
+    def managed_proxy_runtime(self) -> Path:
+        return self.data_dir / "managed-proxy-runtime"
+
+    @property
+    def managed_proxy_state(self) -> Path:
+        return self.data_dir / "managed-proxy-state"
+
+    @property
+    def cli_home(self) -> Path:
+        return self.data_dir / "cli-home"
+
+    def managed_install_dir(self, platform: str) -> Path:
+        if platform == "win32":
+            return self.cli_home / "AppData" / "Local" / "agy" / "bin"
+        return self.cli_home / ".local" / "bin"
 
     @classmethod
     def from_data_dir(cls, data_dir: Path) -> AppPaths:

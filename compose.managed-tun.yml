@@ -1,0 +1,26 @@
+services:
+  proxy:
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun:rw"]
+    sysctls:
+      # The managed helper assigns both IPv4 and IPv6 to each new TUN.
+      net.ipv6.conf.default.disable_ipv6: "0"
+    # File capabilities need exec privilege transitions. The base drops ALL.
+    security_opt: !override []
+    environment:
+      ANTIGRAVITY_DOCKER_MANAGED_TUN: "1"
+    healthcheck:
+      test: ["CMD", "/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--", "python", "/opt/antigravity-proxy/deploy/docker/healthcheck.py"]
+    volumes:
+      - type: bind
+        source: /proc/1/ns/net
+        target: /opt/antigravity-proxy/namespace-authority/host-net
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${ANTIGRAVITY_RESOLV_CONF:?Set the absolute path of the routable resolver file}"
+        target: /etc/resolv.conf
+        read_only: true
+        bind:
+          create_host_path: false

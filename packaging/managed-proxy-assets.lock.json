@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "assets": [
+    {
+      "component": "sing-box",
+      "platform": "linux",
+      "architecture": "amd64",
+      "version": "1.14.8",
+      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz",
+      "archive_sha256": "6e8f1df4be5a483351e55a2e6ab24e21b7a2c804d2d787a7899c7a969ee9f9b7",
+      "member": "sing-box-1.14.8-linux-amd64/sing-box",
+      "sha256": "f2cee371635fc99156d6c86258d9edad03caa36091f62c96eef9817aa7aad48c"
+    },
+    {
+      "component": "sing-box",
+      "platform": "win32",
+      "architecture": "amd64",
+      "version": "1.14.8",
+      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+      "archive_sha256": "2d92eebbfe43cba7830eabac506309a97bf7ba6b2e8ba54543dc49baf3fb84f6",
+      "member": "sing-box-1.14.8-windows-amd64/sing-box.exe",
+      "sha256": "3d017d140f8036abbadb1d66da82511a79db26312e46b2df03f19ec89f5cec1f"
+    },
+    {
+      "component": "wintun",
+      "platform": "win32",
+      "architecture": "amd64",
+      "version": "0.14.1",
+      "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+      "archive_sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+      "member": "wintun/bin/amd64/wintun.dll",
+      "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+    }
+  ]
+}
